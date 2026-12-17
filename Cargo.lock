@@ -155,6 +155,7 @@ name = "recorder-mcp"
 version = "0.1.0"
 dependencies = [
  "recorder-library",
+ "recorder-transcribe",
  "serde",
  "serde_json",
  "windows",

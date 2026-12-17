@@ -1,6 +1,7 @@
 //! Tool definitions and handlers.
 
 use crate::RpcError;
+use crate::audio::{MAX_INLINE_AUDIO_MS, TrackError, WavTrack, clip_wav_len};
 use crate::control::AppControl;
 use crate::control::{ControlRequest, ShareContent};
 use crate::frames::{FrameFormat, extract_frames_with_format, plan_frames};
@@ -76,7 +77,7 @@ pub(crate) fn definitions() -> Value {
         tool("get_screenshot", "One saved screenshot as a PNG image. Needs the user's approval in the app.", json!({"id": id, "number": {"type": "integer", "minimum": 1}}), &["id", "number"]),
         tool("get_frames", "Up to 8 still frames evenly spread over [from_ms, to_ms) of the video, as PNG (default) or JPEG images (max 1280 px wide). Pass format=\"jpeg\" for lighter/faster payloads (typically 5-10x smaller than PNG). Visual cues in frames: cyan/orange/violet rings = left/right/middle clicks, bottom chips = pressed keys/shortcuts, yellow line = cursor trail, static base + marks = frozen canvas. Needs the user's approval in the app.", json!({"id": id, "from_ms": ms("Start"), "to_ms": ms("End (exclusive)"), "count": {"type": "integer", "minimum": 1, "maximum": 8, "description": "Default 4"}, "format": {"type": "string", "enum": ["png", "jpeg"], "description": "Output image format: \"png\" (default, lossless) or \"jpeg\" (smaller/faster, ~5-10x lighter)"}}), &["id", "from_ms", "to_ms"]),
         tool("get_video", "A file link to the recording's video.mp4 (never inline; unavailable for audio-only recordings). Needs the user's approval in the app.", json!({"id": id}), &["id"]),
-        tool("get_audio", "A file link to a recording's WAV audio track (narration.wav for microphone or system.wav for audio-only system capture; never inline). Needs the user's approval in the app.", json!({"id": id, "track": {"type": "string", "enum": ["microphone", "system"], "description": "Optional track to open; defaults to microphone (narration.wav) if present, else system (system.wav)"}}), &["id"]),
+        tool("get_audio", "A recording's WAV audio track (narration.wav for microphone or system.wav for system capture). delivery=\"link\" (default) returns a file link to the whole track. delivery=\"inline\" returns [from_ms, to_ms) as a 16 kHz mono 16-bit WAV MCP audio block (at most 60 s per call); request inline only if you can listen to audio input, otherwise use get_transcript. delivery=\"auto\" inlines for clients known to pass audio to the model (Gemini CLI) when from_ms/to_ms span at most 60 s, and links otherwise. Needs the user's approval in the app.", json!({"id": id, "track": {"type": "string", "enum": ["microphone", "system"], "description": "Optional track to open; defaults to microphone (narration.wav) if present, else system (system.wav)"}, "from_ms": ms("Clip start for inline delivery, default 0"), "to_ms": ms("Clip end (exclusive) for inline delivery, default end of recording; at most 60000 ms after from_ms"), "delivery": {"type": "string", "enum": ["link", "inline", "auto"], "description": "\"link\" (default): file link to the whole track. \"inline\": base64 16 kHz mono WAV clip of the range, only if you can listen to audio. \"auto\": inline for audio-capable clients (Gemini CLI) given a range of at most 60 s, else link"}}), &["id"]),
         tool("start_recording", "Ask the user, in the app, to start a new recording. Returns whether they accepted; capture never starts without their confirmation.", json!({"description": {"type": "string", "description": "What to record and why, shown to the user"}}), &["description"]),
         tool("save_review", "Append your completed review of a recording: a short summary and key moments. Call once per review; this is the only way a review is saved.", json!({"id": id, "summary": {"type": "string"}, "key_moments": {"type": "array", "items": {"type": "object", "properties": {"at_ms": ms("Media time"), "note": {"type": "string"}}, "required": ["at_ms", "note"], "additionalProperties": false}}}), &["id", "summary"]),
     ])
@@ -643,6 +644,14 @@ fn get_video<C: AppControl>(cx: &Context<C>, args: &Value) -> Outcome {
     ]))
 }
 
+/// Clients known to hand MCP `audio` blocks to the model, for
+/// `delivery: "auto"`. Gemini CLI connects as `gemini-cli-mcp-client`
+/// (google-gemini/gemini-cli packages/core/src/tools/mcp-client.ts,
+/// `connectToMcpServer`, commit 47337ee) and its mcp-tool.ts forwards audio
+/// content as Gemini `inlineData`. No MCP capability advertises this, so the
+/// match is on `clientInfo.name` (initialize or per-request `_meta`).
+const INLINE_AUDIO_CLIENTS: &[&str] = &["gemini-cli-mcp-client"];
+
 fn get_audio<C: AppControl>(cx: &Context<C>, args: &Value) -> Outcome {
     let id = recording_id(args)?;
     let track = match args.get("track") {
@@ -651,6 +660,21 @@ fn get_audio<C: AppControl>(cx: &Context<C>, args: &Value) -> Outcome {
         Some(Value::String(s)) if s == "system" => Some("system"),
         Some(_) => return Err("`track` must be \"microphone\" or \"system\"".into()),
     };
+    let (from, to) = (optional_ms(args, "from_ms")?, optional_ms(args, "to_ms")?);
+    // `auto` is best effort: inline only for a listening client and a range
+    // that fits the cap; otherwise the link plus a hint.
+    let (inline, best_effort) = match args.get("delivery") {
+        None => (false, false),
+        Some(Value::String(s)) if s == "link" => (false, false),
+        Some(Value::String(s)) if s == "inline" => (true, false),
+        Some(Value::String(s)) if s == "auto" => (INLINE_AUDIO_CLIENTS.contains(&cx.client), true),
+        Some(_) => return Err("`delivery` must be \"link\", \"inline\" or \"auto\"".into()),
+    };
+    if let (Some(from), Some(to)) = (from, to)
+        && to <= from
+    {
+        return Err("`to_ms` must be greater than `from_ms`".into());
+    }
     let (_, details) = details(cx, id)?;
     let (label, name, path) = match track {
         Some("microphone") => (
@@ -676,11 +700,40 @@ fn get_audio<C: AppControl>(cx: &Context<C>, args: &Value) -> Outcome {
         .ok_or_else(|| format!("Recording {id} has no {label} audio file."))?
         .len();
     let title = &details.metadata.title;
+    let ranged = from.is_some() || to.is_some();
+    if ranged && let Some(duration) = details.metadata.duration_ms {
+        check_range(from.unwrap_or(0), to, duration)?;
+    }
+    let mut hint = false;
+    if inline {
+        if best_effort && !ranged {
+            hint = true;
+        } else {
+            match inline_audio(cx, &details, label, path, from.unwrap_or(0), to, best_effort)? {
+                Some(result) => return Ok(result),
+                None => hint = true,
+            }
+        }
+    }
     authorize(cx, &details, ShareContent::Audio, format!("{label} audio file of \"{title}\""))?;
     let uri = file_uri(path);
     let duration = clock(details.metadata.duration_ms.unwrap_or(0));
+    let mut caption = format!("Audio ({label}) of \"{title}\" ({duration}, {size} bytes): {uri}");
+    if ranged {
+        let end = to.or(details.metadata.duration_ms).map_or_else(|| "the end".to_owned(), clock);
+        caption.push_str(&format!(
+            " The link covers the whole track; the requested range is {} to {end}.",
+            clock(from.unwrap_or(0))
+        ));
+    }
+    if hint {
+        caption.push_str(&format!(
+            " For inline audio, pass `from_ms`/`to_ms` spanning at most {} s.",
+            MAX_INLINE_AUDIO_MS / 1000
+        ));
+    }
     Ok(content_result(vec![
-        text(format!("Audio ({label}) of \"{title}\" ({duration}, {size} bytes): {uri}")),
+        text(caption),
         json!({
             "type": "resource_link",
             "uri": uri,
@@ -691,6 +744,65 @@ fn get_audio<C: AppControl>(cx: &Context<C>, args: &Value) -> Outcome {
             "size": size,
         }),
     ]))
+}
+
+/// One bounded range of a track as an MCP `audio` block. Every check runs
+/// before the user is asked; the approval names track, range and size.
+/// With `best_effort`, a range over the cap is `Ok(None)` (caller links).
+fn inline_audio<C: AppControl>(
+    cx: &Context<C>,
+    details: &RecordingDetails,
+    label: &str,
+    path: &Path,
+    from: u64,
+    to: Option<u64>,
+    best_effort: bool,
+) -> Result<Option<Value>, String> {
+    let track = WavTrack::open(path).map_err(|error| match error {
+        TrackError::Unsupported(why) => {
+            eprintln!("video-prompting-mcp: cannot cut {why}");
+            format!("The {label} audio track is not a WAV this server can cut (16-bit PCM or 32-bit float).")
+        }
+        TrackError::Io(why) => {
+            eprintln!("video-prompting-mcp: cannot read {why}");
+            format!("the {label} audio file could not be read; details are in the server log")
+        }
+    })?;
+    let end = details.metadata.duration_ms.unwrap_or_else(|| track.duration_ms());
+    check_range(from, to, end)?;
+    let to = to.unwrap_or(end);
+    let ms = to - from;
+    if ms > MAX_INLINE_AUDIO_MS && best_effort {
+        return Ok(None);
+    }
+    if ms > MAX_INLINE_AUDIO_MS {
+        return Err(format!(
+            "Inline audio is limited to {MAX_INLINE_AUDIO_MS} ms per call; {} to {} is {ms} ms. \
+             Pass `from_ms`/`to_ms` spanning at most {MAX_INLINE_AUDIO_MS} ms, or use delivery \"link\" for the whole file.",
+            clock(from),
+            clock(to)
+        ));
+    }
+    let (title, bytes) = (&details.metadata.title, clip_wav_len(ms));
+    let range = format!("from {} to {}", clock(from), clock(to));
+    authorize(
+        cx,
+        details,
+        ShareContent::Audio,
+        format!("{label} audio clip of \"{title}\" {range} (about {} KB, inline 16 kHz mono WAV)", bytes.div_ceil(1024)),
+    )?;
+    let wav = track.clip(from, to).map_err(|error| {
+        eprintln!("video-prompting-mcp: cannot read {error}");
+        format!("the {label} audio file could not be read; details are in the server log")
+    })?;
+    let id = details.metadata.id;
+    Ok(Some(content_result(vec![
+        text(format!(
+            "Audio clip ({label}) of \"{title}\" (recording {id}) {range} ({ms} ms): 16 kHz mono 16-bit WAV, {} bytes.",
+            wav.len()
+        )),
+        json!({"type": "audio", "data": base64(&wav), "mimeType": "audio/wav"}),
+    ])))
 }
 
 fn start_recording<C: AppControl>(cx: &Context<C>, args: &Value) -> Outcome {

@@ -6,6 +6,7 @@
 //! (2026-07-28). Metadata is served directly; any recording content needs a
 //! per-call approval from the desktop app through [`AppControl`].
 
+mod audio;
 mod control;
 mod frames;
 mod tools;

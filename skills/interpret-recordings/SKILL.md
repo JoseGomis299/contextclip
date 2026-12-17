@@ -32,6 +32,7 @@ Use when inspecting Video Prompting recording folders directly on disk (without 
 | Find an older recording | `search_recordings`, then `get_recording` |
 | No transcript (status unavailable) | `get_events` (if available) + frames spread over the recording; say narration was not transcribed |
 | Client accepts video/audio files | `get_video` or `get_audio` (for audio-only or raw WAV tracks) link only when transcript/frames cannot answer |
+| You can listen to audio input and tone or sound matters | `get_audio` with `delivery: "inline"` and a `from_ms`/`to_ms` range of at most 60 s around the cue |
 
 ## Execution Steps
 
