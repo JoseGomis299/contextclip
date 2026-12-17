@@ -370,3 +370,39 @@ fn library_root_is_the_environment_override_else_the_users_videos_folder() {
     assert_eq!(library_root(None, home.clone()), PathBuf::from(r"C:\Users\ana\Videos\VideoPrompting"));
     assert_eq!(library_root(Some(OsString::new()), home), PathBuf::from(r"C:\Users\ana\Videos\VideoPrompting"));
 }
+
+#[test]
+fn start_failure_after_package_creation_cleans_up_orphan_directory() {
+    let mut script = recorded_mic();
+    script.fail_start = true;
+    let mut rig = rig(script, TranscriptOutcome::Completed(transcript()));
+    assert!(rig.backend.start().is_err());
+    let entries: Vec<_> = std::fs::read_dir(rig.library.root()).unwrap().collect();
+    assert!(entries.is_empty(), "orphan recording folder must be cleaned up on start failure");
+}
+
+#[test]
+fn recorded_input_events_are_saved_on_finalize_and_omitted_when_empty() {
+    use recorder_library::{InputEventKind, MouseButtonKind};
+
+    let mut rig1 = rig(recorded_mic(), TranscriptOutcome::Unavailable("none".into()));
+    rig1.backend.start().unwrap();
+    rig1.backend.record_input_event(InputEventKind::Click { button: MouseButtonKind::Left, x: 40, y: 50 });
+    rig1.backend.record_input_event(InputEventKind::Key { label: "Ctrl+K".into(), is_chord: true });
+    rig1.backend.stop().unwrap();
+    rig1.backend.wait_for_transcriptions();
+
+    let id = rig1.library.latest().unwrap().unwrap().id;
+    let saved = rig1.library.events(id).unwrap().expect("events.json must be written");
+    assert_eq!(saved.events.len(), 2);
+    assert_eq!(saved.events[0].kind, InputEventKind::Click { button: MouseButtonKind::Left, x: 40, y: 50 });
+    assert_eq!(saved.events[1].kind, InputEventKind::Key { label: "Ctrl+K".into(), is_chord: true });
+
+    // A second recording with no events writes no events.json.
+    let mut rig2 = rig(recorded_mic(), TranscriptOutcome::Unavailable("none".into()));
+    rig2.backend.start().unwrap();
+    rig2.backend.stop().unwrap();
+    rig2.backend.wait_for_transcriptions();
+    let id2 = rig2.library.latest().unwrap().unwrap().id;
+    assert_eq!(rig2.library.events(id2).unwrap(), None);
+}

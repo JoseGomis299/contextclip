@@ -5,6 +5,7 @@ use std::fmt;
 use std::time::Duration;
 
 use recorder_interaction::{ComposedFrame, RegionCapture, RgbaLayer, Size};
+use recorder_library::InputEventKind;
 
 use crate::backend::{BackendError, Frame, RecorderBackend};
 use crate::pixels::blend_over;
@@ -206,6 +207,14 @@ impl<B: RecorderBackend> Controller<B> {
     pub fn update_input_hud(&mut self, input_hud: Option<RgbaLayer>) {
         self.input_hud = input_hud;
         self.push_overlay();
+    }
+
+    /// Records a structured click/keystroke event only while actively recording
+    /// with the input overlay enabled.
+    pub fn record_input_event(&mut self, event: InputEventKind) {
+        if self.state.phase == Phase::Recording && self.state.input_overlay {
+            self.backend.record_input_event(event);
+        }
     }
 
     /// Tray tooltip, carrying the recording indicator.

@@ -33,6 +33,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCWSTR, Result, w};
 
 use recorder_interaction::{FramePoint, FrozenCanvas, PreviewPoint, PreviewRect, Size, render_marks, render_trail};
+use recorder_library::{InputEventKind, MouseButtonKind};
 
 use crate::backend::{Frame, RecorderBackend};
 use crate::canvas::{Brush, CanvasKey, PALETTE_ORIGIN, PaletteItem, canvas_key, palette_hit, render_palette};
@@ -40,7 +41,7 @@ use crate::config::{Action, Config};
 use crate::control::{Decision, OneAtATime, recording_prompt};
 use crate::controller::{Controller, Outcome, Phase, Refusal, Request};
 use crate::desktop;
-use crate::input_hud::{InputHudState, render_input_hud};
+use crate::input_hud::{InputHudState, KeyToken, MouseButton, render_input_hud};
 use crate::mapping::SourceMapping;
 use crate::picker::{PickerEvent, PickerSession, PickerStep};
 use crate::sources::{ScreenRect, Source};
@@ -490,6 +491,8 @@ impl App {
                 if active {
                     self.request(Request::ToggleRecording);
                 }
+                self.controller.backend_mut().finish_background_work();
+                self.poll_notices();
                 // SAFETY: ends this thread's message loop.
                 unsafe { PostQuitMessage(0) };
             }
@@ -731,6 +734,7 @@ impl App {
         let canvas_origin = self.canvas.as_ref().map(|_| self.mapping().bounds());
         let Some(hud) = self.input_hud.as_mut() else { return };
         let now = Instant::now();
+        let mut recorded_events = Vec::new();
         for event in hud.hooks.drain() {
             if suppress_all {
                 continue;
@@ -741,15 +745,34 @@ impl App {
                     let on_canvas_palette = canvas_origin.is_some_and(|b| palette_hit(x - b.x, y - b.y).is_some());
                     if !on_toolbar && !on_canvas_palette {
                         hud.state.push_click(x, y, button, now);
+                        if let Some(frame_pt) = video.to_frame(x, y) {
+                            let btn = match button {
+                                MouseButton::Left => MouseButtonKind::Left,
+                                MouseButton::Right => MouseButtonKind::Right,
+                                MouseButton::Middle => MouseButtonKind::Middle,
+                            };
+                            recorded_events.push(InputEventKind::Click { button: btn, x: frame_pt.x, y: frame_pt.y });
+                        }
                     }
                 }
-                RawInput::Key(token) => hud.state.push_key(token, now),
+                RawInput::Key(token) => {
+                    let (label, is_chord) = match &token {
+                        KeyToken::Char(ch) => (ch.to_string(), false),
+                        KeyToken::Special(s) => (s.clone(), false),
+                        KeyToken::Chord(s) => (s.clone(), true),
+                    };
+                    hud.state.push_key(token, now);
+                    recorded_events.push(InputEventKind::Key { label, is_chord });
+                }
             }
         }
         if let Some(tb) = self.toolbar.as_mut() {
             tb.state.clear_settled_drag_origin();
         }
         hud.state.prune(now);
+        for event in recorded_events {
+            self.controller.record_input_event(event);
+        }
         if hud.state.is_empty() && !hud.visible {
             return;
         }

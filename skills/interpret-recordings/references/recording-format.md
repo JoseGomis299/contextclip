@@ -8,6 +8,7 @@ Library root: `VIDEO_PROMPTING_LIBRARY`, default `%USERPROFILE%\Videos\VideoProm
 | `video.mp4` | H.264 video, 30 fps, plus AAC tracks per audio source (microphone, application or system). |
 | `narration.wav` | Microphone only; source of the transcript. |
 | `transcript.json` | `{ language, segments: [{ start_ms, end_ms, source, text }] }`, local Whisper. May be absent while processing or if Whisper is not installed. `[BLANK_AUDIO]` segments carry no speech. |
+| `events.json` | `{ events: [{ at_ms, type: "click", button, x, y } | { at_ms, type: "key", label, is_chord }] }` on pause-excluded media time. Recorded only while the input overlay (`Ctrl+Alt+K`) is enabled; absent when off or no input occurred. |
 | `screenshots/<n>.png` + `<n>.json` | Region the user selected; sidecar `{ number, media_time_ms, region { x, y, width, height } }` in source-frame pixels. |
 | `reviews/<n>.json` | Append-only: `{ number, created_at_ms, summary, reviewer, key_moments: [{ at_ms, note }] }`. |
 

@@ -161,7 +161,7 @@ fn tools_list_names_every_tool_with_an_object_schema() {
     let mut names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     names.sort();
     assert_eq!(names, vec![
-        "get_frames", "get_latest_recording", "get_recording", "get_screenshot",
+        "get_events", "get_frames", "get_latest_recording", "get_recording", "get_screenshot",
         "get_transcript", "get_video", "list_recordings", "save_review",
         "search_recordings", "start_recording",
     ]);
@@ -631,6 +631,139 @@ fn the_binary_speaks_only_json_rpc_on_stdout() {
     assert_eq!(lines.len(), 2, "{lines:?}");
     assert_eq!(lines[0]["result"]["serverInfo"]["name"], "video-prompting");
     assert_eq!(lines[1]["result"]["structuredContent"]["recordings"], json!([]));
+}
+
+#[test]
+fn prompts_list_and_get_expose_self_contained_review_guide() {
+    let root = TempRoot::new();
+    let app = FakeApp::answering(Ok(true));
+    let replies = exchange(root.path(), &app, &[
+        initialize(),
+        initialized(),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "prompts/list", "params": {}}),
+        json!({"jsonrpc": "2.0", "id": 3, "method": "prompts/get", "params": {"name": "review_recording"}}),
+        json!({"jsonrpc": "2.0", "id": 4, "method": "prompts/get", "params": {"name": "review_recording", "arguments": {"id": "0123456789abcdef0123456789abcdef"}}}),
+        json!({"jsonrpc": "2.0", "id": 5, "method": "prompts/get", "params": {"name": "unknown_prompt"}}),
+        json!({"jsonrpc": "2.0", "id": 6, "method": "prompts/get", "params": {"name": "review_recording", "arguments": {"extra": "no"}}}),
+    ]);
+
+    assert!(replies[0]["result"]["capabilities"]["prompts"].is_object());
+    assert!(replies[0]["result"]["instructions"].as_str().unwrap().contains("get_events"));
+    assert_eq!(replies[1]["result"]["prompts"][0]["name"], "review_recording");
+    let prompt_text = replies[2]["result"]["messages"][0]["content"]["text"].as_str().unwrap();
+    assert!(prompt_text.contains("get_latest_recording") && prompt_text.contains("get_events"));
+    let by_id = replies[3]["result"]["messages"][0]["content"]["text"].as_str().unwrap();
+    assert!(by_id.contains("0123456789abcdef0123456789abcdef"));
+    assert_eq!(replies[4]["error"]["code"], -32602);
+    assert_eq!(replies[5]["error"]["code"], -32602);
+}
+
+#[test]
+fn get_events_requires_approval_validates_before_asking_and_pages_cleanly() {
+    use recorder_library::{InputEvent, InputEventKind, InputLog, MouseButtonKind};
+
+    let root = TempRoot::new();
+    let (library, id) = demo_library(root.path());
+    let mut events = Vec::new();
+    for i in 0..250u64 {
+        events.push(InputEvent {
+            at_ms: i * 100,
+            kind: if i % 2 == 0 {
+                InputEventKind::Click { button: MouseButtonKind::Left, x: i as u32, y: 100 }
+            } else {
+                InputEventKind::Key { label: format!("Ctrl+Key{i}"), is_chord: true }
+            },
+        });
+    }
+    library.write_events(id, &InputLog { events }).unwrap();
+
+    // Metadata advertises events availability.
+    let meta = call(root.path(), &FakeApp::answering(Ok(false)), "get_recording", json!({"id": id.to_string()}));
+    assert_eq!(meta["structuredContent"]["recording"]["events"], "available");
+
+    // Bad range fails before asking the user.
+    let declined = FakeApp::answering(Ok(false));
+    let bad = call(root.path(), &declined, "get_events", json!({"id": id.to_string(), "from_ms": 99_999}));
+    assert_eq!(bad["isError"], true);
+    assert!(declined.requests.borrow().is_empty());
+
+    // Declined approval discloses nothing.
+    let refused = call(root.path(), &declined, "get_events", json!({"id": id.to_string()}));
+    assert_eq!(refused["isError"], true);
+    assert_eq!(declined.requests.borrow().len(), 1);
+    assert!(matches!(
+        &declined.requests.borrow()[0],
+        ControlRequest::AuthorizeShare { content: recorder_mcp::ShareContent::Events, .. }
+    ));
+
+    // Approved paging returns every event in range and clears cursor after the last page.
+    let app = FakeApp::answering(Ok(true));
+    let mut server = Server::new(root.path(), &app);
+    let mut run_call = |args: Value| -> Value {
+        let line = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "get_events", "arguments": args}});
+        let mut out = Vec::new();
+        server.serve(format!("{line}\n").as_bytes(), &mut out).unwrap();
+        let reply: Value = serde_json::from_slice(&out).unwrap();
+        serde_json::from_str(&text_of(&reply["result"])).unwrap()
+    };
+    let mut collected = Vec::new();
+    let mut cursor = 0u64;
+    for _ in 0..20 {
+        let body = run_call(json!({"id": id.to_string(), "from_ms": cursor}));
+        for ev in body["events"].as_array().unwrap() {
+            collected.push(ev["at_ms"].as_u64().unwrap());
+        }
+        match body["next_from_ms"].as_u64() {
+            Some(next) => cursor = next,
+            None => break,
+        }
+    }
+    assert_eq!(collected.len(), 250);
+    // Re-reading from 0 after finishing starts cleanly from the beginning (cursor cleared).
+    let fresh = run_call(json!({"id": id.to_string(), "from_ms": 0}));
+    assert_eq!(fresh["events"][0]["at_ms"], 0);
+}
+
+#[test]
+fn transcript_tail_past_duration_never_dead_ends_and_save_review_rejects_extra_moment_keys() {
+    let root = TempRoot::new();
+    let (library, id) = demo_library(root.path()); // duration_ms = 30_000
+    library
+        .write_transcript(
+            id,
+            &Transcript {
+                language: Some("en".into()),
+                segments: vec![
+                    TranscriptSegment {
+                        start_ms: 0,
+                        end_ms: 29_500,
+                        source: AudioSource::Microphone,
+                        text: "a ".repeat(9_000),
+                    },
+                    TranscriptSegment {
+                        start_ms: 30_000,
+                        end_ms: 30_200,
+                        source: AudioSource::Microphone,
+                        text: "whisper rounding tail".into(),
+                    },
+                ],
+            },
+        )
+        .unwrap();
+
+    let app = FakeApp::answering(Ok(true));
+    let page = call(root.path(), &app, "get_transcript", json!({"id": id.to_string()}));
+    let body: Value = serde_json::from_str(&text_of(&page)).unwrap();
+    assert_eq!(body["next_from_ms"], Value::Null, "segment starting at duration_ms must not yield an uncallable next_from_ms");
+
+    let bad_review = call(
+        root.path(),
+        &app,
+        "save_review",
+        json!({"id": id.to_string(), "summary": "ok", "key_moments": [{"at_ms": 1000, "note": "hi", "extra": 1}]}),
+    );
+    assert_eq!(bad_review["isError"], true);
+    assert!(text_of(&bad_review).contains("unknown field `extra`"));
 }
 
 #[test]

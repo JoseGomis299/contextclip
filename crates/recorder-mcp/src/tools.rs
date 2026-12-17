@@ -20,14 +20,22 @@ pub(crate) struct Context<'a, C> {
     pub pages: &'a RefCell<Vec<PageCursor>>,
 }
 
-/// Where a transcript page stopped: a later call with `from_ms` equal to the
-/// returned `next_from_ms` (same id and `to_ms`) skips the `emitted` segments,
-/// so segments sharing a start time are neither repeated nor skipped.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum PageKind {
+    Transcript,
+    Events,
+}
+
+/// Where a transcript or event-log page stopped: a later call with `from_ms`
+/// equal to the returned `next_from_ms` (same kind, id and `to_ms`) skips the
+/// `emitted` items, so entries sharing a timestamp are neither repeated nor
+/// skipped.
 pub(crate) struct PageCursor {
+    kind: PageKind,
     id: RecordingId,
     from_ms: u64,
     to_ms: Option<u64>,
-    /// Indices into the transcript's segments, already returned.
+    /// Indices into the stored vector, already returned.
     emitted: Vec<usize>,
 }
 
@@ -59,16 +67,17 @@ pub(crate) fn definitions() -> Value {
     let id = json!({"type": "string", "description": "Recording id: 32 lowercase hex characters"});
     let ms = |what: &str| json!({"type": "integer", "minimum": 0, "description": what});
     json!([
-        tool("list_recordings", "List finalized recordings, newest first: id, title, target, times, duration, screenshots (media time and region), transcript status and review count. Metadata only; no approval needed.", json!({}), &[]),
+        tool("list_recordings", "List finalized recordings, newest first: id, title, target, times, duration, screenshots (media time and region), transcript/events status and review count. Metadata only; no approval needed.", json!({}), &[]),
         tool("get_latest_recording", "Metadata of the most recently finalized recording (never one still recording).", json!({}), &[]),
         tool("get_recording", "Metadata of one recording. Reading never creates a review.", json!({"id": id}), &["id"]),
         tool("search_recordings", "Search titles, saved reviews and transcripts. Hits give recording id, field and media time; snippets are returned only for titles and reviews (use get_transcript for spoken text).", json!({"query": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": 100, "description": "Default 20"}}), &["query"]),
         tool("get_transcript", "Transcript segments overlapping [from_ms, to_ms). Needs the user's approval in the app for each call. Long ranges are cut; page with next_from_ms.", json!({"id": id, "from_ms": ms("Start, default 0"), "to_ms": ms("End (exclusive), default end of recording")}), &["id"]),
+        tool("get_events", "Structured mouse clicks (button, x, y in source pixels) and pressed keys/shortcuts recorded during [from_ms, to_ms) on the pause-excluded media timeline (only recorded while input overlay is enabled; may omit intervals hidden for privacy). Needs the user's approval in the app for each call; page with next_from_ms.", json!({"id": id, "from_ms": ms("Start, default 0"), "to_ms": ms("End (exclusive), default end of recording")}), &["id"]),
         tool("get_screenshot", "One saved screenshot as a PNG image. Needs the user's approval in the app.", json!({"id": id, "number": {"type": "integer", "minimum": 1}}), &["id", "number"]),
-        tool("get_frames", "Up to 8 still frames evenly spread over [from_ms, to_ms) of the video, as PNG images (max 1280 px wide). Needs the user's approval in the app.", json!({"id": id, "from_ms": ms("Start"), "to_ms": ms("End (exclusive)"), "count": {"type": "integer", "minimum": 1, "maximum": 8, "description": "Default 4"}}), &["id", "from_ms", "to_ms"]),
+        tool("get_frames", "Up to 8 still frames evenly spread over [from_ms, to_ms) of the video, as PNG images (max 1280 px wide). Visual cues in frames: cyan/orange/violet rings = left/right/middle clicks, bottom chips = pressed keys/shortcuts, yellow line = cursor trail, static base + marks = frozen canvas. Needs the user's approval in the app.", json!({"id": id, "from_ms": ms("Start"), "to_ms": ms("End (exclusive)"), "count": {"type": "integer", "minimum": 1, "maximum": 8, "description": "Default 4"}}), &["id", "from_ms", "to_ms"]),
         tool("get_video", "A file link to the recording's video.mp4 (never inline). Needs the user's approval in the app.", json!({"id": id}), &["id"]),
         tool("start_recording", "Ask the user, in the app, to start a new recording. Returns whether they accepted; capture never starts without their confirmation.", json!({"description": {"type": "string", "description": "What to record and why, shown to the user"}}), &["description"]),
-        tool("save_review", "Append your completed review of a recording: a short summary and key moments. Call once per review; this is the only way a review is saved.", json!({"id": id, "summary": {"type": "string"}, "key_moments": {"type": "array", "items": {"type": "object", "properties": {"at_ms": ms("Media time"), "note": {"type": "string"}}, "required": ["at_ms", "note"]}}}), &["id", "summary"]),
+        tool("save_review", "Append your completed review of a recording: a short summary and key moments. Call once per review; this is the only way a review is saved.", json!({"id": id, "summary": {"type": "string"}, "key_moments": {"type": "array", "items": {"type": "object", "properties": {"at_ms": ms("Media time"), "note": {"type": "string"}}, "required": ["at_ms", "note"], "additionalProperties": false}}}), &["id", "summary"]),
     ])
 }
 
@@ -93,6 +102,7 @@ pub(crate) fn call<C: AppControl>(cx: &Context<C>, params: &Value) -> Result<Val
         "get_recording" => get_recording(cx, args),
         "search_recordings" => search_recordings(cx, args),
         "get_transcript" => get_transcript(cx, args),
+        "get_events" => get_events(cx, args),
         "get_screenshot" => get_screenshot(cx, args),
         "get_frames" => get_frames(cx, args),
         "get_video" => get_video(cx, args),
@@ -218,6 +228,7 @@ fn describe(library: &Library, id: RecordingId) -> Result<Value, String> {
         "duration_ms": m.duration_ms,
         "screenshots": screenshots,
         "transcript": if details.transcript_available { "available" } else { "none" },
+        "events": if details.events_available { "available" } else { "none" },
         "review_count": reviews,
     }))
 }
@@ -345,13 +356,15 @@ fn get_transcript<C: AppControl>(cx: &Context<C>, args: &Value) -> Outcome {
         .map_err(library_error)?
         .ok_or("the transcript is no longer available")?;
     let all = &transcript.segments;
-    let end = to.unwrap_or(u64::MAX);
+    // Cap default end at duration_ms when known so Whisper tail segments starting
+    // at/after duration_ms never emit an uncallable next_from_ms.
+    let end = to.or(details.metadata.duration_ms).unwrap_or(u64::MAX);
     let overlaps = |s: &TranscriptSegment, at: u64| s.start_ms < end && (s.end_ms > at || s.start_ms >= at);
     let skip = cx
         .pages
         .borrow()
         .iter()
-        .find(|c| c.id == id && c.from_ms == from && c.to_ms == to)
+        .find(|c| c.kind == PageKind::Transcript && c.id == id && c.from_ms == from && c.to_ms == to)
         .map(|c| c.emitted.clone())
         .unwrap_or_default();
     // Emission order (start, then stored order) is what the cursor resumes.
@@ -384,13 +397,15 @@ fn get_transcript<C: AppControl>(cx: &Context<C>, args: &Value) -> Outcome {
         break;
     }
     let next_from_ms = cut_at.map(|i| all[i].start_ms.max(from));
+    let mut pages = cx.pages.borrow_mut();
+    pages.retain(|c| !(c.kind == PageKind::Transcript && c.id == id && c.from_ms == from && c.to_ms == to));
     if let Some(next) = next_from_ms {
         let done = skip.iter().chain(&emitted).copied().filter(|&i| overlaps(&all[i], next)).collect();
-        let mut pages = cx.pages.borrow_mut();
-        pages.retain(|c| !(c.id == id && c.from_ms == next && c.to_ms == to));
-        pages.insert(0, PageCursor { id, from_ms: next, to_ms: to, emitted: done });
+        pages.retain(|c| !(c.kind == PageKind::Transcript && c.id == id && c.from_ms == next && c.to_ms == to));
+        pages.insert(0, PageCursor { kind: PageKind::Transcript, id, from_ms: next, to_ms: to, emitted: done });
         pages.truncate(MAX_PAGE_CURSORS);
     }
+    drop(pages);
     let body = json!({
         "recording_id": id.to_string(),
         "language": transcript.language,
@@ -398,6 +413,85 @@ fn get_transcript<C: AppControl>(cx: &Context<C>, args: &Value) -> Outcome {
         "to_ms": to,
         "segments": segments,
         "truncated": next_from_ms.is_some() || shortened,
+        "next_from_ms": next_from_ms,
+    });
+    Ok(content_result(vec![text(body.to_string())]))
+}
+
+fn get_events<C: AppControl>(cx: &Context<C>, args: &Value) -> Outcome {
+    let id = recording_id(args)?;
+    let from = optional_ms(args, "from_ms")?.unwrap_or(0);
+    let to = optional_ms(args, "to_ms")?;
+    if to.is_some_and(|to| to <= from) {
+        return Err("`to_ms` must be greater than `from_ms`".into());
+    }
+    let (library, details) = details(cx, id)?;
+    if let Some(duration) = details.metadata.duration_ms {
+        check_range(from, to, duration)?;
+    }
+    if !details.events_available {
+        return Err(format!("Recording {id} has no recorded click/keystroke events."));
+    }
+    let range = match to {
+        Some(to) => format!("from {} to {}", clock(from), clock(to)),
+        None => format!("from {} to the end", clock(from)),
+    };
+    authorize(
+        cx,
+        &details,
+        ShareContent::Events,
+        format!("click and keystroke events of \"{}\" {range}", details.metadata.title),
+    )?;
+    let log = library
+        .events(id)
+        .map_err(library_error)?
+        .ok_or("the event log is no longer available")?;
+    let all = &log.events;
+    let end = to.or(details.metadata.duration_ms).unwrap_or(u64::MAX);
+    let in_range = |at_ms: u64, start: u64| at_ms >= start && at_ms < end;
+    let skip = cx
+        .pages
+        .borrow()
+        .iter()
+        .find(|c| c.kind == PageKind::Events && c.id == id && c.from_ms == from && c.to_ms == to)
+        .map(|c| c.emitted.clone())
+        .unwrap_or_default();
+    let mut order: Vec<usize> = (0..all.len()).filter(|i| in_range(all[*i].at_ms, from) && !skip.contains(i)).collect();
+    order.sort_by_key(|&i| (all[i].at_ms, i));
+
+    let (mut events, mut emitted, mut used, mut cut_at) = (Vec::new(), Vec::new(), 0, None);
+    for (position, &i) in order.iter().enumerate() {
+        let entry = serde_json::to_value(&all[i]).unwrap_or(Value::Null);
+        let size = entry.to_string().len();
+        if used + size <= TRANSCRIPT_BUDGET || events.is_empty() {
+            used += size;
+            events.push(entry);
+            emitted.push(i);
+            if used > TRANSCRIPT_BUDGET {
+                cut_at = order.get(position + 1).copied();
+                break;
+            }
+        } else {
+            cut_at = Some(i);
+            break;
+        }
+    }
+    let next_from_ms = cut_at.map(|i| all[i].at_ms.max(from));
+    let mut pages = cx.pages.borrow_mut();
+    pages.retain(|c| !(c.kind == PageKind::Events && c.id == id && c.from_ms == from && c.to_ms == to));
+    if let Some(next) = next_from_ms {
+        let done = skip.iter().chain(&emitted).copied().filter(|&i| in_range(all[i].at_ms, next)).collect();
+        pages.retain(|c| !(c.kind == PageKind::Events && c.id == id && c.from_ms == next && c.to_ms == to));
+        pages.insert(0, PageCursor { kind: PageKind::Events, id, from_ms: next, to_ms: to, emitted: done });
+        pages.truncate(MAX_PAGE_CURSORS);
+    }
+    drop(pages);
+    let body = json!({
+        "recording_id": id.to_string(),
+        "from_ms": from,
+        "to_ms": to,
+        "events": events,
+        "truncated": next_from_ms.is_some(),
         "next_from_ms": next_from_ms,
     });
     Ok(content_result(vec![text(body.to_string())]))
@@ -540,8 +634,12 @@ fn save_review<C>(cx: &Context<C>, args: &Value) -> Outcome {
         .filter(|s| !s.trim().is_empty())
         .ok_or("`summary` must be a non-empty string")?;
     let moment = |item: &Value| -> Result<KeyMoment, String> {
-        let at_ms = item.get("at_ms").and_then(Value::as_u64);
-        let note = item.get("note").and_then(Value::as_str);
+        let obj = item.as_object().ok_or("each key moment must be an object with `at_ms` and `note`")?;
+        if let Some(unknown) = obj.keys().find(|k| !matches!(k.as_str(), "at_ms" | "note")) {
+            return Err(format!("unknown field `{unknown}` in key_moments item (accepted: at_ms, note)"));
+        }
+        let at_ms = obj.get("at_ms").and_then(Value::as_u64);
+        let note = obj.get("note").and_then(Value::as_str);
         match (at_ms, note) {
             (Some(at_ms), Some(note)) => Ok(KeyMoment { at_ms, note: note.to_owned() }),
             _ => Err("each key moment needs `at_ms` (integer) and `note` (string)".into()),

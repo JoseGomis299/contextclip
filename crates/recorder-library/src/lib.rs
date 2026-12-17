@@ -12,9 +12,10 @@ mod types;
 
 pub use library::Library;
 pub use types::{
-    AudioSource, Finalization, HitKind, KeyMoment, LibraryError, LibraryWarning, Listing,
-    NewRecording, NewReview, PixelRegion, RecordingDetails, RecordingMetadata, RecordingState,
-    Review, Screenshot, SearchHit, Transcript, TranscriptSegment,
+    AudioSource, Finalization, HitKind, InputEvent, InputEventKind, InputLog, KeyMoment,
+    LibraryError, LibraryWarning, Listing, MouseButtonKind, NewRecording, NewReview, PixelRegion,
+    RecordingDetails, RecordingMetadata, RecordingState, Review, Screenshot, SearchHit, Transcript,
+    TranscriptSegment,
 };
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -116,6 +117,10 @@ impl RecordingPackage {
 
     pub fn transcript(&self) -> PathBuf {
         self.directory.join("transcript.json")
+    }
+
+    pub fn events(&self) -> PathBuf {
+        self.directory.join("events.json")
     }
 
     pub fn screenshots(&self) -> PathBuf {

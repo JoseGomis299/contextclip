@@ -31,6 +31,7 @@ const BUSY: &str = "another confirmation is already open in the app";
 #[serde(rename_all = "snake_case")]
 pub enum ShareContent {
     Transcript,
+    Events,
     Screenshot,
     Frames,
     Video,
@@ -40,6 +41,7 @@ impl ShareContent {
     fn wording(self) -> &'static str {
         match self {
             Self::Transcript => "the transcript",
+            Self::Events => "the click and keystroke event log",
             Self::Screenshot => "a screenshot",
             Self::Frames => "video frames",
             Self::Video => "the video file",
@@ -220,7 +222,7 @@ fn parse(request: &Map<String, Value>) -> Result<Question, String> {
     let content = request
         .get("content")
         .and_then(|content| ShareContent::deserialize(content).ok())
-        .ok_or("`content` must be transcript, screenshot, frames or video")?;
+        .ok_or("`content` must be transcript, events, screenshot, frames or video")?;
     let detail = required("detail", MAX_TEXT_CHARS)?;
     Ok(Question::Share(ShareRequest { client, recording_id, recording_title, content, detail }))
 }

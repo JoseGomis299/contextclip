@@ -26,10 +26,20 @@ pub const LEGACY_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26",
 
 const VERSION_META: &str = "io.modelcontextprotocol/protocolVersion";
 const CLIENT_INFO_META: &str = "io.modelcontextprotocol/clientInfo";
-const INSTRUCTIONS: &str = "Local screen recordings made with the Video Prompting app. \
-Metadata and search are free; transcripts, screenshots, frames and the video file are shared \
-only after the user approves each call in the app. After reviewing a recording, call \
-save_review once with a short summary and key moments.";
+const INSTRUCTIONS: &str = "\
+Local screen recordings made with the Video Prompting app.\n\
+- Metadata and search (`list_recordings`, `get_latest_recording`, `get_recording`, `search_recordings`) are free. \
+Content tools (`get_transcript`, `get_events`, `get_screenshot`, `get_frames`, `get_video`) and `start_recording` require \
+explicit user approval in the app on every call; request the smallest range that answers the question and never retry a declined call.\n\
+- Media time excludes pauses (e.g. 12 s recorded + 10 s paused + 3 s more = 00:15). Never convert timestamps to wall clock.\n\
+- Cheapest evidence order: read metadata first, then page `get_transcript` (microphone = user narration, application/system = recorded content) \
+and `get_events` (structured clicks & keystrokes on media time when available), then `get_screenshot` (user-selected regions at invocation time), \
+then `get_frames` (up to 8 PNGs around key cues), and `get_video` only when still frames cannot answer.\n\
+- Visual cues in frames: static base with growing marks = frozen-canvas explanation; fading yellow line = cursor trail; \
+expanding rings = clicks (cyan = left, orange = right, violet = middle); bottom-center dark chips = pressed keys and cyan-bordered shortcuts \
+(users can toggle capture off anytime with `Ctrl+Alt+K` or the toolbar for passwords, so missing chips/events do not mean no keys were pressed); \
+the floating recording toolbar is excluded from capture.\n\
+- After completing real analysis, call `save_review` once with a concise 1-3 sentence summary and `key_moments` (`at_ms`, `note`). Reading never creates a review.";
 
 /// A JSON-RPC protocol error (as opposed to a tool result with `isError`).
 #[derive(Debug)]
@@ -171,7 +181,7 @@ impl<C: AppControl> Server<C> {
             "server/discover" => Ok(json!({
                 "resultType": "complete",
                 "supportedVersions": supported_versions(),
-                "capabilities": {"tools": {}},
+                "capabilities": {"tools": {}, "prompts": {}},
                 "_meta": {"io.modelcontextprotocol/serverInfo": server_info()},
                 "instructions": INSTRUCTIONS,
             })),
@@ -186,6 +196,8 @@ impl<C: AppControl> Server<C> {
                 };
                 tools::call(&context, params)
             }
+            "prompts/list" => Ok(json!({"resultType": "complete", "prompts": prompts_list()})),
+            "prompts/get" => prompts_get(params),
             _ => Err(RpcError::new(-32601, format!("Method not found: {method}"))),
         }
     }
@@ -200,11 +212,73 @@ impl<C: AppControl> Server<C> {
             .unwrap_or(LEGACY_VERSIONS[0]);
         json!({
             "protocolVersion": version,
-            "capabilities": {"tools": {}},
+            "capabilities": {"tools": {}, "prompts": {}},
             "serverInfo": server_info(),
             "instructions": INSTRUCTIONS,
         })
     }
+}
+
+fn prompts_list() -> Value {
+    json!([
+        {
+            "name": "review_recording",
+            "description": "Guided workflow to analyze a Video Prompting recording using metadata, transcript, click/keystroke events, screenshots, and targeted frames, then save one timestamped review.",
+            "arguments": [
+                {
+                    "name": "id",
+                    "description": "Optional 32-hex recording id; omit to review the most recently finalized recording.",
+                    "required": false
+                }
+            ]
+        }
+    ])
+}
+
+fn prompts_get(params: &Value) -> Result<Value, RpcError> {
+    let name = params
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or_else(|| RpcError::new(-32602, "prompts/get needs a prompt name"))?;
+    if name != "review_recording" {
+        return Err(RpcError::new(-32602, format!("Unknown prompt: {name}")));
+    }
+    let id = match params.get("arguments") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(map)) => {
+            if let Some(unknown) = map.keys().find(|k| k.as_str() != "id") {
+                return Err(RpcError::new(-32602, format!("Unknown prompt argument: {unknown}")));
+            }
+            match map.get("id") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_owned()),
+                Some(_) => return Err(RpcError::new(-32602, "Prompt argument `id` must be a non-empty string")),
+            }
+        }
+        Some(_) => return Err(RpcError::new(-32602, "`arguments` must be an object")),
+    };
+    let target = match id {
+        Some(id) => format!("recording `{id}` via `get_recording`"),
+        None => "the latest finalized recording via `get_latest_recording`".to_owned(),
+    };
+    let text = format!(
+        "Review {target} following these steps:\n\
+         1. Inspect metadata first (duration, title, target, audio sources, screenshots, transcript status, events status, review count).\n\
+         2. Request the cheapest approved evidence needed: page `get_transcript` and (when available) `get_events` to pinpoint exact spoken cues, clicks, and shortcuts on the pause-excluded media timeline.\n\
+         3. Fetch relevant `get_screenshot` images (user-chosen emphasis at invocation time) and targeted `get_frames` (up to 8 PNGs per call) around key moments; use `get_video` only if still frames cannot answer. Never retry a declined approval.\n\
+         4. Correlate narration, structured click/key events, screenshots, and on-frame cues (cyan=left click, orange=right, violet=middle, bottom keychips, frozen-canvas marks). Note that missing key events can mean the user toggled `Ctrl+Alt+K` off for privacy.\n\
+         5. Answer clearly with `mm:ss` timestamps and inspected evidence, then call `save_review` once with a concise 1-3 sentence summary and `key_moments`."
+    );
+    Ok(json!({
+        "resultType": "complete",
+        "description": "Guided Video Prompting recording review",
+        "messages": [
+            {
+                "role": "user",
+                "content": { "type": "text", "text": text }
+            }
+        ]
+    }))
 }
 
 fn server_info() -> Value {

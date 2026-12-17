@@ -10,7 +10,7 @@
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use recorder_audio::{
     AudioCapture, AudioChunk, AudioEvent, AudioSource as AudioKind, SharedClock, WavSampleFormat, WavWriter,
@@ -189,6 +189,10 @@ impl MediaSession for LiveSession {
 
     fn frame_size(&self) -> Size {
         self.frame_size
+    }
+
+    fn position(&self) -> Duration {
+        self.recorder.position()
     }
 
     fn take_notices(&mut self) -> Vec<String> {

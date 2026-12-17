@@ -135,7 +135,7 @@ fn invalid_requests_get_an_error_and_never_reach_the_user() {
         ),
         (
             share("content", "passwords"),
-            "{\"id\":\"4242-1\",\"approved\":false,\"error\":\"malformed request: `content` must be transcript, screenshot, frames or video\"}\n",
+            "{\"id\":\"4242-1\",\"approved\":false,\"error\":\"malformed request: `content` must be transcript, events, screenshot, frames or video\"}\n",
         ),
         (
             share("detail", &"x".repeat(1_001)),
@@ -222,6 +222,7 @@ fn share_prompt_names_client_recording_content_and_scope() {
     );
     for (content, wording) in [
         (ShareContent::Transcript, "the transcript"),
+        (ShareContent::Events, "the click and keystroke event log"),
         (ShareContent::Screenshot, "a screenshot"),
         (ShareContent::Video, "the video file"),
     ] {

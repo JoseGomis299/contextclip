@@ -23,6 +23,7 @@ const ERROR_PIPE_BUSY: i32 = 231;
 #[serde(rename_all = "snake_case")]
 pub enum ShareContent {
     Transcript,
+    Events,
     Screenshot,
     Frames,
     Video,

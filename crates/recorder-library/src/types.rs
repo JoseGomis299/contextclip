@@ -28,6 +28,36 @@ pub struct Transcript {
     pub segments: Vec<TranscriptSegment>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MouseButtonKind {
+    Left,
+    Right,
+    Middle,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum InputEventKind {
+    Click { button: MouseButtonKind, x: u32, y: u32 },
+    Key { label: String, is_chord: bool },
+}
+
+/// One mouse click or keystroke stamped on the pause-excluded media timeline.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct InputEvent {
+    pub at_ms: u64,
+    #[serde(flatten)]
+    pub kind: InputEventKind,
+}
+
+/// Structured input log (`events.json`), recorded only while the input overlay
+/// is enabled.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct InputLog {
+    pub events: Vec<InputEvent>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct KeyMoment {
     pub at_ms: u64,
@@ -120,6 +150,8 @@ pub struct RecordingDetails {
     pub video: PathBuf,
     pub narration: Option<PathBuf>,
     pub transcript_available: bool,
+    #[serde(default)]
+    pub events_available: bool,
     pub screenshots: Vec<Screenshot>,
 }
 

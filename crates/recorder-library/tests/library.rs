@@ -435,3 +435,25 @@ fn a_corrupt_recording_is_reported_without_hiding_the_others() {
     assert_eq!(library.latest().unwrap().map(|r| r.id), Some(newer));
     assert_eq!(library.search("older", 10).unwrap().len(), 1);
 }
+
+#[test]
+fn input_events_round_trip_and_stay_hidden_until_finalized() {
+    use recorder_library::{InputEvent, InputEventKind, InputLog, MouseButtonKind};
+
+    let root = TempRoot::new();
+    let library = Library::open(root.path()).unwrap();
+    let pkg = library.create_recording(new_recording("clicks and keys")).unwrap();
+    let log = InputLog {
+        events: vec![
+            InputEvent { at_ms: 500, kind: InputEventKind::Click { button: MouseButtonKind::Left, x: 120, y: 240 } },
+            InputEvent { at_ms: 900, kind: InputEventKind::Key { label: "Ctrl+S".into(), is_chord: true } },
+        ],
+    };
+    library.write_events(pkg.id(), &log).unwrap();
+    assert!(matches!(library.events(pkg.id()), Err(LibraryError::NotFound(_))));
+
+    library.finalize(pkg.id(), finalization(10)).unwrap();
+    let details = library.get(pkg.id()).unwrap();
+    assert!(details.events_available);
+    assert_eq!(library.events(pkg.id()).unwrap(), Some(log));
+}

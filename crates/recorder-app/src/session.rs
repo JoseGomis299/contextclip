@@ -11,10 +11,17 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use recorder_audio::CaptureSource;
 use recorder_interaction::{RegionCapture, RgbaLayer, Size};
-use recorder_library::{AudioSource, Finalization, Library, NewRecording, PixelRegion, RecordingPackage, Transcript};
+use recorder_library::{
+    AudioSource, Finalization, InputEvent, InputEventKind, InputLog, Library, NewRecording, PixelRegion,
+    RecordingPackage, Transcript,
+};
+
+/// Upper bound on structured input events stored per recording in `events.json`.
+const MAX_RECORDED_EVENTS: usize = 50_000;
 
 use crate::backend::{BackendError, Frame, RecorderBackend};
 use crate::pixels::crop_bgra;
@@ -77,6 +84,10 @@ pub trait MediaSession {
     fn set_overlay(&mut self, overlay: Option<RgbaLayer>);
     fn latest_frame(&mut self) -> Option<Frame>;
     fn frame_size(&self) -> Size;
+    /// Current media timeline position (pauses excluded).
+    fn position(&self) -> Duration {
+        Duration::ZERO
+    }
     /// Messages raised while recording, e.g. an audio device that was lost.
     fn take_notices(&mut self) -> Vec<String> {
         Vec::new()
@@ -100,6 +111,7 @@ pub trait Transcriber: Send + Sync + 'static {
 struct Active<S> {
     package: RecordingPackage,
     session: S,
+    events: Vec<InputEvent>,
 }
 
 pub struct LibraryBackend<M: Media> {
@@ -194,27 +206,39 @@ impl<M: Media> RecorderBackend for LibraryBackend<M> {
             package = Some(created.clone());
             Ok(created)
         };
-        let started = self
-            .media
-            .start(StartRequest { source: &source, audio }, &mut create)
-            .map_err(|error| err(format!("cannot start recording: {error}")))?;
+        let started = match self.media.start(StartRequest { source: &source, audio }, &mut create) {
+            Ok(started) => started,
+            Err(error) => {
+                if let Some(orphan) = package {
+                    let _ = std::fs::remove_dir_all(orphan.directory());
+                }
+                return Err(err(format!("cannot start recording: {error}")));
+            }
+        };
         let package = package.ok_or_else(|| err("cannot start recording: no package was created"))?;
         for notice in started.notices {
             self.notify(notice);
         }
-        self.active = Some(Active { package, session: started.session });
+        self.active = Some(Active { package, session: started.session, events: Vec::new() });
         Ok(())
     }
 
     /// Ends the recording whatever happens: a session that fails to stop or
     /// finalize is reported as a notice, and the shell returns to idle.
     fn stop(&mut self) -> Result<(), BackendError> {
-        let Active { package, session } = self.active.take().ok_or_else(|| err("not recording"))?;
+        let Active { package, session, events } = self.active.take().ok_or_else(|| err("not recording"))?;
         let finalized = session
             .stop()
             .and_then(|report| self.library.finalize(package.id(), report).map_err(|error| error.to_string()));
         match finalized {
-            Ok(_) => self.transcribe_in_background(&package),
+            Ok(_) => {
+                if !events.is_empty()
+                    && let Err(error) = self.library.write_events(package.id(), &InputLog { events })
+                {
+                    self.notify(format!("Input events not saved: {error}"));
+                }
+                self.transcribe_in_background(&package);
+            }
             Err(error) => self.notify(format!("Recording could not be finalized: {error}")),
         }
         Ok(())
@@ -286,5 +310,18 @@ impl<M: Media> RecorderBackend for LibraryBackend<M> {
             }
         }
         std::mem::take(&mut *self.notices.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))
+    }
+
+    fn record_input_event(&mut self, event: InputEventKind) {
+        let Some(active) = self.active.as_mut() else { return };
+        if active.events.len() >= MAX_RECORDED_EVENTS {
+            return;
+        }
+        let at_ms = u64::try_from(active.session.position().as_millis()).unwrap_or(u64::MAX);
+        active.events.push(InputEvent { at_ms, kind: event });
+    }
+
+    fn finish_background_work(&mut self) {
+        self.wait_for_transcriptions();
     }
 }

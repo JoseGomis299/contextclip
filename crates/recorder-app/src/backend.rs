@@ -7,6 +7,7 @@
 use std::fmt;
 
 use recorder_interaction::{ComposedFrame, RegionCapture, RgbaLayer, Size};
+use recorder_library::InputEventKind;
 
 use crate::sources::{AudioSettings, Source};
 
@@ -59,6 +60,11 @@ pub trait RecorderBackend {
     fn take_notices(&mut self) -> Vec<String> {
         Vec::new()
     }
+    /// Appends one click or keystroke event stamped at the current media time.
+    fn record_input_event(&mut self, _event: InputEventKind) {}
+    /// Waits for any in-flight background work (such as Whisper transcription)
+    /// before the app exits.
+    fn finish_background_work(&mut self) {}
 }
 
 impl<B: RecorderBackend + ?Sized> RecorderBackend for Box<B> {
@@ -103,6 +109,12 @@ impl<B: RecorderBackend + ?Sized> RecorderBackend for Box<B> {
     }
     fn take_notices(&mut self) -> Vec<String> {
         (**self).take_notices()
+    }
+    fn record_input_event(&mut self, event: InputEventKind) {
+        (**self).record_input_event(event)
+    }
+    fn finish_background_work(&mut self) {
+        (**self).finish_background_work()
     }
 }
 

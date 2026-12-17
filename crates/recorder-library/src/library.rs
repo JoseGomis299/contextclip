@@ -158,6 +158,7 @@ impl Library {
             video: package.video(),
             narration: narration.is_file().then_some(narration),
             transcript_available: package.transcript().is_file(),
+            events_available: package.events().is_file(),
             screenshots,
         })
     }
@@ -173,6 +174,20 @@ impl Library {
     pub fn transcript(&self, id: RecordingId) -> Result<Option<Transcript>> {
         self.finalized(id)?;
         read_optional(&self.package(id).transcript())
+    }
+
+    /// Writes (or replaces) the structured click/keystroke event log atomically;
+    /// the recording may still be in progress or already finalized.
+    pub fn write_events(&self, id: RecordingId, log: &InputLog) -> Result<()> {
+        self.metadata(id)?;
+        write_atomic(&self.package(id).events(), &to_json(log)?)?;
+        Ok(())
+    }
+
+    /// Reads `events.json` for a finalized recording, or `None` if absent.
+    pub fn events(&self, id: RecordingId) -> Result<Option<InputLog>> {
+        self.finalized(id)?;
+        read_optional(&self.package(id).events())
     }
 
     /// Appends a completed review as a new numbered file; never overwrites.
