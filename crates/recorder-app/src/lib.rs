@@ -21,6 +21,7 @@ pub mod picker;
 pub mod pixels;
 pub mod remote_setup;
 pub mod session;
+pub mod setup_ui;
 pub mod sources;
 pub mod status;
 pub mod toolbar;
