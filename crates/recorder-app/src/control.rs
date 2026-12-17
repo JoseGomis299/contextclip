@@ -69,6 +69,8 @@ pub enum RecordingMode {
     /// Use whichever source is currently selected in the app.
     #[default]
     Selected,
+    /// Choose a display or window and capture options in the app before starting.
+    Setup,
     AudioMic,
     AudioMicAndSystem,
     AudioSystem,
@@ -230,7 +232,7 @@ fn parse(request: &Map<String, Value>) -> Result<Question, String> {
         let mode = match request.get("mode") {
             None | Some(Value::Null) => RecordingMode::Selected,
             Some(value) => RecordingMode::deserialize(value)
-                .map_err(|_| "`mode` must be selected, audio_mic, audio_mic_and_system or audio_system".to_owned())?,
+                .map_err(|_| "`mode` must be selected, setup, audio_mic, audio_mic_and_system or audio_system".to_owned())?,
         };
         return Ok(Question::Recording(RecordingRequest {
             client,
@@ -254,7 +256,7 @@ fn parse(request: &Map<String, Value>) -> Result<Question, String> {
 /// Shown text: control characters become spaces (newlines too unless
 /// `multiline`) and bidirectional overrides are dropped, so a requester
 /// cannot disguise what is being asked.
-fn shown(text: &str, multiline: bool) -> String {
+pub(crate) fn shown(text: &str, multiline: bool) -> String {
     text.chars()
         .filter(|c| !matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
         .map(|c| if c.is_control() && !(multiline && c == '\n') { ' ' } else { c })

@@ -7,6 +7,7 @@ mod camera;
 pub mod control;
 mod hooks;
 mod layered;
+mod setup;
 mod tray;
 
 use std::cell::RefCell;
@@ -48,7 +49,7 @@ use crate::desktop;
 use crate::input_hud::{InputHudState, KeyToken, MouseButton, render_input_hud};
 use crate::mapping::SourceMapping;
 use crate::picker::{PickerEvent, PickerSession, PickerStep};
-use crate::sources::{AudioOnlyMode, ScreenRect, Source};
+use crate::sources::{AudioOnlyMode, ScreenRect, Source, SourceKind};
 use crate::toolbar::{ToolbarItem, ToolbarSnapshot, ToolbarState, render_toolbar};
 use crate::pixels::{compose_canvas_window, compose_picker_window, premultiplied_bgra};
 use camera::{CameraCapture, CameraDevice, list_cameras};
@@ -192,8 +193,9 @@ struct App {
     selected_camera: Option<String>,
     /// Last PiP camera rectangle remembered within this session.
     last_camera_rect: Option<ScreenRect>,
-    /// Previous source to restore after a one-shot remote audio-only recording stops.
+    /// Local choices to restore after a one-shot remote recording stops.
     restore_source_after_stop: Option<Source>,
+    restore_camera_after_stop: Option<bool>,
     /// Recording requests from the control pipe (MCP server).
     remote: Option<mpsc::Receiver<RemoteStart>>,
 }
@@ -287,6 +289,7 @@ pub fn run(backend: Box<dyn RecorderBackend>, control: Option<ControlPipe>) -> R
         selected_camera: None,
         last_camera_rect: None,
         restore_source_after_stop: None,
+        restore_camera_after_stop: None,
         remote,
     };
     APP.with(|cell| *cell.borrow_mut() = Some(app));
@@ -317,6 +320,56 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 
 fn point(lparam: LPARAM) -> PreviewPoint {
     PreviewPoint { x: i32::from(lparam.0 as u16 as i16), y: i32::from((lparam.0 >> 16) as u16 as i16) }
+}
+
+fn desktop_sources() -> Vec<Source> {
+    let mut sources = desktop::monitor_sources();
+    sources.extend(desktop::window_sources());
+    sources
+}
+
+fn selectable_sources(mut sources: Vec<Source>) -> Vec<Source> {
+    sources.extend(AudioOnlyMode::ALL.map(Source::audio_only));
+    sources
+}
+
+#[cfg(test)]
+#[test]
+fn capture_choices_include_all_fixed_audio_modes_without_desktop_targets() {
+    let choices = selectable_sources(Vec::new());
+    let labels: Vec<_> = choices.iter().map(Source::label).collect();
+    assert_eq!(labels, ["Audio only (microphone)", "Audio only (microphone + system)", "Audio only (system)"]);
+    for (source, mode) in choices.iter().zip(AudioOnlyMode::ALL) {
+        assert!(same_target(source, &Source::audio_only(mode)));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn capture_choices_preserve_tray_source_order() {
+    let monitor = Source {
+        handle: 1,
+        name: "Display".into(),
+        kind: SourceKind::Monitor { primary: true },
+        bounds: ScreenRect { x: 0, y: 0, width: 1920, height: 1080 },
+    };
+    let mut window = monitor.clone();
+    window.handle = 2;
+    window.name = "Window".into();
+    window.kind = SourceKind::Window { process_id: 3, process_name: None };
+    let desktop = [monitor, window];
+    let choices = selectable_sources(desktop.to_vec());
+    assert_eq!(choices[..desktop.len()], desktop);
+    assert_eq!(choices[desktop.len()..], AudioOnlyMode::ALL.map(Source::audio_only));
+}
+
+fn same_target(a: &Source, b: &Source) -> bool {
+    a.handle == b.handle && match (&a.kind, &b.kind) {
+        (SourceKind::Monitor { .. }, SourceKind::Monitor { .. }) => true,
+        (SourceKind::Window { process_id: a, .. }, SourceKind::Window { process_id: b, .. }) => a == b,
+        (SourceKind::AudioOnly { mode: a }, SourceKind::AudioOnly { mode: b }) => a == b,
+        _ => false,
+    }
 }
 
 impl App {
@@ -388,35 +441,33 @@ impl App {
         if self.controller.state().phase != Phase::Idle {
             return Decision::Failed(Refusal::AlreadyRecording.to_string());
         }
-        let requested_audio = match job.request.mode {
-            RecordingMode::Selected => None,
-            RecordingMode::AudioMic => Some(Source::audio_only(AudioOnlyMode::Microphone)),
-            RecordingMode::AudioMicAndSystem => Some(Source::audio_only(AudioOnlyMode::MicrophoneAndSystem)),
-            RecordingMode::AudioSystem => Some(Source::audio_only(AudioOnlyMode::System)),
-        };
-        let Some(source_label) = requested_audio
-            .as_ref()
-            .map(Source::label)
-            .or_else(|| self.controller.backend().selected_source().map(Source::label))
-        else {
-            self.warn("An AI assistant asked to start recording, but no source is selected. Choose one under Source in the tray menu, then ask again.");
-            return Decision::Failed("no recording source is selected in the app".into());
+        let (source, setup) = match self.confirm_remote(job, remaining) {
+            Ok(confirmed) => confirmed,
+            Err(decision) => return decision,
         };
         let previous_source = self.controller.backend().selected_source().cloned();
-        let audio_only = requested_audio.is_some() || previous_source.as_ref().is_some_and(Source::is_audio_only);
-        let prompt = recording_prompt(&job.request, Some(&source_label), audio_only);
-        let answer = confirm_recording_request(&prompt, remaining);
-        if answer != Answer::Yes {
-            return if answer == Answer::TimedOut { Decision::TimedOut } else { Decision::Declined };
-        }
-        let switched_for_remote = requested_audio.is_some();
-        if let Some(audio_source) = requested_audio
-            && let Err(error) = self.controller.backend_mut().select_source(audio_source)
+        let switched_for_remote = source.is_some();
+        if let Some(source) = source
+            && let Err(error) = self.controller.backend_mut().select_source(source)
         {
             self.warn(&format!("Recording requested by an AI assistant did not start: {error}"));
             return Decision::Failed(error.to_string());
         }
+        if let Some(options) = setup {
+            self.controller.backend_mut().set_audio_settings(options.audio);
+        }
         let result = self.controller.start_remote(&job.request.description, |_| true);
+        if let Some(options) = setup {
+            // The backend takes its audio plan at start; later sessions use the configured defaults.
+            self.controller.backend_mut().set_audio_settings(self.config.audio());
+            if result.is_ok() {
+                let previous_camera = self.controller.state().camera;
+                self.restore_camera_after_stop = Some(previous_camera);
+                if previous_camera != options.camera {
+                    let _ = self.controller.handle(Request::ToggleCamera);
+                }
+            }
+        }
         if switched_for_remote {
             if result.is_ok() {
                 self.restore_source_after_stop = previous_source;
@@ -440,6 +491,48 @@ impl App {
                 self.warn(&format!("Recording requested by an AI assistant did not start: {refusal}"));
                 Decision::Failed(refusal.to_string())
             }
+        }
+    }
+
+    fn confirm_remote(
+        &mut self, job: &RemoteStart, remaining: Duration,
+    ) -> std::result::Result<(Option<Source>, Option<setup::Options>), Decision> {
+        let selected = self.controller.backend().selected_source();
+        let audio_source = match job.request.mode {
+            RecordingMode::Setup => {
+                let desktop = desktop_sources();
+                let first_video = (!desktop.is_empty()).then_some(0);
+                let sources = selectable_sources(desktop);
+                let initial = selected.and_then(|selected| sources.iter().position(|source| same_target(source, selected)))
+                    .or(first_video);
+                let (index, options) = setup::ask(self.hwnd, &sources, initial, job.deadline)?;
+                let chosen = &sources[index];
+                let current = if chosen.is_audio_only() {
+                    Some(chosen.clone())
+                } else {
+                    // A desktop source could disappear or have its handle reused while the dialog is open.
+                    desktop_sources().into_iter().find(|source| same_target(source, chosen))
+                };
+                if Instant::now() >= job.deadline {
+                    return Err(Decision::TimedOut);
+                }
+                let source = current.ok_or_else(|| Decision::Failed("the chosen display or window is no longer available".into()))?;
+                return Ok((Some(source), options));
+            }
+            RecordingMode::Selected => None,
+            RecordingMode::AudioMic => Some(Source::audio_only(AudioOnlyMode::Microphone)),
+            RecordingMode::AudioMicAndSystem => Some(Source::audio_only(AudioOnlyMode::MicrophoneAndSystem)),
+            RecordingMode::AudioSystem => Some(Source::audio_only(AudioOnlyMode::System)),
+        };
+        let Some(source) = audio_source.as_ref().or(selected) else {
+            self.warn("An AI assistant asked to start recording, but no source is selected. Choose one under Source in the tray menu, then ask again.");
+            return Err(Decision::Failed("no recording source is selected in the app".into()));
+        };
+        let prompt = recording_prompt(&job.request, Some(&source.label()), source.is_audio_only());
+        match confirm_recording_request(&prompt, remaining) {
+            Answer::Yes => Ok((audio_source, None)),
+            Answer::No => Err(Decision::Declined),
+            Answer::TimedOut => Err(Decision::TimedOut),
         }
     }
 
@@ -484,6 +577,11 @@ impl App {
             if let Some(prev) = self.restore_source_after_stop.take() {
                 let _ = self.controller.backend_mut().select_source(prev);
             }
+            if let Some(camera) = self.restore_camera_after_stop.take()
+                && camera != state.camera
+            {
+                let _ = self.controller.handle(Request::ToggleCamera);
+            }
         }
         self.sync_toolbar();
         self.sync_input_hud();
@@ -494,12 +592,9 @@ impl App {
 
     /// The "Source" submenu: monitors, windows, then audio-only modes; fixed while recording.
     fn source_menu(&mut self, active: bool) -> Option<windows::Win32::UI::WindowsAndMessaging::HMENU> {
-        self.sources = desktop::monitor_sources();
-        self.sources.extend(desktop::window_sources());
-        let audio_start = self.sources.len();
-        for mode in AudioOnlyMode::ALL {
-            self.sources.push(Source::audio_only(mode));
-        }
+        let desktop = desktop_sources();
+        let audio_start = desktop.len();
+        self.sources = selectable_sources(desktop);
         let selected = self.controller.backend().selected_source().map(|source| source.handle);
         // SAFETY: the submenu is owned by the parent menu once appended and
         // destroyed with it; labels are copied by `AppendMenuW`.

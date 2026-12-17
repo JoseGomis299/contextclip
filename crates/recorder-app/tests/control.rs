@@ -107,9 +107,30 @@ fn recording_request_accepts_optional_audio_only_modes_and_rejects_unknown_mode(
     let bad = r#"{"id":"m-2","type":"request_recording","client":"pi","description":"x","mode":"webcam"}"#;
     assert_eq!(
         reply(bad, &bad_fake),
-        "{\"id\":\"m-2\",\"approved\":false,\"error\":\"malformed request: `mode` must be selected, audio_mic, audio_mic_and_system or audio_system\"}\n"
+        "{\"id\":\"m-2\",\"approved\":false,\"error\":\"malformed request: `mode` must be selected, setup, audio_mic, audio_mic_and_system or audio_system\"}\n"
     );
     assert!(bad_fake.asked().is_empty());
+}
+
+#[test]
+fn capture_setup_uses_the_local_decision_on_the_control_channel() {
+    let line = b"{\"id\":\"setup\",\"type\":\"request_recording\",\"client\":\"pi\",\"description\":\"demo\",\"mode\":\"setup\"}\n";
+    for (decision, expected) in [
+        (Decision::Approved, "{\"id\":\"setup\",\"approved\":true}\n"),
+        (Decision::Declined, "{\"id\":\"setup\",\"approved\":false}\n"),
+        (Decision::TimedOut, "{\"id\":\"setup\",\"approved\":false}\n"),
+        (
+            Decision::Failed("capture did not start".into()),
+            "{\"id\":\"setup\",\"approved\":false,\"error\":\"capture did not start\"}\n",
+        ),
+    ] {
+        let fake = Fake::new(decision);
+        let mut written = Vec::new();
+        serve(Cursor::new(line), &mut written, &fake).unwrap();
+        assert_eq!(String::from_utf8(written).unwrap(), expected);
+        assert!(matches!(fake.asked().as_slice(), [Question::Recording(request)]
+            if request.client == "pi" && request.description == "demo" && request.mode == RecordingMode::Setup));
+    }
 }
 
 #[test]
@@ -310,10 +331,13 @@ fn recording_request_accepts_all_modes_and_rejects_invalid_types_and_casing() {
             vec![Question::Recording(RecordingRequest { client: "pi".into(), description: "d".into(), mode: expected })]
         );
     }
-    for bad in ["\"\"", "\"AUDIO_MIC\"", "\"webcam\"", "123", "true", "{}", "[]"] {
+    for bad in ["\"\"", "\"Setup\"", "\"AUDIO_MIC\"", "\"webcam\"", "123", "true", "{}", "[]"] {
         let fake = Fake::new(Decision::Approved);
         let line = format!(r#"{{"id":"bad","type":"request_recording","client":"pi","description":"d","mode":{bad}}}"#);
-        assert!(reply(&line, &fake).contains("\"approved\":false"));
+        assert_eq!(
+            reply(&line, &fake),
+            "{\"id\":\"bad\",\"approved\":false,\"error\":\"malformed request: `mode` must be selected, setup, audio_mic, audio_mic_and_system or audio_system\"}\n"
+        );
         assert!(fake.asked().is_empty(), "invalid mode {bad} must not reach decider");
     }
 }

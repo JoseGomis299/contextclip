@@ -53,12 +53,23 @@ decider); the pipe and dialogs in `src/win/control.rs`.
   naming the client, the content kind (transcript, a screenshot, video frames,
   the video file), the recording title and id, and the exact scope from the
   request's `detail` (time range, screenshot number, frame count).
-- **`request_recording`** shows the start-recording confirmation with the
-  client, the currently selected source and the client's description. On
+- **`request_recording` with `"mode": "setup"`** opens the Capture setup picker
+  directly, with no separate permission dialog. For a display or window,
+  microphone, camera, and audio are optional and start off (system mix for a
+  display, that application's process
+  tree for a window). For audio only, choose **Microphone**, **Microphone +
+  System**, or **System**; those devices are shown as fixed and camera is
+  unavailable. Only **Start** begins capture. Cancel, Esc, the close button,
+  and timeout do not start a recording or save settings. The choices apply to
+  this recording, not `config.toml`.
+- **`request_recording` with `"mode": "selected"` (also the default)** shows
+  the start-recording confirmation with the client, the currently selected
+  source and the client's description. On
   Yes the app starts recording that source; the reply is `approved: true`
   only if recording actually started. With no source selected, or while
   already recording, the reply is a refusal with an `error` (the tray asks
-  you to pick a source).
+  you to pick a source). The modes `audio_mic`, `audio_mic_and_system`, and
+  `audio_system` keep their separate audio-only confirmations.
 - **Timeout.** A dialog left unanswered for 120 s closes itself and the
   reply is `approved: false`.
 - **One dialog at a time.** A request arriving while another confirmation is
@@ -107,4 +118,6 @@ cargo test --manifest-path crates/recorder-app/Cargo.toml -- --ignored --test-th
 cargo test --manifest-path crates/recorder-app/Cargo.toml --test control_pipe -- --ignored
 # Shows a self-closing message box for ~1 s (auto-decline watchdog):
 cargo test --manifest-path crates/recorder-app/Cargo.toml --test control_dialog -- --ignored
+# Shows native Capture setup for ~2 s using a synthetic source and no capture:
+cargo test -p recorder-app --lib win::setup::tests::capture_setup_dialog_times_out_without_capture -- --ignored --exact
 ```
