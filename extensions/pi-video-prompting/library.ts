@@ -109,7 +109,8 @@ export function loadRecording(root: string, id: string): LoadedRecording | undef
 	const hasVideo = fs.existsSync(videoCandidate);
 	const isAudioOnly =
 		!hasVideo &&
-		(metadata.encoder === "audio-only (wav)" || metadata.source.toLowerCase().startsWith("audio only"));
+		(metadata.encoder === "audio-only (wav)" ||
+			(typeof metadata.source === "string" && metadata.source.toLowerCase().startsWith("audio only")));
 	const narrationCandidate = path.join(dir, "narration.wav");
 	const systemCandidate = path.join(dir, "system.wav");
 

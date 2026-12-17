@@ -284,13 +284,10 @@ pub fn share_prompt(request: &ShareRequest) -> String {
 }
 
 /// The confirmation text for a remote recording request; `source` is what
-/// would be captured.
-pub fn recording_prompt(request: &RecordingRequest, source: Option<&str>) -> String {
-    let kind = if source.is_some_and(|s| s.to_ascii_lowercase().starts_with("audio only")) {
-        "an audio-only recording"
-    } else {
-        "a screen recording"
-    };
+/// would be captured and `audio_only` comes from the actual typed `Source`,
+/// never from untrusted window-title prefixes.
+pub fn recording_prompt(request: &RecordingRequest, source: Option<&str>, audio_only: bool) -> String {
+    let kind = if audio_only { "an audio-only recording" } else { "a screen recording" };
     let target = source.map(|source| format!(" of {}", shown(source, false))).unwrap_or_default();
     format!(
         "\"{}\" is asking to start {kind}{target}:\n\n{}\n\n\

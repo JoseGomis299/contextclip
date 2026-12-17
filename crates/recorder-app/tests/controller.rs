@@ -250,6 +250,12 @@ fn audio_only_mode_refuses_visual_actions_and_updates_tooltip() {
     assert!(app.state().input_overlay);
     app.handle(Request::TogglePause).unwrap();
     assert_eq!(app.tooltip(), "Video Prompting: ❚❚ paused (audio)");
+    assert!(matches!(app.handle(Request::ToggleTrail), Err(Refusal::AudioOnly)));
+    assert!(matches!(app.handle(Request::ToggleInputOverlay), Err(Refusal::AudioOnly)));
+    assert!(!app.tooltip().contains("cursor trail"));
     app.handle(Request::ToggleRecording).unwrap();
     assert!(!app.state().audio_only);
+    assert!(app.tooltip().contains("cursor trail"));
+    app.handle(Request::ToggleTrail).unwrap();
+    app.handle(Request::ToggleInputOverlay).unwrap();
 }

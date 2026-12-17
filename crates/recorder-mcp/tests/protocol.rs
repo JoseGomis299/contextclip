@@ -827,6 +827,44 @@ fn audio_only_recording_reports_audio_media_serves_get_audio_and_refuses_video_t
 }
 
 #[test]
+fn missing_video_file_on_video_recording_is_not_mislabeled_as_audio_only() {
+    let root = TempRoot::new();
+    let library = Library::open(root.path()).unwrap();
+    let pkg = library
+        .create_recording(NewRecording {
+            title: "Missing mp4".into(),
+            source: "monitor \"Monitor 1\" (1920x1080)".into(),
+            audio: vec![AudioSource::Microphone],
+        })
+        .unwrap();
+    library
+        .finalize(
+            pkg.id(),
+            Finalization {
+                duration: Duration::from_secs(5),
+                encoder: "hardware: Quick Sync".into(),
+                frames_written: 150,
+                frames_dropped: 0,
+            },
+        )
+        .unwrap();
+    let id = pkg.id().to_string();
+
+    let app = FakeApp::answering(Ok(true));
+    let meta = call(root.path(), &app, "get_recording", json!({"id": id}));
+    assert_eq!(meta["structuredContent"]["recording"]["media"], "video");
+
+    let vid = call(root.path(), &app, "get_video", json!({"id": id}));
+    assert_eq!(vid["isError"], true);
+    assert_eq!(text_of(&vid), format!("Recording {id} has no video file."));
+
+    let frames = call(root.path(), &app, "get_frames", json!({"id": id, "from_ms": 0, "to_ms": 2000}));
+    assert_eq!(frames["isError"], true);
+    assert_eq!(text_of(&frames), format!("Recording {id} has no video file."));
+    assert!(app.requests.borrow().is_empty());
+}
+
+#[test]
 #[ignore = "needs VIDEO_PROMPTING_SAMPLE_MP4 pointing at a real MP4"]
 fn extracts_png_frames_from_a_real_mp4() {
     let path = std::env::var_os("VIDEO_PROMPTING_SAMPLE_MP4").expect("set VIDEO_PROMPTING_SAMPLE_MP4");

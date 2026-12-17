@@ -122,6 +122,7 @@ export async function requestRecording(options: RequestRecordingOptions): Promis
 						};
 					}
 					const child = spawn(exe, [], { detached: true, stdio: "ignore", windowsHide: false });
+					child.on("error", () => {});
 					child.unref();
 					launched = true;
 				}

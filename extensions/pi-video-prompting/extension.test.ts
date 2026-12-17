@@ -331,3 +331,88 @@ test("requestRecording sends newline-framed JSON with mode over a named pipe and
 		await new Promise<void>((resolve) => server.close(() => resolve()));
 	}
 });
+
+test("Pi extension guards concurrent /rec requests (including during select) and rejects unfinalized/traversal attach", async () => {
+	const root = makeTempRoot();
+	try {
+		const unfinalizedId = "cccccccccccccccccccccccccccccccc";
+		writeRecording(root, unfinalizedId, { state: "recording" });
+
+		const commands = new Map<string, { handler: (args: string, ctx: unknown) => Promise<void> }>();
+		let widgetLines: string[] | undefined;
+		const warnings: string[] = [];
+		let reqCount = 0;
+		let releaseReq!: () => void;
+		let releaseSelect!: (choice: string | undefined) => void;
+
+		const mockPi = {
+			registerCommand(name: string, def: { handler: (args: string, ctx: unknown) => Promise<void> }) {
+				commands.set(name, def);
+			},
+			registerShortcut() {},
+			sendUserMessage() {
+				throw new Error("sendUserMessage must never be called");
+			},
+			on() {
+				return () => {};
+			},
+		};
+
+		const mockCtx = {
+			hasUI: true,
+			ui: {
+				getEditorText: () => "",
+				pasteToEditor: () => {},
+				setWidget: (_k: string, lines: string[] | undefined) => {
+					widgetLines = lines;
+				},
+				setStatus: () => {},
+				notify: (msg: string, kind: string) => {
+					if (kind === "warning") warnings.push(msg);
+				},
+				select: () =>
+					new Promise<string | undefined>((resolve) => {
+						releaseSelect = resolve;
+					}),
+			},
+		};
+
+		const ext = createVideoPromptingExtension({
+			libraryRoot: () => root,
+			requestRecording: async () => {
+				reqCount += 1;
+				await new Promise<void>((resolve) => {
+					releaseReq = resolve;
+				});
+				return { id: "1", approved: false };
+			},
+		});
+		ext(mockPi as never);
+
+		// Unfinalized ID and traversal path must never stage a recording.
+		await commands.get("rec")!.handler(`attach ${unfinalizedId}`, mockCtx);
+		await commands.get("rec")!.handler("attach ../../etc/passwd", mockCtx);
+		assert.equal(widgetLines, undefined);
+		assert.equal(warnings.length, 2);
+
+		// Start interactive picker, then fire a direct /rec video while picker is still open.
+		const selectFlow = commands.get("rec")!.handler("", mockCtx);
+		const directFlow = commands.get("rec")!.handler("video", mockCtx);
+		await new Promise((r) => setTimeout(r, 15));
+		assert.equal(reqCount, 1);
+
+		// Resolving the picker while directFlow is still confirming must NOT send a second request.
+		releaseSelect("Audio only (microphone) — voice prompt");
+		await selectFlow;
+		assert.equal(reqCount, 1);
+
+		// Another concurrent /rec while confirmation is still pending is also refused.
+		await commands.get("rec")!.handler("audio", mockCtx);
+		assert.equal(reqCount, 1);
+
+		releaseReq();
+		await directFlow;
+	} finally {
+		fs.rmSync(root, { recursive: true, force: true });
+	}
+});

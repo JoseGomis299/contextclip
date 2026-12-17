@@ -210,6 +210,11 @@ fn check_range(from: u64, to: Option<u64>, duration: u64) -> Result<(), String> 
     }
 }
 
+fn is_audio_only(details: &recorder_library::RecordingDetails) -> bool {
+    details.metadata.encoder.as_deref() == Some("audio-only (wav)")
+        || details.metadata.source.to_ascii_lowercase().starts_with("audio only")
+}
+
 /// Metadata only: no file paths and no transcript or review text.
 fn describe(library: &Library, id: RecordingId) -> Result<Value, String> {
     let details = library.get(id).map_err(library_error)?;
@@ -227,12 +232,10 @@ fn describe(library: &Library, id: RecordingId) -> Result<Value, String> {
     if details.system_audio.is_some() {
         audio_files.push("system.wav");
     }
-    let is_audio_only = details.metadata.encoder.as_deref() == Some("audio-only (wav)")
-        || details.metadata.source.starts_with("audio only");
     Ok(json!({
         "id": m.id.to_string(),
         "title": m.title,
-        "media": if !details.has_video && is_audio_only { "audio" } else { "video" },
+        "media": if !details.has_video && is_audio_only(&details) { "audio" } else { "video" },
         "target": m.source,
         "audio": m.audio,
         "audio_files": audio_files,
@@ -574,9 +577,7 @@ fn get_frames<C: AppControl>(cx: &Context<C>, args: &Value) -> Outcome {
     };
     let (_, details) = details(cx, id)?;
     if !details.has_video {
-        let is_audio_only = details.metadata.encoder.as_deref() == Some("audio-only (wav)")
-            || details.metadata.source.starts_with("audio only");
-        return Err(if is_audio_only {
+        return Err(if is_audio_only(&details) {
             format!("Recording {id} is audio-only and has no video file.")
         } else {
             format!("Recording {id} has no video file.")
@@ -602,9 +603,7 @@ fn get_video<C: AppControl>(cx: &Context<C>, args: &Value) -> Outcome {
     let id = recording_id(args)?;
     let (_, details) = details(cx, id)?;
     if !details.has_video {
-        let is_audio_only = details.metadata.encoder.as_deref() == Some("audio-only (wav)")
-            || details.metadata.source.starts_with("audio only");
-        return Err(if is_audio_only {
+        return Err(if is_audio_only(&details) {
             format!("Recording {id} is audio-only and has no video file.")
         } else {
             format!("Recording {id} has no video file.")

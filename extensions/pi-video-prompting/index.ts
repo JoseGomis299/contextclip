@@ -171,6 +171,15 @@ export function createVideoPromptingExtension(deps: PluginDeps = {}) {
 				if (!picked) return;
 				const match = MODE_CHOICES.find((c) => c.label === picked);
 				if (!match) return;
+				if (requesting || activeWatch) {
+					ctx.ui.notify(
+						requesting
+							? "A recording confirmation dialog is already open in Video Prompting."
+							: "Already waiting for an active recording. Stop it in Video Prompting, or run /rec clear.",
+						"warning",
+					);
+					return;
+				}
 				chosen = { mode: match.mode, description: match.description };
 			}
 

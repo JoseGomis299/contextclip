@@ -276,12 +276,46 @@ fn recording_prompt_names_client_source_and_description() {
     let request = RecordingRequest { client: "pi".into(), description: "the checkout bug".into(), mode: RecordingMode::Selected };
 
     assert_eq!(
-        recording_prompt(&request, Some("Display 1 (1920x1080, primary)")),
+        recording_prompt(&request, Some("Display 1 (1920x1080, primary)"), false),
         "\"pi\" is asking to start a screen recording of Display 1 (1920x1080, primary):\n\n\
          the checkout bug\n\n\
          Nothing is captured unless you choose Yes. This request is declined automatically after 2 minutes."
     );
-    assert!(recording_prompt(&request, None).starts_with("\"pi\" is asking to start a screen recording:\n\n"));
+    assert!(recording_prompt(&request, None, false).starts_with("\"pi\" is asking to start a screen recording:\n\n"));
+}
+
+#[test]
+fn window_titled_audio_only_still_prompts_as_screen_recording() {
+    let req = RecordingRequest { client: "pi".into(), description: "demo".into(), mode: RecordingMode::Selected };
+    let prompt = recording_prompt(&req, Some("Audio only - Notes (notepad.exe)"), false);
+    assert!(prompt.contains("start a screen recording of Audio only - Notes (notepad.exe)"), "{prompt}");
+    let audio_prompt = recording_prompt(&req, Some("Audio only (microphone)"), true);
+    assert!(audio_prompt.contains("start an audio-only recording of Audio only (microphone)"), "{audio_prompt}");
+}
+
+#[test]
+fn recording_request_accepts_all_modes_and_rejects_invalid_types_and_casing() {
+    for (json_mode, expected) in [
+        ("null", RecordingMode::Selected),
+        ("\"selected\"", RecordingMode::Selected),
+        ("\"audio_mic\"", RecordingMode::AudioMic),
+        ("\"audio_mic_and_system\"", RecordingMode::AudioMicAndSystem),
+        ("\"audio_system\"", RecordingMode::AudioSystem),
+    ] {
+        let fake = Fake::new(Decision::Approved);
+        let line = format!(r#"{{"id":"ok","type":"request_recording","client":"pi","description":"d","mode":{json_mode}}}"#);
+        assert_eq!(reply(&line, &fake), "{\"id\":\"ok\",\"approved\":true}\n");
+        assert_eq!(
+            fake.asked(),
+            vec![Question::Recording(RecordingRequest { client: "pi".into(), description: "d".into(), mode: expected })]
+        );
+    }
+    for bad in ["\"\"", "\"AUDIO_MIC\"", "\"webcam\"", "123", "true", "{}", "[]"] {
+        let fake = Fake::new(Decision::Approved);
+        let line = format!(r#"{{"id":"bad","type":"request_recording","client":"pi","description":"d","mode":{bad}}}"#);
+        assert!(reply(&line, &fake).contains("\"approved\":false"));
+        assert!(fake.asked().is_empty(), "invalid mode {bad} must not reach decider");
+    }
 }
 
 /// Blocks inside `decide` until released, to hold a dialog "open".

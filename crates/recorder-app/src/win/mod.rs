@@ -163,6 +163,8 @@ struct App {
     picker: Option<Picker>,
     /// The source submenu's entries, in menu order.
     sources: Vec<Source>,
+    /// Previous source to restore after a one-shot remote audio-only recording stops.
+    restore_source_after_stop: Option<Source>,
     /// Recording requests from the control pipe (MCP server).
     remote: Option<mpsc::Receiver<RemoteStart>>,
 }
@@ -247,6 +249,7 @@ pub fn run(backend: Box<dyn RecorderBackend>, control: Option<ControlPipe>) -> R
         canvas: None,
         picker: None,
         sources: Vec::new(),
+        restore_source_after_stop: None,
         remote,
     };
     APP.with(|cell| *cell.borrow_mut() = Some(app));
@@ -355,12 +358,14 @@ impl App {
             self.warn("An AI assistant asked to start recording, but no source is selected. Choose one under Source in the tray menu, then ask again.");
             return Decision::Failed("no recording source is selected in the app".into());
         };
-        let prompt = recording_prompt(&job.request, Some(&source_label));
         let previous_source = self.controller.backend().selected_source().cloned();
+        let audio_only = requested_audio.is_some() || previous_source.as_ref().is_some_and(Source::is_audio_only);
+        let prompt = recording_prompt(&job.request, Some(&source_label), audio_only);
         let answer = confirm_recording_request(&prompt, remaining);
         if answer != Answer::Yes {
             return if answer == Answer::TimedOut { Decision::TimedOut } else { Decision::Declined };
         }
+        let switched_for_remote = requested_audio.is_some();
         if let Some(audio_source) = requested_audio
             && let Err(error) = self.controller.backend_mut().select_source(audio_source)
         {
@@ -368,10 +373,12 @@ impl App {
             return Decision::Failed(error.to_string());
         }
         let result = self.controller.start_remote(&job.request.description, |_| true);
-        if result.is_err()
-            && let Some(prev) = previous_source
-        {
-            let _ = self.controller.backend_mut().select_source(prev);
+        if switched_for_remote {
+            if result.is_ok() {
+                self.restore_source_after_stop = previous_source;
+            } else if let Some(prev) = previous_source {
+                let _ = self.controller.backend_mut().select_source(prev);
+            }
         }
         let state = self.controller.state();
         if (!state.trail || state.audio_only) && self.trail.take().is_some() {
@@ -429,6 +436,9 @@ impl App {
         }
         if state.phase == Phase::Idle {
             self.picker = None;
+            if let Some(prev) = self.restore_source_after_stop.take() {
+                let _ = self.controller.backend_mut().select_source(prev);
+            }
         }
         self.sync_toolbar();
         self.sync_input_hud();
@@ -502,6 +512,7 @@ impl App {
     fn choose_source(&mut self, index: usize) {
         let Some(source) = self.sources.get(index).cloned() else { return };
         let label = source.label();
+        self.restore_source_after_stop = None;
         match self.controller.backend_mut().select_source(source) {
             Ok(()) => log(&format!("source: {label}")),
             Err(error) => self.warn(&format!("cannot record {label}: {error}")),
