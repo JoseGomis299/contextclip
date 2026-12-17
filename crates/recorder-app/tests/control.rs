@@ -1,0 +1,299 @@
+//! The app side of the MCP control channel, driven through its public
+//! protocol functions with a fake decision provider (no dialogs, no pipe).
+
+use std::io::Cursor;
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use recorder_app::control::{
+    Decider, Decision, MAX_REQUEST_BYTES, OneAtATime, Question, RecordingRequest, ShareContent, ShareRequest,
+    handle_line, recording_prompt, serve, share_prompt,
+};
+
+const ID: &str = "0123456789abcdef0123456789abcdef";
+
+/// Answers every question with a fixed decision and remembers what it was asked.
+struct Fake {
+    decision: Decision,
+    asked: Mutex<Vec<Question>>,
+}
+
+impl Fake {
+    fn new(decision: Decision) -> Self {
+        Self { decision, asked: Mutex::new(Vec::new()) }
+    }
+
+    fn asked(&self) -> Vec<Question> {
+        self.asked.lock().unwrap().clone()
+    }
+}
+
+impl Decider for Fake {
+    fn decide(&self, question: &Question) -> Decision {
+        self.asked.lock().unwrap().push(question.clone());
+        self.decision.clone()
+    }
+}
+
+fn share_line() -> String {
+    format!(
+        r#"{{"id":"4242-1","type":"authorize_share","client":"pi","recording_id":"{ID}","recording_title":"Checkout bug","content":"transcript","detail":"transcript of \"Checkout bug\" from 00:00.000 to the end"}}"#
+    )
+}
+
+const RECORDING_LINE: &str =
+    r#"{"id":"4242-2","type":"request_recording","client":"pi","description":"the checkout bug"}"#;
+
+fn reply(line: &str, decider: &dyn Decider) -> String {
+    handle_line(line.as_bytes(), decider).to_line()
+}
+
+#[test]
+fn approved_share_names_exactly_what_would_be_shared() {
+    let fake = Fake::new(Decision::Approved);
+
+    assert_eq!(reply(&share_line(), &fake), "{\"id\":\"4242-1\",\"approved\":true}\n");
+    assert_eq!(
+        fake.asked(),
+        vec![Question::Share(ShareRequest {
+            client: "pi".into(),
+            recording_id: ID.into(),
+            recording_title: "Checkout bug".into(),
+            content: ShareContent::Transcript,
+            detail: "transcript of \"Checkout bug\" from 00:00.000 to the end".into(),
+        })]
+    );
+}
+
+#[test]
+fn declined_and_unanswered_shares_are_refusals_without_error() {
+    for decision in [Decision::Declined, Decision::TimedOut] {
+        let fake = Fake::new(decision);
+        assert_eq!(reply(&share_line(), &fake), "{\"id\":\"4242-1\",\"approved\":false}\n");
+    }
+}
+
+#[test]
+fn recording_request_asks_with_the_client_description() {
+    let fake = Fake::new(Decision::Approved);
+
+    assert_eq!(reply(RECORDING_LINE, &fake), "{\"id\":\"4242-2\",\"approved\":true}\n");
+    assert_eq!(
+        fake.asked(),
+        vec![Question::Recording(RecordingRequest { client: "pi".into(), description: "the checkout bug".into() })]
+    );
+}
+
+#[test]
+fn recording_that_could_not_start_is_refused_with_the_reason() {
+    let fake = Fake::new(Decision::Failed("no recording source is selected".into()));
+
+    assert_eq!(
+        reply(RECORDING_LINE, &fake),
+        "{\"id\":\"4242-2\",\"approved\":false,\"error\":\"no recording source is selected\"}\n"
+    );
+}
+
+#[test]
+fn numeric_ids_are_echoed_unchanged() {
+    let fake = Fake::new(Decision::Declined);
+    let line = r#"{"id":7,"type":"request_recording","client":"pi","description":"x"}"#;
+
+    assert_eq!(reply(line, &fake), "{\"id\":7,\"approved\":false}\n");
+}
+
+#[test]
+fn invalid_requests_get_an_error_and_never_reach_the_user() {
+    let share = |field: &str, value: &str| {
+        let mut request: serde_json::Value = serde_json::from_str(&share_line()).unwrap();
+        request[field] = serde_json::Value::String(value.into());
+        request.to_string()
+    };
+    let cases: Vec<(String, &str)> = vec![
+        ("not json".into(), "{\"id\":null,\"approved\":false,\"error\":\"malformed request: not a JSON object\"}\n"),
+        ("[1,2]".into(), "{\"id\":null,\"approved\":false,\"error\":\"malformed request: not a JSON object\"}\n"),
+        (
+            r#"{"type":"request_recording","client":"pi","description":"x"}"#.into(),
+            "{\"id\":null,\"approved\":false,\"error\":\"malformed request: `id` must be a string or a number\"}\n",
+        ),
+        (
+            r#"{"id":"a","type":"delete_everything","client":"pi"}"#.into(),
+            "{\"id\":\"a\",\"approved\":false,\"error\":\"malformed request: unknown type\"}\n",
+        ),
+        (
+            r#"{"id":"a","type":"request_recording","client":"pi"}"#.into(),
+            "{\"id\":\"a\",\"approved\":false,\"error\":\"malformed request: `description` is required\"}\n",
+        ),
+        (
+            r#"{"id":"a","type":"request_recording","client":"  ","description":"x"}"#.into(),
+            "{\"id\":\"a\",\"approved\":false,\"error\":\"malformed request: `client` is required\"}\n",
+        ),
+        (
+            share("recording_id", "../../secrets"),
+            "{\"id\":\"4242-1\",\"approved\":false,\"error\":\"malformed request: `recording_id` must be 32 lowercase hexadecimal characters\"}\n",
+        ),
+        (
+            share("content", "passwords"),
+            "{\"id\":\"4242-1\",\"approved\":false,\"error\":\"malformed request: `content` must be transcript, screenshot, frames or video\"}\n",
+        ),
+        (
+            share("detail", &"x".repeat(1_001)),
+            "{\"id\":\"4242-1\",\"approved\":false,\"error\":\"malformed request: `detail` is longer than 1000 characters\"}\n",
+        ),
+    ];
+    for (line, expected) in cases {
+        let fake = Fake::new(Decision::Approved);
+        assert_eq!(reply(&line, &fake), expected, "for {line}");
+        assert!(fake.asked().is_empty(), "{line} reached the user");
+    }
+}
+
+#[test]
+fn serve_answers_one_line_per_connection() {
+    let fake = Fake::new(Decision::Declined);
+    let mut written = Vec::new();
+
+    serve(Cursor::new(format!("{RECORDING_LINE}\n{RECORDING_LINE}\n")), &mut written, &fake).unwrap();
+
+    assert_eq!(String::from_utf8(written).unwrap(), "{\"id\":\"4242-2\",\"approved\":false}\n");
+    assert_eq!(fake.asked().len(), 1);
+}
+
+#[test]
+fn oversized_lines_are_refused_without_reading_them_whole() {
+    let fake = Fake::new(Decision::Approved);
+    let mut line = format!(r#"{{"id":"big","type":"request_recording","client":"pi","description":""#);
+    line.push_str(&"x".repeat(MAX_REQUEST_BYTES));
+    line.push_str("\"}\n");
+    let mut written = Vec::new();
+
+    serve(Cursor::new(line), &mut written, &fake).unwrap();
+
+    assert_eq!(
+        String::from_utf8(written).unwrap(),
+        "{\"id\":null,\"approved\":false,\"error\":\"request longer than 65536 bytes\"}\n"
+    );
+    assert!(fake.asked().is_empty());
+}
+
+#[test]
+fn a_line_of_exactly_the_cap_is_accepted() {
+    let fake = Fake::new(Decision::Declined);
+    let head = r#"{"id":"edge","type":"request_recording","client":"pi","description":"x"}"#;
+    let line = format!("{head}{}\n", " ".repeat(MAX_REQUEST_BYTES - head.len()));
+    let mut written = Vec::new();
+
+    serve(Cursor::new(line), &mut written, &fake).unwrap();
+
+    assert_eq!(String::from_utf8(written).unwrap(), "{\"id\":\"edge\",\"approved\":false}\n");
+}
+
+#[test]
+fn invalid_utf8_is_an_error_not_a_panic() {
+    let fake = Fake::new(Decision::Approved);
+    let mut written = Vec::new();
+
+    serve(Cursor::new(b"{\"id\":\"\xff\"}\n".to_vec()), &mut written, &fake).unwrap();
+
+    assert_eq!(
+        String::from_utf8(written).unwrap(),
+        "{\"id\":null,\"approved\":false,\"error\":\"malformed request: not a JSON object\"}\n"
+    );
+    assert!(fake.asked().is_empty());
+}
+
+#[test]
+fn share_prompt_names_client_recording_content_and_scope() {
+    let request = |content, detail: &str| ShareRequest {
+        client: "pi".into(),
+        recording_id: ID.into(),
+        recording_title: "Checkout bug".into(),
+        content,
+        detail: detail.into(),
+    };
+    let text = share_prompt(&request(ShareContent::Frames, "4 frames of \"Checkout bug\" from 00:01.000 to 00:05.000"));
+    assert_eq!(
+        text,
+        "\"pi\" is asking to receive video frames from the recording \"Checkout bug\":\n\n\
+         4 frames of \"Checkout bug\" from 00:01.000 to 00:05.000\n\n\
+         Recording id: 0123456789abcdef0123456789abcdef\n\n\
+         Nothing is sent unless you choose Allow. This request is denied automatically after 2 minutes."
+    );
+    for (content, wording) in [
+        (ShareContent::Transcript, "the transcript"),
+        (ShareContent::Screenshot, "a screenshot"),
+        (ShareContent::Video, "the video file"),
+    ] {
+        assert!(share_prompt(&request(content, "d")).contains(&format!("to receive {wording} from")), "{wording}");
+    }
+}
+
+#[test]
+fn prompts_neutralise_control_and_direction_characters() {
+    let request = ShareRequest {
+        client: "pi\u{202e}lmth.exe".into(),
+        recording_id: ID.into(),
+        recording_title: "a\r\nb".into(),
+        content: ShareContent::Video,
+        detail: "video\u{0}file".into(),
+    };
+    let text = share_prompt(&request);
+    assert!(text.starts_with("\"pilmth.exe\" is asking to receive the video file from the recording \"a  b\":\n\nvideo file\n"), "{text}");
+}
+
+#[test]
+fn recording_prompt_names_client_source_and_description() {
+    let request = RecordingRequest { client: "pi".into(), description: "the checkout bug".into() };
+
+    assert_eq!(
+        recording_prompt(&request, Some("Display 1 (1920x1080, primary)")),
+        "\"pi\" is asking to start a screen recording of Display 1 (1920x1080, primary):\n\n\
+         the checkout bug\n\n\
+         Nothing is captured unless you choose Yes. This request is declined automatically after 2 minutes."
+    );
+    assert!(recording_prompt(&request, None).starts_with("\"pi\" is asking to start a screen recording:\n\n"));
+}
+
+/// Blocks inside `decide` until released, to hold a dialog "open".
+struct Blocking {
+    entered: Mutex<mpsc::Sender<()>>,
+    release: Mutex<mpsc::Receiver<()>>,
+}
+
+impl Decider for Blocking {
+    fn decide(&self, _question: &Question) -> Decision {
+        self.entered.lock().unwrap().send(()).unwrap();
+        self.release.lock().unwrap().recv_timeout(Duration::from_secs(10)).unwrap();
+        Decision::Approved
+    }
+}
+
+#[test]
+fn requests_while_a_dialog_is_open_are_declined_not_queued() {
+    let (entered_tx, entered) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel();
+    let gate =
+        Arc::new(OneAtATime::new(Blocking { entered: Mutex::new(entered_tx), release: Mutex::new(release_rx) }));
+    let first = {
+        let gate = Arc::clone(&gate);
+        std::thread::spawn(move || reply(RECORDING_LINE, &*gate))
+    };
+    entered.recv_timeout(Duration::from_secs(10)).unwrap();
+
+    assert_eq!(
+        reply(&share_line(), &*gate),
+        "{\"id\":\"4242-1\",\"approved\":false,\"error\":\"another confirmation is already open in the app\"}\n"
+    );
+
+    release.send(()).unwrap();
+    assert_eq!(first.join().unwrap(), "{\"id\":\"4242-2\",\"approved\":true}\n");
+    // The gate is free again once the first dialog closed.
+    release.send(()).unwrap();
+    let again = std::thread::spawn({
+        let gate = Arc::clone(&gate);
+        move || reply(RECORDING_LINE, &*gate)
+    });
+    entered.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(again.join().unwrap(), "{\"id\":\"4242-2\",\"approved\":true}\n");
+}

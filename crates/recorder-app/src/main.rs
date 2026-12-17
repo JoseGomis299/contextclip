@@ -5,11 +5,27 @@
 fn main() {
     use std::sync::Arc;
 
+    use recorder_app::control::PIPE_NAME;
     use recorder_app::media::WindowsMedia;
     use recorder_app::session::{LibraryBackend, library_root_from_env};
     use recorder_app::transcription::WhisperTranscriber;
     use recorder_app::win;
+    use recorder_app::win::control::{BindError, ControlPipe};
     use recorder_library::Library;
+
+    // Single instance: whoever owns the control pipe is the app. A second
+    // launch (e.g. by the MCP server racing a starting app) exits quietly.
+    let control = match ControlPipe::bind(PIPE_NAME) {
+        Ok(pipe) => Some(pipe),
+        Err(BindError::AlreadyRunning) => {
+            win::log("another instance already owns the control pipe; exiting");
+            return;
+        }
+        Err(error) => {
+            win::log(&format!("{error}; AI assistants cannot reach this app"));
+            None
+        }
+    };
 
     let root = library_root_from_env();
     let library = match Library::open(&root) {
@@ -21,7 +37,7 @@ fn main() {
     };
     win::log(&format!("library: {}", root.display()));
     let backend = LibraryBackend::new(library, WindowsMedia, Arc::new(WhisperTranscriber::from_env()));
-    if let Err(error) = win::run(Box::new(backend)) {
+    if let Err(error) = win::run(Box::new(backend), control) {
         win::log(&format!("shell failed: {error}"));
         std::process::exit(1);
     }

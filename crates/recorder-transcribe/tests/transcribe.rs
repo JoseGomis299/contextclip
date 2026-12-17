@@ -160,12 +160,17 @@ fn missing_configuration_is_unavailable() {
     );
 }
 
-/// Writes a test-only stand-in for `whisper-cli` into `dir`.
+/// Writes a test-only stand-in for `whisper-cli` into `dir`. `@DIR@` in a
+/// body becomes `dir` itself, so the script writes only there: cmd's
+/// `%~dp0` is not used because it can resolve to the working directory
+/// (the crate) depending on how the script path reaches `cmd`.
 fn fake_cli(dir: &Path, windows_body: &str, unix_body: &str) -> PathBuf {
+    let here = dir.display().to_string();
     let (name, body) = if cfg!(windows) {
-        ("fake-whisper.cmd", format!("@echo off\r\n{}\r\n", windows_body.replace('\n', "\r\n")))
+        let body = windows_body.replace("@DIR@", &here).replace('\n', "\r\n");
+        ("fake-whisper.cmd", format!("@echo off\r\n{body}\r\n"))
     } else {
-        ("fake-whisper.sh", format!("#!/bin/sh\n{unix_body}\n"))
+        ("fake-whisper.sh", format!("#!/bin/sh\n{}\n", unix_body.replace("@DIR@", &here)))
     };
     let path = dir.join(name);
     std::fs::write(&path, body).unwrap();
@@ -203,14 +208,14 @@ fn successful_run_parses_output_offsets_segments_and_cleans_temp_files() {
     let fx = fixture().display().to_string();
     let fx_win = fx.replace('/', "\\"); // cmd's `copy` rejects forward slashes
     let windows = format!(
-        "set \"HERE=%~dp0\"\nset \"OUT=\"\nset \"IN=\"\n:loop\nif \"%~1\"==\"\" goto done\n\
+        "set \"OUT=\"\nset \"IN=\"\n:loop\nif \"%~1\"==\"\" goto done\n\
          if \"%~1\"==\"-of\" set \"OUT=%~2\"\nif \"%~1\"==\"-f\" set \"IN=%~2\"\nshift\ngoto loop\n:done\n\
-         copy /Y \"%IN%\" \"%HERE%received.wav\" >nul\n> \"%HERE%input-path.txt\" echo %IN%\n\
+         copy /Y \"%IN%\" \"@DIR@\\received.wav\" >nul\n> \"@DIR@\\input-path.txt\" echo %IN%\n\
          copy /Y \"{fx_win}\" \"%OUT%.json\" >nul\nexit /b 0"
     );
     let unix = format!(
         "while [ $# -gt 0 ]; do case \"$1\" in -of) OUT=\"$2\";; -f) IN=\"$2\";; esac; shift; done\n\
-         d=$(dirname \"$0\"); cp \"$IN\" \"$d/received.wav\"; printf '%s' \"$IN\" > \"$d/input-path.txt\"\n\
+         cp \"$IN\" \"@DIR@/received.wav\"; printf '%s' \"$IN\" > \"@DIR@/input-path.txt\"\n\
          cp \"{fx}\" \"$OUT.json\""
     );
     let (dir, config, request) = fake_setup(&windows, &unix);
@@ -228,6 +233,10 @@ fn successful_run_parses_output_offsets_segments_and_cleans_temp_files() {
     let temp_input = Path::new(temp_input.trim());
     assert!(!temp_input.exists(), "temporary 16 kHz WAV was left behind");
     assert!(!temp_input.parent().unwrap().exists(), "temporary directory was left behind");
+    let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for stray in ["received.wav", "input-path.txt"] {
+        assert!(!crate_dir.join(stray).exists(), "the fake CLI wrote {stray} outside its temp dir");
+    }
 }
 
 #[test]

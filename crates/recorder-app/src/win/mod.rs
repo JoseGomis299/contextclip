@@ -3,6 +3,7 @@
 //! Every decision is delegated to the pure modules; this file only turns
 //! window messages into their inputs and their outputs into pixels.
 
+pub mod control;
 mod layered;
 mod tray;
 
@@ -10,6 +11,7 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -21,9 +23,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW, GetCursorPos,
-    GetMessageW, GetSystemMetrics, IDC_CROSS, IDYES, KillTimer, LoadCursorW, MB_DEFBUTTON2, MB_ICONQUESTION,
-    MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MENU_ITEM_FLAGS, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG,
-    MF_POPUP, MessageBoxW, PostQuitMessage, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SetForegroundWindow, SetTimer,
+    GetMessageW, GetSystemMetrics, IDC_CROSS, KillTimer, LoadCursorW, MENU_ITEM_FLAGS, MF_CHECKED, MF_GRAYED,
+    MF_SEPARATOR, MF_STRING, MSG, MF_POPUP, PostQuitMessage, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SetForegroundWindow, SetTimer,
     TPM_RETURNCMD, TrackPopupMenu, TranslateMessage, WM_APP, WM_CONTEXTMENU, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
@@ -34,18 +35,22 @@ use recorder_interaction::{FramePoint, FrozenCanvas, PreviewPoint, PreviewRect, 
 use crate::backend::{Frame, RecorderBackend};
 use crate::canvas::{Brush, CanvasKey, PALETTE_ORIGIN, PaletteItem, canvas_key, palette_hit, render_palette};
 use crate::config::{Action, Config};
-use crate::controller::{Controller, Outcome, Phase, Request};
+use crate::control::{Decision, OneAtATime, recording_prompt};
+use crate::controller::{Controller, Outcome, Phase, Refusal, Request};
 use crate::desktop;
 use crate::mapping::SourceMapping;
 use crate::picker::{PickerEvent, PickerSession, PickerStep};
 use crate::sources::{ScreenRect, Source};
 use crate::pixels::{compose_canvas_window, compose_picker_window, premultiplied_bgra};
+use control::{AppDecider, Answer, ControlPipe, RemoteStart};
 use layered::{Kind, Overlay};
 use tray::Tray;
 
 const SHELL_CLASS: PCWSTR = w!("VideoPromptingShell");
 pub(crate) const OVERLAY_CLASS: PCWSTR = w!("VideoPromptingOverlay");
 pub(crate) const WM_TRAY: u32 = WM_APP + 1;
+/// A recording request from the control pipe is waiting (see `control`).
+pub(crate) const WM_REMOTE: u32 = WM_APP + 2;
 const TRAIL_TIMER: usize = 1;
 /// Polls the backend for notices (e.g. transcription finished in the background).
 const NOTICE_TIMER: usize = 2;
@@ -82,22 +87,11 @@ pub fn config_path() -> Option<PathBuf> {
 }
 
 /// Asks the person at the desk whether a remotely requested recording may
-/// start. Defaults to No; nothing is captured unless this returns `true`.
-pub fn confirm_recording_request(description: &str) -> bool {
-    let shown: String = description.chars().take(500).collect();
-    let text = wide(&format!(
-        "An AI assistant is asking to start a screen recording:\n\n{shown}\n\nNothing is captured unless you choose Yes."
-    ));
-    // SAFETY: `text` is NUL-terminated and outlives the modal call.
-    let answer = unsafe {
-        MessageBoxW(
-            None,
-            PCWSTR(text.as_ptr()),
-            w!("Video Prompting: start recording?"),
-            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_TOPMOST | MB_SETFOREGROUND,
-        )
-    };
-    answer == IDYES
+/// start (`prompt` from [`crate::control::recording_prompt`]). Defaults to
+/// No and closes itself as declined after `timeout`; nothing is captured
+/// unless this returns [`Answer::Yes`].
+pub fn confirm_recording_request(prompt: &str, timeout: Duration) -> Answer {
+    control::ask("Video Prompting: start recording?", prompt, None, timeout)
 }
 
 fn request_for(action: Action) -> Request {
@@ -140,14 +134,17 @@ struct App {
     picker: Option<Picker>,
     /// The source submenu's entries, in menu order.
     sources: Vec<Source>,
+    /// Recording requests from the control pipe (MCP server).
+    remote: Option<mpsc::Receiver<RemoteStart>>,
 }
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
 }
 
-/// Runs the shell until Quit. Blocks on the Win32 message loop.
-pub fn run(backend: Box<dyn RecorderBackend>) -> Result<()> {
+/// Runs the shell until Quit. Blocks on the Win32 message loop. With
+/// `control`, AI assistants (the MCP server) can ask for confirmations.
+pub fn run(backend: Box<dyn RecorderBackend>, control: Option<ControlPipe>) -> Result<()> {
     // SAFETY: plain Win32 calls with valid static arguments; the window
     // procedure is a `extern "system"` fn with the required signature.
     let hwnd = unsafe {
@@ -203,7 +200,14 @@ pub fn run(backend: Box<dyn RecorderBackend>) -> Result<()> {
         tray.warn(&warnings.join("\n"));
     }
     log("shell started");
-    let app = App { hwnd, controller, config, screen, tray, trail: None, canvas: None, picker: None, sources: Vec::new() };
+    let remote = control.map(|pipe| {
+        let (jobs, remote) = mpsc::channel();
+        pipe.spawn(OneAtATime::new(AppDecider { shell: hwnd.0, jobs }));
+        log("control pipe: serving");
+        remote
+    });
+    let app =
+        App { hwnd, controller, config, screen, tray, trail: None, canvas: None, picker: None, sources: Vec::new(), remote };
     APP.with(|cell| *cell.borrow_mut() = Some(app));
 
     let mut msg = MSG::default();
@@ -244,7 +248,12 @@ impl App {
                 }
                 WM_TRAY if matches!(lparam.0 as u32 & 0xFFFF, WM_RBUTTONUP | WM_LBUTTONUP | WM_CONTEXTMENU) => self.menu(),
                 WM_TIMER if wparam.0 == TRAIL_TIMER => self.tick_trail(),
-                WM_TIMER if wparam.0 == NOTICE_TIMER => self.poll_notices(),
+                WM_TIMER if wparam.0 == NOTICE_TIMER => {
+                    self.poll_notices();
+                    // Also catches a WM_REMOTE that arrived while a modal menu was open.
+                    self.take_remote();
+                }
+                WM_REMOTE => self.take_remote(),
                 _ => return None,
             }
         } else if self.canvas.as_ref().is_some_and(|canvas| canvas.overlay.hwnd() == hwnd) {
@@ -265,6 +274,45 @@ impl App {
     fn poll_notices(&mut self) {
         for notice in self.controller.backend_mut().take_notices() {
             self.warn(&notice);
+        }
+    }
+
+    fn take_remote(&mut self) {
+        while let Some(job) = self.remote.as_ref().and_then(|remote| remote.try_recv().ok()) {
+            let decision = self.remote_start(&job);
+            log(&format!("recording request from {:?}: {decision:?}", job.request.client));
+            let _ = job.reply.send(decision);
+        }
+    }
+
+    /// Shows the local confirmation and starts recording the selected source
+    /// only if the user accepts before the request's deadline.
+    fn remote_start(&mut self, job: &RemoteStart) -> Decision {
+        let Some(remaining) = job.deadline.checked_duration_since(Instant::now()) else {
+            return Decision::TimedOut;
+        };
+        if self.controller.state().phase != Phase::Idle {
+            return Decision::Failed(Refusal::AlreadyRecording.to_string());
+        }
+        let Some(source) = self.controller.backend().selected_source().map(Source::label) else {
+            self.warn("An AI assistant asked to start recording, but no source is selected. Choose one under Source in the tray menu, then ask again.");
+            return Decision::Failed("no recording source is selected in the app".into());
+        };
+        let prompt = recording_prompt(&job.request, Some(&source));
+        let mut answer = Answer::No;
+        let result = self.controller.start_remote(&job.request.description, |_| {
+            answer = confirm_recording_request(&prompt, remaining);
+            answer == Answer::Yes
+        });
+        self.tray.update(self.controller.state().phase, &self.controller.tooltip());
+        match result {
+            Ok(_) => Decision::Approved,
+            Err(Refusal::Declined) if answer == Answer::TimedOut => Decision::TimedOut,
+            Err(Refusal::Declined) => Decision::Declined,
+            Err(refusal) => {
+                self.warn(&format!("Recording requested by an AI assistant did not start: {refusal}"));
+                Decision::Failed(refusal.to_string())
+            }
         }
     }
 
