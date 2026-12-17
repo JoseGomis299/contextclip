@@ -46,14 +46,14 @@ impl InputHooks {
         SINK.with(|cell| *cell.borrow_mut() = Some(tx));
         // SAFETY: hook procedures match HOOKPROC, live on the UI message-loop
         // thread, and are unhooked in Drop (or on partial-install failure below).
-        let mouse = match unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), instance(), 0) } {
+        let mouse = match unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), Some(instance()), 0) } {
             Ok(hook) => hook,
             Err(error) => {
                 SINK.with(|cell| *cell.borrow_mut() = None);
                 return Err(error);
             }
         };
-        let keyboard = match unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), instance(), 0) } {
+        let keyboard = match unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), Some(instance()), 0) } {
             Ok(hook) => hook,
             Err(error) => {
                 // SAFETY: `mouse` was just installed on this thread.
@@ -168,11 +168,11 @@ fn translate_unicode(vk: u32, scan_code: u32, shift: bool, altgr: bool) -> Optio
     // SAFETY: local 256-byte buffer; Win32 queries foreground thread layout.
     unsafe {
         let fg = GetForegroundWindow();
-        let tid = if fg.0 != 0 { GetWindowThreadProcessId(fg, None) } else { 0 };
+        let tid = if !fg.is_invalid() { GetWindowThreadProcessId(fg, None) } else { 0 };
         let layout = GetKeyboardLayout(tid);
         let mut buf = [0u16; 8];
         // Flag 1 << 2 (0x4): do not change keyboard/dead-key state (Win10 1607+).
-        let written = ToUnicodeEx(vk, scan_code, &state, &mut buf, 0x4, layout);
+        let written = ToUnicodeEx(vk, scan_code, &state, &mut buf, 0x4, Some(layout));
         if written == 1 {
             char::from_u32(u32::from(buf[0]))
         } else {

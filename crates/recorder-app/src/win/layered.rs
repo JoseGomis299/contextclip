@@ -1,7 +1,7 @@
 //! Layered overlay windows over the recorded source that screen capture
 //! never sees.
 
-use windows::Win32::Foundation::{COLORREF, HANDLE, HWND, POINT, SIZE};
+use windows::Win32::Foundation::{COLORREF, HWND, POINT, SIZE};
 use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, CreateCompatibleDC,
     CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, SelectObject,
@@ -11,7 +11,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE, WINDOW_EX_STYLE, WS_EX_LAYERED,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
-use windows::core::{Error, Result, w};
+use windows::core::{Result, w};
 
 use recorder_interaction::Size;
 
@@ -53,11 +53,8 @@ impl Overlay {
         // SAFETY: the class was registered by `run` before any overlay exists;
         // all pointers passed are static strings or null.
         let hwnd = unsafe {
-            CreateWindowExW(style, class, w!("Video Prompting overlay"), WS_POPUP, origin.x, origin.y, width, height, None, None, instance(), None)
+            CreateWindowExW(style, class, w!("Video Prompting overlay"), WS_POPUP, origin.x, origin.y, width, height, None, None, Some(instance()), None)?
         };
-        if hwnd.0 == 0 {
-            return Err(Error::from_win32());
-        }
         let overlay = Self { hwnd, size, origin };
         // SAFETY: `hwnd` is a live window owned by this thread.
         unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)? };
@@ -107,32 +104,32 @@ impl Overlay {
         unsafe {
             let dc = CreateCompatibleDC(None);
             let mut bits = std::ptr::null_mut();
-            let bitmap = match CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, HANDLE::default(), 0) {
+            let bitmap = match CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0) {
                 Ok(bitmap) => bitmap,
                 Err(error) => {
-                    DeleteDC(dc);
+                    let _ = DeleteDC(dc);
                     return Err(error);
                 }
             };
             std::ptr::copy_nonoverlapping(bgra.as_ptr(), bits.cast::<u8>(), bgra.len());
-            let previous = SelectObject(dc, bitmap);
+            let previous = SelectObject(dc, bitmap.into());
             let size = SIZE { cx: width, cy: height };
             let result = UpdateLayeredWindow(
                 self.hwnd,
                 None,
                 Some(&self.origin),
                 Some(&size),
-                dc,
+                Some(dc),
                 Some(&POINT { x: 0, y: 0 }),
                 COLORREF(0),
                 Some(&blend),
                 ULW_ALPHA,
             );
             SelectObject(dc, previous);
-            DeleteObject(bitmap);
-            DeleteDC(dc);
+            let _ = DeleteObject(bitmap.into());
+            let _ = DeleteDC(dc);
             result?;
-            ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
         }
         Ok(())
     }
@@ -141,8 +138,8 @@ impl Overlay {
     pub fn focus(&self) {
         // SAFETY: `hwnd` is a live window owned by this thread.
         unsafe {
-            ShowWindow(self.hwnd, SW_SHOW);
-            SetForegroundWindow(self.hwnd);
+            let _ = ShowWindow(self.hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(self.hwnd);
         }
     }
 }

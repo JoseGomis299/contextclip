@@ -17,10 +17,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, HOT_KEY_MODIFIERS, MOD_NOREPEAT, RegisterHotKey, ReleaseCapture, SetCapture, UnregisterHotKey,
-    VK_CONTROL, VK_ESCAPE, VK_RETURN,
+    GetKeyState, HOT_KEY_MODIFIERS, MOD_NOREPEAT, RegisterHotKey, ReleaseCapture, SetCapture, TME_LEAVE,
+    TRACKMOUSEEVENT, TrackMouseEvent, UnregisterHotKey, VK_CONTROL, VK_ESCAPE, VK_RETURN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW, GetCursorPos,
@@ -184,11 +185,8 @@ pub fn run(backend: Box<dyn RecorderBackend>, control: Option<ControlPipe>) -> R
         class.lpszClassName = TOOLBAR_CLASS;
         class.hCursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
         RegisterClassW(&class);
-        CreateWindowExW(WS_EX_TOOLWINDOW, SHELL_CLASS, w!("Video Prompting"), WS_POPUP, 0, 0, 0, 0, None, None, instance(), None)
+        CreateWindowExW(WS_EX_TOOLWINDOW, SHELL_CLASS, w!("Video Prompting"), WS_POPUP, 0, 0, 0, 0, None, None, Some(instance()), None)?
     };
-    if hwnd.0 == 0 {
-        return Err(windows::core::Error::from_win32());
-    }
     // SAFETY: no preconditions.
     let (width, height) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
     let screen = Size::new(width.max(1) as u32, height.max(1) as u32).expect("non-zero");
@@ -205,7 +203,7 @@ pub fn run(backend: Box<dyn RecorderBackend>, control: Option<ControlPipe>) -> R
         let chord = config.shortcut(action);
         let modifiers = HOT_KEY_MODIFIERS(chord.win32_modifiers()) | MOD_NOREPEAT;
         // SAFETY: `hwnd` is our live window; ids are unique per action.
-        if let Err(error) = unsafe { RegisterHotKey(hwnd, index as i32 + 1, modifiers, chord.virtual_key()) } {
+        if let Err(error) = unsafe { RegisterHotKey(Some(hwnd), index as i32 + 1, modifiers, chord.virtual_key()) } {
             warnings.push(format!("Shortcut {chord} for {} is taken by another app ({error})", action.key()));
         }
     }
@@ -221,7 +219,7 @@ pub fn run(backend: Box<dyn RecorderBackend>, control: Option<ControlPipe>) -> R
         None => warnings.push("no monitor found to record".into()),
     }
     // SAFETY: timer on our own window, alive as long as the shell.
-    unsafe { SetTimer(hwnd, NOTICE_TIMER, 500, None) };
+    unsafe { SetTimer(Some(hwnd), NOTICE_TIMER, 500, None) };
     let mut tray = Tray::add(hwnd, &controller.tooltip());
     for warning in &warnings {
         log(warning);
@@ -232,7 +230,7 @@ pub fn run(backend: Box<dyn RecorderBackend>, control: Option<ControlPipe>) -> R
     log("shell started");
     let remote = control.map(|pipe| {
         let (jobs, remote) = mpsc::channel();
-        pipe.spawn(OneAtATime::new(AppDecider { shell: hwnd.0, jobs }));
+        pipe.spawn(OneAtATime::new(AppDecider { shell: hwnd.0 as isize, jobs }));
         log("control pipe: serving");
         remote
     });
@@ -394,7 +392,7 @@ impl App {
         }
         if !state.trail && self.trail.take().is_some() {
             // SAFETY: the timer was set on our own window.
-            let _ = unsafe { KillTimer(self.hwnd, TRAIL_TIMER) };
+            let _ = unsafe { KillTimer(Some(self.hwnd), TRAIL_TIMER) };
         }
         if state.phase == Phase::Idle {
             self.picker = None;
@@ -474,8 +472,8 @@ impl App {
             let _ = AppendMenuW(menu, MF_STRING, 9, w!("Quit"));
             let mut at = POINT::default();
             let _ = GetCursorPos(&mut at);
-            SetForegroundWindow(self.hwnd);
-            let chosen = TrackPopupMenu(menu, TPM_RETURNCMD, at.x, at.y, 0, self.hwnd, None).0;
+            let _ = SetForegroundWindow(self.hwnd);
+            let chosen = TrackPopupMenu(menu, TPM_RETURNCMD, at.x, at.y, Some(0), self.hwnd, None).0;
             let _ = DestroyMenu(menu);
             chosen
         };
@@ -506,7 +504,7 @@ impl App {
             Ok(overlay) => {
                 self.trail = Some(Trail { overlay, window, points: VecDeque::new(), visible: false });
                 // SAFETY: timer on our own window, killed when the trail closes.
-                unsafe { SetTimer(self.hwnd, TRAIL_TIMER, 33, None) };
+                unsafe { SetTimer(Some(self.hwnd), TRAIL_TIMER, 33, None) };
             }
             Err(error) => {
                 self.warn(&format!("cannot show cursor trail: {error}"));
@@ -648,8 +646,24 @@ impl App {
                         }
                     });
                     if changed {
+                        let mut track = TRACKMOUSEEVENT {
+                            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: hwnd,
+                            dwHoverTime: 0,
+                        };
+                        // SAFETY: valid local TRACKMOUSEEVENT for our own toolbar HWND.
+                        let _ = unsafe { TrackMouseEvent(&mut track) };
                         self.redraw_toolbar();
                     }
+                }
+                Some(LRESULT(0))
+            }
+            WM_MOUSELEAVE => {
+                if let Some(tb) = self.toolbar.as_mut()
+                    && tb.hovered.take().is_some()
+                {
+                    self.redraw_toolbar();
                 }
                 Some(LRESULT(0))
             }
@@ -697,7 +711,7 @@ impl App {
         if !active {
             if self.input_hud.take().is_some() {
                 // SAFETY: timer was set on our own window.
-                let _ = unsafe { KillTimer(self.hwnd, INPUT_TIMER) };
+                let _ = unsafe { KillTimer(Some(self.hwnd), INPUT_TIMER) };
             }
             self.controller.update_input_hud(None);
             return;
@@ -718,7 +732,7 @@ impl App {
                     visible: false,
                 });
                 // SAFETY: timer on our own window, killed when input HUD closes.
-                unsafe { SetTimer(self.hwnd, INPUT_TIMER, 33, None) };
+                unsafe { SetTimer(Some(self.hwnd), INPUT_TIMER, 33, None) };
             }
             Err(error) => {
                 self.warn(&format!("cannot show clicks and keys overlay: {error}"));
@@ -918,11 +932,11 @@ impl Drop for App {
         self.toolbar = None;
         // SAFETY: unregistering our own timers and hotkeys; failures are harmless.
         unsafe {
-            let _ = KillTimer(self.hwnd, TRAIL_TIMER);
-            let _ = KillTimer(self.hwnd, INPUT_TIMER);
-            let _ = KillTimer(self.hwnd, NOTICE_TIMER);
+            let _ = KillTimer(Some(self.hwnd), TRAIL_TIMER);
+            let _ = KillTimer(Some(self.hwnd), INPUT_TIMER);
+            let _ = KillTimer(Some(self.hwnd), NOTICE_TIMER);
             for id in 1..=Action::ALL.len() as i32 {
-                let _ = UnregisterHotKey(self.hwnd, id);
+                let _ = UnregisterHotKey(Some(self.hwnd), id);
             }
         }
     }

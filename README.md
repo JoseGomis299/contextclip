@@ -54,7 +54,7 @@ Default shortcuts (configurable in `%APPDATA%\video-prompting\config.toml`):
 
 - **Floating dockable toolbar:** appears while recording, docked centered at the top edge by default; drag the handle to move freely or dock to top, bottom, left, or right (flips horizontal/vertical automatically). Never steals focus (`WS_EX_NOACTIVATE`) and is hidden from capture (`WDA_EXCLUDEFROMCAPTURE`).
 - **Audio policy:** microphone on by default (`narration.wav` + MP4 track); window targets record only that process tree's application audio (never silently falling back to the global mix); monitor targets keep system audio muted unless enabled under `[audio]` in `config.toml`.
-- **Storage & Whisper:** recordings live in `VIDEO_PROMPTING_LIBRARY` (default `%USERPROFILE%\Videos\VideoPrompting`). Set `VIDEO_PROMPTING_WHISPER_CLI` and `VIDEO_PROMPTING_WHISPER_MODEL` to enable background local transcription after finalization; missing Whisper never blocks finalizing a recording.
+- **Storage & Whisper:** recordings live in `VIDEO_PROMPTING_LIBRARY` (default `%USERPROFILE%\Videos\VideoPrompting`), including optional `events.json` (structured clicks & keystrokes recorded only while the input overlay is on). Set `VIDEO_PROMPTING_WHISPER_CLI` and `VIDEO_PROMPTING_WHISPER_MODEL` — or place `whisper-cli.exe` and a `ggml-*.bin` model inside `%LOCALAPPDATA%\video-prompting\whisper\` — to enable automatic background transcription after finalization; missing Whisper never blocks finalizing a recording.
 
 ## MCP & AI Skill Integration (Gentle Shell / Pi)
 
@@ -73,7 +73,7 @@ Point your MCP client to `target\release\video-prompting-mcp.exe` (stdio transpo
 }
 ```
 
-- Every disclosure tool (`get_transcript`, `get_screenshot`, `get_frames`, `get_video`) and `start_recording` requires explicit local approval in `video-prompting.exe` (Allow/Deny dialog defaulting to Deny, auto-declined after 120 s, over a current-user-only local named pipe).
-- Pair the MCP server with the project skill in [skills/interpret-recordings/SKILL.md](skills/interpret-recordings/SKILL.md) so AI assistants read metadata first, minimize shared content, interpret click ripples and keystroke chips accurately, and save one timestamped review per analysis.
+- Every disclosure tool (`get_transcript`, `get_events`, `get_screenshot`, `get_frames`, `get_video`) and `start_recording` requires explicit local approval in `video-prompting.exe` (Allow/Deny dialog defaulting to Deny, cancellable with `Esc`, auto-declined after 120 s, over a current-user-only local named pipe).
+- The MCP server is self-contained: it sends the full interpretation guide in `instructions` and exposes the `review_recording` MCP prompt (`prompts/list`, `prompts/get`). For direct disk inspection (without MCP) or clients that ignore MCP `instructions`, use [skills/interpret-recordings/SKILL.md](skills/interpret-recordings/SKILL.md).
 
 The feature specification and verification log are in [odd/tasks/windows-recorder.md](odd/tasks/windows-recorder.md).

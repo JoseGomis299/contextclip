@@ -12,7 +12,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
-    BOOL, ERROR_ACCESS_DENIED, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, HANDLE, HINSTANCE, HLOCAL, HWND, LPARAM, LRESULT,
+    ERROR_ACCESS_DENIED, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, HANDLE, HINSTANCE, HLOCAL, HWND, LPARAM, LRESULT,
     LocalFree, WPARAM,
 };
 use windows::Win32::Security::Authorization::{
@@ -26,11 +26,11 @@ use windows::Win32::System::Pipes::{
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentThreadId, OpenProcessToken};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, EnumThreadWindows, GetClassNameW, HCBT_ACTIVATE, HHOOK, IDNO, IDYES, IsWindowVisible,
-    MB_DEFBUTTON2, MB_ICONQUESTION, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MessageBoxW, PostMessageW,
+    CallNextHookEx, EnumThreadWindows, GetClassNameW, HCBT_ACTIVATE, HHOOK, IDCANCEL, IDOK, IsWindowVisible,
+    MB_DEFBUTTON2, MB_ICONQUESTION, MB_OKCANCEL, MB_SETFOREGROUND, MB_TOPMOST, MessageBoxW, PostMessageW,
     SetDlgItemTextW, SetWindowsHookExW, UnhookWindowsHookEx, WH_CBT, WM_COMMAND,
 };
-use windows::core::{PCWSTR, PWSTR};
+use windows::core::{BOOL, PCWSTR, PWSTR};
 
 use crate::control::{ANSWER_TIMEOUT, Decider, Decision, Question, RecordingRequest, share_prompt};
 
@@ -68,7 +68,7 @@ unsafe impl Send for Security {}
 impl Drop for Security {
     fn drop(&mut self) {
         // SAFETY: allocated by `ConvertStringSecurityDescriptorToSecurityDescriptorW`.
-        let _ = unsafe { LocalFree(HLOCAL(self.0.0)) };
+        let _ = unsafe { LocalFree(Some(HLOCAL(self.0.0))) };
     }
 }
 
@@ -82,7 +82,7 @@ fn current_user_only() -> windows::core::Result<Security> {
         let mut token = HANDLE::default();
         OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)?;
         let token = OwnedHandle::from_raw_handle(token.0 as RawHandle);
-        let token = HANDLE(token.as_raw_handle() as isize);
+        let token = HANDLE(token.as_raw_handle());
         let mut size = 0u32;
         let _ = GetTokenInformation(token, TokenUser, None, 0, &mut size);
         let mut buffer = vec![0u64; (size as usize).div_ceil(8)];
@@ -91,7 +91,7 @@ fn current_user_only() -> windows::core::Result<Security> {
         let mut sid = PWSTR::null();
         ConvertSidToStringSidW(user.User.Sid, &mut sid)?;
         let text = sid.to_string();
-        let _ = LocalFree(HLOCAL(sid.0.cast()));
+        let _ = LocalFree(Some(HLOCAL(sid.0.cast())));
         let text = text.map_err(|_| windows::core::Error::from_win32())?;
         let sddl = wide(&format!("D:P(A;;GA;;;{text})"));
         let mut descriptor = PSECURITY_DESCRIPTOR::default();
@@ -146,7 +146,7 @@ impl ControlPipe {
                 },
             };
             // SAFETY: `pipe` is a live pipe handle owned by this loop.
-            let connected = unsafe { ConnectNamedPipe(HANDLE(pipe.as_raw_handle() as isize), None) };
+            let connected = unsafe { ConnectNamedPipe(HANDLE(pipe.as_raw_handle()), None) };
             if let Err(error) = connected
                 && error.code() != ERROR_PIPE_CONNECTED.to_hresult()
             {
@@ -155,7 +155,7 @@ impl ControlPipe {
                 // cannot claim the pipe name with FILE_FLAG_FIRST_PIPE_INSTANCE
                 // when a client disconnects before ConnectNamedPipe completes.
                 // SAFETY: `pipe` is still exclusively owned by this loop.
-                if unsafe { DisconnectNamedPipe(HANDLE(pipe.as_raw_handle() as isize)) }.is_ok() {
+                if unsafe { DisconnectNamedPipe(HANDLE(pipe.as_raw_handle())) }.is_ok() {
                     listening = Some(pipe);
                 } else {
                     // Create a replacement instance before dropping `pipe`.
@@ -212,7 +212,7 @@ fn answer(pipe: OwnedHandle, decider: &dyn Decider) {
     if let Err(error) = crate::control::serve(&file, &file, decider) {
         log(&format!("control pipe: {error}"));
     }
-    let handle = HANDLE(file.as_raw_handle() as isize);
+    let handle = HANDLE(file.as_raw_handle());
     // SAFETY: `file` still owns the handle; it is closed when `file` drops.
     unsafe {
         let _ = FlushFileBuffers(handle);
@@ -234,24 +234,25 @@ thread_local! {
     static CAPTIONS: RefCell<Option<[Vec<u16>; 2]>> = const { RefCell::new(None) };
 }
 
-/// Relabels the Yes/No buttons of the message box being activated.
+/// Relabels the OK/Cancel buttons of the message box being activated so
+/// `Esc` and the title-bar close button cleanly cancel (decline).
 unsafe extern "system" fn caption_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HCBT_ACTIVATE as i32 {
-        let dialog = HWND(wparam.0 as isize);
+        let dialog = HWND(wparam.0 as *mut std::ffi::c_void);
         if is_dialog(dialog) {
             CAPTIONS.with(|captions| {
                 if let Some([yes, no]) = captions.borrow_mut().take() {
                     // SAFETY: `dialog` is the message box being activated; captions are NUL-terminated.
                     unsafe {
-                        let _ = SetDlgItemTextW(dialog, IDYES.0, PCWSTR(yes.as_ptr()));
-                        let _ = SetDlgItemTextW(dialog, IDNO.0, PCWSTR(no.as_ptr()));
+                        let _ = SetDlgItemTextW(dialog, IDOK.0, PCWSTR(yes.as_ptr()));
+                        let _ = SetDlgItemTextW(dialog, IDCANCEL.0, PCWSTR(no.as_ptr()));
                     }
                 }
             });
         }
     }
     // SAFETY: forwarding the hook arguments unchanged.
-    unsafe { CallNextHookEx(HHOOK(0), code, wparam, lparam) }
+    unsafe { CallNextHookEx(Some(HHOOK::default()), code, wparam, lparam) }
 }
 
 fn is_dialog(window: HWND) -> bool {
@@ -270,10 +271,12 @@ unsafe extern "system" fn find_dialog(window: HWND, found: LPARAM) -> BOOL {
     BOOL::from(true)
 }
 
-/// A topmost Yes/No message box with No as the default button. `captions`
-/// relabels the two buttons (e.g. Allow / Deny). After `timeout` it is
-/// closed as if No were chosen and reports [`Answer::TimedOut`]. Blocks the
-/// calling thread, which must not hold another message box open.
+/// A topmost confirmation box with Cancel/Deny as the default button.
+/// Uses `MB_OKCANCEL` relabeled via `captions` (default `Yes`/`No`, e.g.
+/// `Allow`/`Deny`), so `Esc`, the title-bar `X`, `Enter`, and timeout all fail
+/// closed as decline. After `timeout` it closes itself and reports
+/// [`Answer::TimedOut`]. Blocks the calling thread, which must not hold another
+/// message box open.
 pub fn ask(title: &str, text: &str, captions: Option<[&str; 2]>, timeout: Duration) -> Answer {
     // SAFETY: no preconditions.
     let thread_id = unsafe { GetCurrentThreadId() };
@@ -284,31 +287,32 @@ pub fn ask(title: &str, text: &str, captions: Option<[&str; 2]>, timeout: Durati
         thread::spawn(move || {
             let mut wait = timeout;
             while let Err(mpsc::RecvTimeoutError::Timeout) = closed_rx.recv_timeout(wait) {
-                let mut dialog = HWND(0);
+                let mut dialog = HWND::default();
                 // SAFETY: the callback writes through a pointer to `dialog`, alive for the call.
                 unsafe {
                     let _ = EnumThreadWindows(thread_id, Some(find_dialog), LPARAM(&mut dialog as *mut HWND as isize));
                 }
-                if dialog.0 != 0 {
+                if !dialog.is_invalid() {
                     timed_out.store(true, Ordering::SeqCst);
-                    // SAFETY: posting a button click to a window of this process.
-                    let _ = unsafe { PostMessageW(dialog, WM_COMMAND, WPARAM(IDNO.0 as usize), LPARAM(0)) };
+                    // SAFETY: posting a cancel command to a window of this process.
+                    let _ = unsafe { PostMessageW(Some(dialog), WM_COMMAND, WPARAM(IDCANCEL.0 as usize), LPARAM(0)) };
                 }
                 // The box may not exist yet, or may not have closed: retry shortly.
                 wait = Duration::from_millis(250);
             }
         })
     };
-    CAPTIONS.with(|slot| *slot.borrow_mut() = captions.map(|[yes, no]| [wide(yes), wide(no)]));
+    let [yes, no] = captions.unwrap_or(["&Yes", "&No"]);
+    CAPTIONS.with(|slot| *slot.borrow_mut() = Some([wide(yes), wide(no)]));
     let (title, text) = (wide(title), wide(text));
     // SAFETY: a thread-local CBT hook removed below; strings outlive the modal call.
     let answer = unsafe {
-        let hook = SetWindowsHookExW(WH_CBT, Some(caption_hook), HINSTANCE(0), thread_id).ok();
+        let hook = SetWindowsHookExW(WH_CBT, Some(caption_hook), Some(HINSTANCE::default()), thread_id).ok();
         let answer = MessageBoxW(
             None,
             PCWSTR(text.as_ptr()),
             PCWSTR(title.as_ptr()),
-            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_TOPMOST | MB_SETFOREGROUND,
+            MB_OKCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_TOPMOST | MB_SETFOREGROUND,
         );
         if let Some(hook) = hook {
             let _ = UnhookWindowsHookEx(hook);
@@ -321,7 +325,7 @@ pub fn ask(title: &str, text: &str, captions: Option<[&str; 2]>, timeout: Durati
     // A click racing the timeout still counts as unanswered (fail closed).
     if timed_out.load(Ordering::SeqCst) {
         Answer::TimedOut
-    } else if answer == IDYES {
+    } else if answer == IDOK {
         Answer::Yes
     } else {
         Answer::No
@@ -363,7 +367,7 @@ impl Decider for AppDecider {
                 }
                 // SAFETY: posting to the shell window; a failure leaves the job
                 // for the UI thread's periodic poll.
-                let _ = unsafe { PostMessageW(HWND(self.shell), WM_REMOTE, WPARAM(0), LPARAM(0)) };
+                let _ = unsafe { PostMessageW(Some(HWND(self.shell as *mut std::ffi::c_void)), WM_REMOTE, WPARAM(0), LPARAM(0)) };
                 // Margin for starting the recorder after the user accepts.
                 decision
                     .recv_timeout(ANSWER_TIMEOUT + Duration::from_secs(30))

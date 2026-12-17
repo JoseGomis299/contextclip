@@ -51,7 +51,7 @@ pub fn work_area_at(x: i32, y: i32) -> Option<ScreenRect> {
     // SAFETY: `MONITORINFO` has `cbSize` set and lives on this stack frame.
     unsafe {
         let monitor = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
-        if monitor.0 == 0 {
+        if monitor.is_invalid() {
             return None;
         }
         let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
@@ -94,7 +94,7 @@ pub fn current_bounds(source: &Source, frame: Option<Size>) -> ScreenRect {
 }
 
 fn hwnd(handle: isize) -> HWND {
-    HWND(handle)
+    HWND(handle as *mut c_void)
 }
 
 fn is_cloaked(handle: isize) -> bool {

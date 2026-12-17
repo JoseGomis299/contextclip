@@ -79,7 +79,7 @@ fn dacl(file: &std::fs::File) -> String {
     unsafe {
         let mut descriptor = PSECURITY_DESCRIPTOR::default();
         GetSecurityInfo(
-            HANDLE(file.as_raw_handle() as isize),
+            HANDLE(file.as_raw_handle()),
             SE_KERNEL_OBJECT,
             DACL_SECURITY_INFORMATION,
             None,
@@ -88,6 +88,7 @@ fn dacl(file: &std::fs::File) -> String {
             None,
             Some(&mut descriptor),
         )
+        .ok()
         .unwrap();
         let mut text = PWSTR::null();
         ConvertSecurityDescriptorToStringSecurityDescriptorW(
@@ -99,8 +100,8 @@ fn dacl(file: &std::fs::File) -> String {
         )
         .unwrap();
         let sddl = text.to_string().unwrap();
-        let _ = LocalFree(HLOCAL(text.0.cast()));
-        let _ = LocalFree(HLOCAL(descriptor.0));
+        let _ = LocalFree(Some(HLOCAL(text.0.cast())));
+        let _ = LocalFree(Some(HLOCAL(descriptor.0)));
         sddl
     }
 }

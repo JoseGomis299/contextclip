@@ -302,3 +302,21 @@ fn real_whisper_cli_transcribes_a_tone() {
         other => panic!("expected Completed, got {other:?}"),
     }
 }
+
+#[test]
+fn discovers_whisper_cli_and_ggml_model_inside_a_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let cli = dir.path().join("whisper-cli.exe");
+    let other_bin = dir.path().join("other.bin");
+    let ggml = dir.path().join("ggml-base.bin");
+    std::fs::write(&cli, b"fake").unwrap();
+    std::fs::write(&other_bin, b"fake").unwrap();
+    std::fs::write(&ggml, b"fake").unwrap();
+
+    let (found_cli, found_model) = WhisperConfig::discover_in(dir.path());
+    assert_eq!(found_cli.as_deref(), Some(cli.as_path()));
+    assert_eq!(found_model.as_deref(), Some(ggml.as_path()));
+
+    let missing = dir.path().join("does-not-exist");
+    assert_eq!(WhisperConfig::discover_in(&missing), (None, None));
+}

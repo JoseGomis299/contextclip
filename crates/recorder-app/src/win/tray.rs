@@ -35,7 +35,7 @@ fn dot_icon(rgb: [u8; 3]) -> HICON {
     }
     // SAFETY: both buffers match a 16×16 icon: a 1-bit mask with 2-byte rows
     // and 32-bit colour pixels.
-    unsafe { CreateIcon(instance(), 16, 16, 1, 32, and_mask.as_ptr(), colour.as_ptr()) }.unwrap_or_default()
+    unsafe { CreateIcon(Some(instance()), 16, 16, 1, 32, and_mask.as_ptr(), colour.as_ptr()) }.unwrap_or_default()
 }
 
 pub struct Tray {
@@ -57,7 +57,7 @@ impl Tray {
         };
         copy_wide(&mut data.szTip, tooltip);
         // SAFETY: `data` is fully initialised and outlives the call.
-        unsafe { Shell_NotifyIconW(NIM_ADD, &data) };
+        unsafe { let _ = Shell_NotifyIconW(NIM_ADD, &data); }
         Self { data, icons }
     }
 
@@ -71,7 +71,7 @@ impl Tray {
         }];
         copy_wide(&mut self.data.szTip, tooltip);
         // SAFETY: as in `add`.
-        unsafe { Shell_NotifyIconW(NIM_MODIFY, &self.data) };
+        unsafe { let _ = Shell_NotifyIconW(NIM_MODIFY, &self.data); }
     }
 
     /// Shows a warning balloon.
@@ -82,7 +82,7 @@ impl Tray {
         copy_wide(&mut data.szInfoTitle, "Video Prompting");
         copy_wide(&mut data.szInfo, message);
         // SAFETY: as in `add`.
-        unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
+        unsafe { let _ = Shell_NotifyIconW(NIM_MODIFY, &data); }
     }
 }
 
@@ -90,7 +90,7 @@ impl Drop for Tray {
     fn drop(&mut self) {
         // SAFETY: removes the icon this value added, then frees its icons once.
         unsafe {
-            Shell_NotifyIconW(NIM_DELETE, &self.data);
+            let _ = Shell_NotifyIconW(NIM_DELETE, &self.data);
             for icon in self.icons {
                 if !icon.is_invalid() {
                     let _ = DestroyIcon(icon);

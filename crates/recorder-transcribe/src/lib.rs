@@ -9,7 +9,7 @@ mod audio;
 mod runner;
 mod whisper_json;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// Transcript types are the library's own, so a completed transcript is
@@ -110,12 +110,45 @@ impl WhisperConfig {
         Ok(config)
     }
 
-    /// Reads [`CLI_ENV`] and [`MODEL_ENV`].
+    /// Looks for `whisper-cli.exe` (or `whisper-cli`/`main.exe`) and a `.bin`
+    /// ggml model file inside `dir`.
+    pub fn discover_in(dir: &Path) -> (Option<PathBuf>, Option<PathBuf>) {
+        let cli = ["whisper-cli.exe", "whisper-cli", "main.exe"]
+            .into_iter()
+            .map(|name| dir.join(name))
+            .find(|path| path.is_file());
+        let mut bins: Vec<PathBuf> = std::fs::read_dir(dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file() && p.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("bin")))
+            .collect();
+        bins.sort();
+        // Prefer `ggml-*.bin` over arbitrary `.bin` files.
+        let model = bins
+            .iter()
+            .find(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.to_ascii_lowercase().starts_with("ggml-")))
+            .cloned()
+            .or_else(|| bins.into_iter().next());
+        (cli, model)
+    }
+
+    /// Reads [`CLI_ENV`] and [`MODEL_ENV`], falling back for any unset variable
+    /// to `%LOCALAPPDATA%\video-prompting\whisper\`.
     pub fn from_env() -> Result<Self, Unavailable> {
-        Self::from_parts(
-            std::env::var_os(CLI_ENV).map(PathBuf::from),
-            std::env::var_os(MODEL_ENV).map(PathBuf::from),
-        )
+        let env_cli = std::env::var_os(CLI_ENV).map(PathBuf::from).filter(|p| !p.as_os_str().is_empty());
+        let env_model = std::env::var_os(MODEL_ENV).map(PathBuf::from).filter(|p| !p.as_os_str().is_empty());
+        let (auto_cli, auto_model) = if env_cli.is_none() || env_model.is_none() {
+            std::env::var_os("LOCALAPPDATA")
+                .map(|root| PathBuf::from(root).join("video-prompting").join("whisper"))
+                .map(|dir| Self::discover_in(&dir))
+                .unwrap_or((None, None))
+        } else {
+            (None, None)
+        };
+        Self::from_parts(env_cli.or(auto_cli), env_model.or(auto_model))
     }
 
     /// Verifies that both configured files exist.
