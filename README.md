@@ -15,6 +15,29 @@ A Windows-first Rust desktop screen recorder and MCP server built for preparing 
 | `crates/recorder-interaction` | Platform-free region selection, frozen canvas state, and software RGBA mark/trail rasterizer. |
 | `crates/recorder-session` | Shared pause-excluded `RecordingClock` timeline used across capture, audio, screenshots, and reviews. |
 
+## Install
+
+From a clone, one command builds the release, installs it under `%LOCALAPPDATA%\video-prompting\bin`, and registers the MCP server, the `interpret-recordings` skill and the Pi extension with every detected client (Pi / Gentle Shell, OpenCode, Codex, Antigravity, Claude Code):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\install.ps1
+```
+
+Without a clone, the same script downloads the published GitHub release asset `video-prompting-windows-x64.zip` and verifies its SHA-256:
+
+```powershell
+powershell -ExecutionPolicy Bypass -Command "& ([scriptblock]::Create((irm https://raw.githubusercontent.com/JoseGomis299/video-prompting/main/scripts/install.ps1)))"
+```
+
+Useful options:
+
+- `-Whisper` also runs [`scripts/install-whisper.ps1`](#whisper-setup-local-transcription).
+- `-Clients claude,codex` limits registration to those clients; `none` skips it.
+- `-WhatIf` shows the plan without changing anything.
+- `-Uninstall` removes what the installer added.
+
+Reruns are idempotent. Every edited client config gets a timestamped backup and keeps its unrelated settings. See [docs/install.md](docs/install.md) for each client's exact files and commands, with sources, and for `scripts/package-release.ps1`, which builds the release zip and its `.sha256` locally without publishing.
+
 ## Build & Test
 
 Requires Windows 11 with the Rust MSVC toolchain, Visual Studio C++ Build Tools, and Windows 11 SDK (`10.0.26100.0` or newer).
@@ -87,7 +110,7 @@ When you choose a different `-Model`, the installer removes the other managed mo
 
 ## MCP & AI Skill Integration (Gentle Shell / Pi)
 
-Point your MCP client to `target\release\video-prompting-mcp.exe` (stdio transport):
+`scripts\install.ps1` registers the server automatically (see [Install](#install)). To configure a client by hand, point it to `video-prompting-mcp.exe` (stdio transport; for example `%LOCALAPPDATA%\video-prompting\bin\video-prompting-mcp.exe` or `target\release\video-prompting-mcp.exe`):
 
 ```json
 {
@@ -107,9 +130,9 @@ Point your MCP client to `target\release\video-prompting-mcp.exe` (stdio transpo
 
 ## Pi Extension (Record & Stage Into Chat Without Auto-Sending)
 
-[extensions/pi-video-prompting/index.ts](extensions/pi-video-prompting/index.ts) is a zero-dependency Pi / Gentle Shell extension. Use `/rec`, `Alt+R`, or **[ Rec ]** in fullscreen mode to open capture setup in the Windows app. Choose a target and confirm **Start** locally; nothing records until then. Direct arguments are still available. When you stop, the extension stages the recording context, transcript, screenshots, and `events.json` **without sending** — review the input before pressing `Enter`.
+[extensions/pi-video-prompting/index.ts](extensions/pi-video-prompting/index.ts) is a zero-dependency Pi / Gentle Shell extension. Use `/rec` or `Alt+R` to open capture setup in the Windows app. Choose a target and confirm **Start** locally; nothing records until then. Direct arguments are still available. When you stop, the extension stages the recording context, transcript, screenshots, and `events.json` **without sending** — review the input before pressing `Enter`.
 
-Add it to `%USERPROFILE%\.gentle-shell\agent\settings.json` (or launch `pi -e C:\Users\joseg\GitHub\video-prompting\extensions\pi-video-prompting\index.ts`):
+`scripts\install.ps1` adds the installed copy for you. If the app is not running, the extension launches it from `VIDEO_PROMPTING_APP`, a clone's `target\release` (or `target\debug`), the `bin` folder next to the installed extension (any `-InstallDir`), or `%LOCALAPPDATA%\video-prompting\bin`. To add it by hand, edit `%USERPROFILE%\.gentle-shell\agent\settings.json` (or launch `pi -e C:\Users\joseg\GitHub\video-prompting\extensions\pi-video-prompting\index.ts`):
 
 ```json
 {

@@ -24,15 +24,22 @@ export interface RequestRecordingOptions {
 	replyTimeoutMs?: number;
 }
 
-export function resolveAppExecutable(env: NodeJS.ProcessEnv = process.env): string | undefined {
+export function resolveAppExecutable(
+	env: NodeJS.ProcessEnv = process.env,
+	extDir: string = path.dirname(fileURLToPath(import.meta.url)),
+): string | undefined {
 	const configured = env.VIDEO_PROMPTING_APP?.trim();
 	if (configured && fs.existsSync(configured)) return configured;
 	// Repo fallback: extensions/pi-video-prompting/ -> ../../target/release/video-prompting.exe
-	const extDir = path.dirname(fileURLToPath(import.meta.url));
 	const candidates = [
 		path.resolve(extDir, "..", "..", "target", "release", "video-prompting.exe"),
 		path.resolve(extDir, "..", "..", "target", "debug", "video-prompting.exe"),
 	];
+	// Installed copy from scripts/install.ps1: <InstallDir>\bin next to <InstallDir>\extensions\pi-video-prompting
+	candidates.push(path.resolve(extDir, "..", "..", "bin", "video-prompting.exe"));
+	// Default install dir when the extension lives somewhere else: %LOCALAPPDATA%\video-prompting\bin\video-prompting.exe
+	const localAppData = env.LOCALAPPDATA?.trim();
+	if (localAppData) candidates.push(path.join(localAppData, "video-prompting", "bin", "video-prompting.exe"));
 	return candidates.find((p) => fs.existsSync(p));
 }
 

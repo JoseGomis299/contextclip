@@ -7,7 +7,7 @@ import test, { type TestContext } from "node:test";
 import { createVideoPromptingExtension } from "./index.ts";
 import { listFinalizedIds, loadRecording, waitForNewRecording, waitForTranscript } from "./library.ts";
 import { waitForProcessing } from "./status.ts";
-import { requestPrune, requestRecording, type RequestRecordingOptions } from "./pipe.ts";
+import { requestPrune, requestRecording, resolveAppExecutable, type RequestRecordingOptions } from "./pipe.ts";
 import {
 	buildStagedRecording,
 	editorPrefillFor,
@@ -947,4 +947,54 @@ test("without a status file for this recording, the transcript fallback keeps a 
 	assert.equal(rec.status(), undefined);
 	assert.equal(rec.editor(), "draft");
 	assert.deepEqual(rec.notifications.at(-1), ['Attached "Demo" — press Enter to send or /rec clear to detach.', "info"]);
+});
+
+test("app lookup falls back to the installed %LOCALAPPDATA% copy after the env var and repo builds", (t) => {
+	const root = makeTempRoot();
+	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+	const extDir = path.join(root, "repo", "extensions", "pi-video-prompting");
+	const localAppData = path.join(root, "LocalAppData");
+	const installed = path.join(localAppData, "video-prompting", "bin", "video-prompting.exe");
+	const touch = (file: string) => {
+		fs.mkdirSync(path.dirname(file), { recursive: true });
+		fs.writeFileSync(file, "");
+	};
+	fs.mkdirSync(extDir, { recursive: true });
+
+	assert.equal(resolveAppExecutable({ LOCALAPPDATA: localAppData }, extDir), undefined);
+	touch(installed);
+	assert.equal(resolveAppExecutable({ LOCALAPPDATA: localAppData }, extDir), installed);
+	assert.equal(resolveAppExecutable({}, extDir), undefined);
+
+	const repoDebug = path.join(root, "repo", "target", "debug", "video-prompting.exe");
+	touch(repoDebug);
+	assert.equal(resolveAppExecutable({ LOCALAPPDATA: localAppData }, extDir), repoDebug);
+	const configured = path.join(root, "custom", "video-prompting.exe");
+	touch(configured);
+	assert.equal(
+		resolveAppExecutable({ LOCALAPPDATA: localAppData, VIDEO_PROMPTING_APP: configured }, extDir),
+		configured,
+	);
+});
+
+test("app lookup finds the binary next to an extension installed under a custom InstallDir", (t) => {
+	const root = makeTempRoot();
+	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+	const installDir = path.join(root, "custom");
+	const extDir = path.join(installDir, "extensions", "pi-video-prompting");
+	const sibling = path.join(installDir, "bin", "video-prompting.exe");
+	const localAppData = path.join(root, "LocalAppData");
+	const defaultInstall = path.join(localAppData, "video-prompting", "bin", "video-prompting.exe");
+	const touch = (file: string) => {
+		fs.mkdirSync(path.dirname(file), { recursive: true });
+		fs.writeFileSync(file, "");
+	};
+	fs.mkdirSync(extDir, { recursive: true });
+	touch(sibling);
+	assert.equal(resolveAppExecutable({ LOCALAPPDATA: localAppData }, extDir), sibling);
+	touch(defaultInstall);
+	assert.equal(resolveAppExecutable({ LOCALAPPDATA: localAppData }, extDir), sibling);
+	const repoRelease = path.join(installDir, "target", "release", "video-prompting.exe");
+	touch(repoRelease);
+	assert.equal(resolveAppExecutable({ LOCALAPPDATA: localAppData }, extDir), repoRelease);
 });
