@@ -33,7 +33,10 @@ Set `RECORDER_CAPTURE_KEEP=1` to keep the hardware test's MP4 (path printed).
 - `latest_composed_frame()`: owned opaque BGRA copy at source size plus
   `media_time` at the call.
 - `write_audio(track, samples, media_time) -> bool`: `false` (discarded)
-  unless recording, so paused audio never reaches the file.
+  unless recording, so paused audio never reaches the file. Admission is
+  atomic with `pause`/`stop` (one lock), and when written a chunk is cut at
+  the first pause/stop point that came after its admission or falls inside
+  its span; a chunk stamped wholly past such a later point is dropped.
 - `stop()` (also while paused) finalizes the MP4 and returns
   `RecordingReport { duration, encoder, frames_written, frames_dropped }`.
   Dropping a `Recorder` also stops and finalizes.
@@ -50,19 +53,30 @@ pause-free clock, so static screens and frozen frames still produce video;
 
 `encoder` reports the H.264 MFT the Sink Writer actually inserted
 (`IMFSinkWriterEx::GetTransformForStream`): `Hardware` only when it carries
-`MFT_ENUM_HARDWARE_URL_Attribute`, `Software` when it exposes attributes
-without one, otherwise `Unknown`. The name comes from the instance or the
+`MFT_ENUM_HARDWARE_URL_Attribute`, `Software` only when it has no hardware
+URL and its CLSID is `CLSID_MSH264EncoderMFT`, otherwise `Unknown` (a missing
+hardware URL alone proves nothing). The name comes from the instance or the
 registered H.264 MFT with the same hardware URL.
 
 Odd source dimensions drop the last column/row (H.264 needs even sizes);
 frames whose content size changes after start are skipped, never padded.
 
+Memory safety: the staging readback reads only the `width * 4` pixel bytes of
+each mapped row (never row padding) and a guard unmaps on every path,
+including unwinding. Encoder samples are filled as uninitialized memory
+(`MaybeUninit`) via `copy_nonoverlapping`, and a guard unlocks the Media
+Foundation buffer on every path. The `MFTEnumEx` activation array is released
+and freed by a guard.
+
 ## Verified on this host (Intel GPU, 2560x1600 monitor, debug build)
 
-- 14 unit tests: overlay blend in BGRA order, layer/size validation, even-size
-  cropping, 100 ns conversion, frame pacing, the S6 example (record 12 s,
-  pause 10 s, resume, 3 s later = 00:15), AAC format validation, PCM16
-  conversion, plus the original PNG probe test.
+- 34 unit tests: overlay blend in BGRA order, layer/size validation, even-size
+  cropping, pitched-row copy without padding reads, composition into
+  uninitialized samples, Unmap/Unlock on unwind (WARP device, MF 2D buffer),
+  encoder kind classification, 100 ns conversion, frame pacing, the S6
+  example (record 12 s, pause 10 s, resume, 3 s later = 00:15), audio
+  admission vs pause/stop (including a controlled interleaving), PCM trimming,
+  AAC format validation, PCM16 conversion, plus the original PNG probe test.
 - Ignored hardware test passed: H.264 + AAC MP4 (`ffprobe`), ~2.5 s,
   frames_written > 0, duration excludes a 500 ms pause, stop while paused,
   encoder "hardware: Intel Quick Sync Video H.264 Encoder MFT". Manual

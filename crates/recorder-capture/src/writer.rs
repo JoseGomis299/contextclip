@@ -2,10 +2,10 @@
 //! Every object here lives on the recorder's MTA worker thread.
 
 use crate::{
-    compose::FrameSize,
+    compose::{init_bytes, FrameSize},
     media::{to_hns, AudioFormat},
 };
-use std::{fmt, path::Path, time::Duration};
+use std::{fmt, mem::MaybeUninit, path::Path, time::Duration};
 use windows::{
     core::{Interface, GUID, HSTRING},
     Win32::{Media::MediaFoundation::*, System::Com::CoTaskMemFree},
@@ -16,9 +16,11 @@ use windows::{
 pub enum EncoderKind {
     /// The MFT carries `MFT_ENUM_HARDWARE_URL_Attribute`.
     Hardware,
-    /// The MFT exposes attributes without a hardware URL.
+    /// The MFT has no hardware URL and its CLSID is the Microsoft software
+    /// H.264 encoder (`CLSID_MSH264EncoderMFT`).
     Software,
-    /// The pipeline did not expose the encoder; nothing is claimed.
+    /// Neither is proven (e.g. no hardware URL, unknown CLSID) or the pipeline
+    /// did not expose the encoder; nothing is claimed.
     Unknown,
 }
 
@@ -115,27 +117,37 @@ impl Writer {
         }
     }
 
-    /// `fill` receives the locked, tightly packed BGRA sample buffer.
-    pub fn write_video(&self, pts: Duration, duration: Duration, fill: impl FnOnce(&mut [u8])) -> windows::core::Result<()> {
+    /// `fill` receives the locked, uninitialized, tightly packed BGRA sample
+    /// buffer and must initialize every byte of it.
+    pub fn write_video(
+        &self,
+        pts: Duration,
+        duration: Duration,
+        fill: impl FnOnce(&mut [MaybeUninit<u8>]),
+    ) -> windows::core::Result<()> {
         self.write(self.video, self.size.byte_len(), pts, duration, fill)
     }
 
     pub fn write_audio(&self, track: usize, pcm: &[u8], pts: Duration, duration: Duration) -> windows::core::Result<()> {
         let stream = self.audio[track];
-        self.write(stream, pcm.len(), pts, duration, |buffer| buffer.copy_from_slice(pcm))
+        self.write(stream, pcm.len(), pts, duration, |buffer| {
+            init_bytes(buffer, pcm);
+        })
     }
 
-    fn write(&self, stream: u32, len: usize, pts: Duration, duration: Duration, fill: impl FnOnce(&mut [u8])) -> windows::core::Result<()> {
+    fn write(
+        &self,
+        stream: u32,
+        len: usize,
+        pts: Duration,
+        duration: Duration,
+        fill: impl FnOnce(&mut [MaybeUninit<u8>]),
+    ) -> windows::core::Result<()> {
         let len32 = u32::try_from(len).map_err(|_| windows::core::Error::from(E_INVALIDARG))?;
-        // SAFETY: the locked pointer is valid for `len` bytes until Unlock,
-        // and no other reference to this new buffer exists meanwhile.
+        // SAFETY: COM calls on objects owned by this thread.
         unsafe {
             let buffer = MFCreateMemoryBuffer(len32)?;
-            let mut data = std::ptr::null_mut();
-            buffer.Lock(&mut data, None, None)?;
-            fill(std::slice::from_raw_parts_mut(data, len));
-            buffer.Unlock()?;
-            buffer.SetCurrentLength(len32)?;
+            fill_buffer(&buffer, len, fill)?;
             let sample = MFCreateSample()?;
             sample.AddBuffer(&buffer)?;
             sample.SetSampleTime(to_hns(pts))?;
@@ -152,6 +164,51 @@ impl Writer {
 }
 
 use windows::Win32::Foundation::{E_INVALIDARG, E_POINTER};
+
+/// Locks `buffer`, lets `fill` initialize its first `len` bytes, unlocks it
+/// (also when `fill` panics) and sets the current length to `len`.
+///
+/// # Safety
+/// `buffer` must be a live buffer not locked or accessed elsewhere meanwhile.
+unsafe fn fill_buffer(
+    buffer: &IMFMediaBuffer,
+    len: usize,
+    fill: impl FnOnce(&mut [MaybeUninit<u8>]),
+) -> windows::core::Result<()> {
+    let len32 = u32::try_from(len).map_err(|_| windows::core::Error::from(E_INVALIDARG))?;
+    let (mut data, mut capacity) = (std::ptr::null_mut(), 0);
+    buffer.Lock(&mut data, Some(&mut capacity), None)?;
+    let locked = Locked(buffer);
+    if data.is_null() || (capacity as usize) < len {
+        return Err(windows::core::Error::from(E_INVALIDARG));
+    }
+    // SAFETY: while locked, `data` is valid for `capacity >= len` bytes and
+    // nothing else references them; `MaybeUninit` makes no claim that the
+    // fresh bytes are initialized.
+    fill(std::slice::from_raw_parts_mut(data.cast::<MaybeUninit<u8>>(), len));
+    locked.unlock()?;
+    buffer.SetCurrentLength(len32)
+}
+
+/// Unlocks a locked media buffer when dropped, including during unwinding.
+struct Locked<'a>(&'a IMFMediaBuffer);
+
+impl Locked<'_> {
+    /// Unlocks now, reporting the result instead of ignoring it.
+    fn unlock(self) -> windows::core::Result<()> {
+        let buffer = self.0;
+        std::mem::forget(self);
+        // SAFETY: balances the successful Lock that created this guard.
+        unsafe { buffer.Unlock() }
+    }
+}
+
+impl Drop for Locked<'_> {
+    fn drop(&mut self) {
+        // SAFETY: balances the successful Lock that created this guard.
+        let _ = unsafe { self.0.Unlock() };
+    }
+}
 
 unsafe fn video_type(subtype: &GUID, size: FrameSize, fps: u32) -> windows::core::Result<IMFMediaType> {
     let media = MFCreateMediaType()?;
@@ -193,18 +250,27 @@ unsafe fn video_encoder(sink: &IMFSinkWriter, stream: u32) -> EncoderInfo {
             return unknown;
         };
         let hardware_url = string(&attributes, &MFT_ENUM_HARDWARE_URL_Attribute);
-        let hardware = hardware_url.is_some();
+        let clsid = attributes.GetGUID(&MFT_TRANSFORM_CLSID_Attribute).ok();
+        let kind = encoder_kind(hardware_url.is_some(), clsid);
         let name = string(&attributes, &MFT_FRIENDLY_NAME_Attribute)
             .or_else(|| hardware_url.as_deref().and_then(|url| registered_hardware_name(url)))
             .or(hardware_url)
-            .or_else(|| {
-            let clsid = attributes.GetGUID(&MFT_TRANSFORM_CLSID_Attribute).ok()?;
-            (clsid == CLSID_MSH264EncoderMFT).then(|| "Microsoft H.264 Encoder MFT".to_owned())
-        });
-        let kind = if hardware { EncoderKind::Hardware } else { EncoderKind::Software };
+            .or_else(|| (clsid == Some(CLSID_MSH264EncoderMFT)).then(|| "Microsoft H.264 Encoder MFT".to_owned()));
         return EncoderInfo { kind, name };
     }
     unknown
+}
+
+/// Hardware needs the hardware URL attribute; Software needs positive
+/// identification as the Microsoft software MFT; anything else is Unknown.
+fn encoder_kind(has_hardware_url: bool, clsid: Option<GUID>) -> EncoderKind {
+    if has_hardware_url {
+        EncoderKind::Hardware
+    } else if clsid == Some(CLSID_MSH264EncoderMFT) {
+        EncoderKind::Software
+    } else {
+        EncoderKind::Unknown
+    }
 }
 
 /// Hardware MFT instances often lack a friendly name; the registration has it.
@@ -215,20 +281,44 @@ unsafe fn registered_hardware_name(url: &str) -> Option<String> {
     // One hardware URL is shared by every codec MFT of a device: filter H.264.
     let h264 = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_H264 };
     MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, flags, None, Some(&h264), &mut activates, &mut count).ok()?;
-    if activates.is_null() {
-        return None;
-    }
-    // SAFETY: MFTEnumEx returned `count` activation pointers in a CoTaskMem
-    // array; each element is released by `take`, then the array is freed.
-    let list = std::slice::from_raw_parts_mut(activates, count as usize);
-    let name = list
+    let list = Activations { items: activates, count: count as usize };
+    list.as_slice()
         .iter()
         .flatten()
         .find(|activate| string(activate, &MFT_ENUM_HARDWARE_URL_Attribute).as_deref() == Some(url))
-        .and_then(|activate| string(activate, &MFT_FRIENDLY_NAME_Attribute));
-    list.iter_mut().for_each(|activate| drop(activate.take()));
-    CoTaskMemFree(Some(activates as *const _));
-    name
+        .and_then(|activate| string(activate, &MFT_FRIENDLY_NAME_Attribute))
+}
+
+/// The CoTaskMem activation array returned by `MFTEnumEx`. Dropping it, also
+/// during unwinding, releases every activation and frees the array.
+struct Activations {
+    items: *mut Option<IMFActivate>,
+    count: usize,
+}
+
+impl Activations {
+    fn as_slice(&self) -> &[Option<IMFActivate>] {
+        if self.items.is_null() {
+            return &[];
+        }
+        // SAFETY: MFTEnumEx returned `count` initialized activation pointers
+        // (`Option<IMFActivate>` has the layout of a nullable COM pointer).
+        unsafe { std::slice::from_raw_parts(self.items, self.count) }
+    }
+}
+
+impl Drop for Activations {
+    fn drop(&mut self) {
+        if self.items.is_null() {
+            return;
+        }
+        // SAFETY: we own the array and each reference in it; every element is
+        // released once by `take`, then the array is freed exactly once.
+        unsafe {
+            std::slice::from_raw_parts_mut(self.items, self.count).iter_mut().for_each(|activate| drop(activate.take()));
+            CoTaskMemFree(Some(self.items as *const _));
+        }
+    }
 }
 
 unsafe fn string(attributes: &IMFAttributes, key: &GUID) -> Option<String> {
@@ -236,4 +326,87 @@ unsafe fn string(attributes: &IMFAttributes, key: &GUID) -> Option<String> {
     let mut buffer = vec![0u16; len + 1];
     attributes.GetString(key, &mut buffer, None).ok()?;
     Some(String::from_utf16_lossy(&buffer[..len]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Apartment;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use windows::Win32::System::WinRT::RO_INIT_MULTITHREADED;
+
+    /// A 2D buffer refuses `Lock2D` while `Lock` holds it, so a successful
+    /// `Lock2D` proves the buffer was unlocked.
+    fn lock2d_succeeds(buffer: &IMFMediaBuffer) -> bool {
+        let twod: IMF2DBuffer = buffer.cast().unwrap();
+        let (mut scanline, mut pitch) = (std::ptr::null_mut(), 0);
+        // SAFETY: valid out pointers; a successful lock is balanced at once.
+        unsafe { twod.Lock2D(&mut scanline, &mut pitch).is_ok() && twod.Unlock2D().is_ok() }
+    }
+
+    #[test]
+    fn encoder_kind_claims_software_only_for_the_microsoft_software_mft() {
+        let other = GUID::from_u128(0x0123_4567_89ab_cdef_0123_4567_89ab_cdef);
+        assert_eq!(encoder_kind(true, None), EncoderKind::Hardware);
+        assert_eq!(encoder_kind(true, Some(CLSID_MSH264EncoderMFT)), EncoderKind::Hardware);
+        assert_eq!(encoder_kind(false, Some(CLSID_MSH264EncoderMFT)), EncoderKind::Software);
+        assert_eq!(encoder_kind(false, Some(other)), EncoderKind::Unknown, "no hardware URL is not proof of software");
+        assert_eq!(encoder_kind(false, None), EncoderKind::Unknown);
+    }
+
+    #[test]
+    fn encoder_kind_is_shown_in_the_description() {
+        let info = EncoderInfo { kind: EncoderKind::Unknown, name: None };
+        assert_eq!(info.to_string(), "unknown H.264 encoder (unnamed MFT)");
+    }
+
+    #[test]
+    fn media_buffer_is_unlocked_even_when_filling_panics() {
+        let _apartment = Apartment::new(RO_INIT_MULTITHREADED).unwrap();
+        let _mf = MediaFoundation::startup().unwrap();
+        // SAFETY: 4x2 RGB32 (FourCC 22) system-memory buffer.
+        let buffer = unsafe { MFCreate2DMediaBuffer(4, 2, 22, false) }.unwrap();
+        let filled = catch_unwind(AssertUnwindSafe(|| {
+            // SAFETY: `buffer` is a live buffer used only on this thread.
+            unsafe {
+                fill_buffer(&buffer, 32, |bytes| {
+                    assert_eq!(bytes.len(), 32);
+                    assert!(!lock2d_succeeds(&buffer), "the buffer is locked while filling");
+                    panic!("simulated failure while the buffer is locked");
+                })
+            }
+        }));
+        assert!(filled.is_err());
+        assert!(lock2d_succeeds(&buffer), "the guard unlocked during unwind");
+    }
+
+    #[test]
+    fn filled_bytes_reach_the_buffer_and_set_its_length() {
+        let _apartment = Apartment::new(RO_INIT_MULTITHREADED).unwrap();
+        let _mf = MediaFoundation::startup().unwrap();
+        // SAFETY: plain buffer creation and lock/unlock on this thread only.
+        unsafe {
+            let buffer = MFCreateMemoryBuffer(4).unwrap();
+            fill_buffer(&buffer, 4, |bytes| {
+                init_bytes(bytes, &[1, 2, 3, 4]);
+            })
+            .unwrap();
+            assert_eq!(buffer.GetCurrentLength().unwrap(), 4);
+            let (mut data, mut len) = (std::ptr::null_mut(), 0);
+            buffer.Lock(&mut data, None, Some(&mut len)).unwrap();
+            assert_eq!(std::slice::from_raw_parts(data, len as usize), &[1, 2, 3, 4]);
+            buffer.Unlock().unwrap();
+        }
+    }
+
+    #[test]
+    fn oversized_fill_is_rejected_and_leaves_the_buffer_unlocked() {
+        let _apartment = Apartment::new(RO_INIT_MULTITHREADED).unwrap();
+        let _mf = MediaFoundation::startup().unwrap();
+        // SAFETY: 4x2 RGB32 buffer; the fill closure must never run.
+        let buffer = unsafe { MFCreate2DMediaBuffer(4, 2, 22, false) }.unwrap();
+        let result = unsafe { fill_buffer(&buffer, 4096, |_| unreachable!("larger than the buffer")) };
+        assert!(result.is_err());
+        assert!(lock2d_succeeds(&buffer));
+    }
 }

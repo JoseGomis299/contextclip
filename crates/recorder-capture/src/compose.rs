@@ -1,6 +1,6 @@
 //! Straight-alpha RGBA overlays composited over BGRA source frames.
 
-use std::{fmt, time::Duration};
+use std::{fmt, mem::MaybeUninit, ptr, time::Duration};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FrameSize {
@@ -110,6 +110,52 @@ pub(crate) fn blend_pixels(dst: &mut [u8], src: &[u8]) {
     }
 }
 
+/// Copies `dst.len() / row` rows of `row` bytes from a pitched mapping.
+///
+/// # Safety
+/// For every row index `y`, `src + y * pitch` must be valid for reads of
+/// `row` initialized bytes. Bytes between rows (padding) are never read.
+pub(crate) unsafe fn copy_pitched_rows(dst: &mut [u8], src: *const u8, pitch: usize, row: usize) {
+    for (y, line) in dst.chunks_exact_mut(row).enumerate() {
+        // SAFETY: the caller guarantees these `row` bytes are initialized and readable.
+        line.copy_from_slice(unsafe { std::slice::from_raw_parts(src.add(y * pitch), row) });
+    }
+}
+
+/// Initializes all of `dst` from `src` (same length) and returns it as bytes.
+pub(crate) fn init_bytes<'a>(dst: &'a mut [MaybeUninit<u8>], src: &[u8]) -> &'a mut [u8] {
+    assert_eq!(dst.len(), src.len(), "destination and source lengths differ");
+    // SAFETY: equal lengths, distinct allocations (`&mut` vs `&`), and
+    // `MaybeUninit<u8>` has the layout of `u8`; every byte is written before
+    // the slice is reinterpreted as initialized.
+    unsafe {
+        ptr::copy_nonoverlapping(src.as_ptr(), dst.as_mut_ptr().cast::<u8>(), src.len());
+        &mut *(dst as *mut [MaybeUninit<u8>] as *mut [u8])
+    }
+}
+
+/// Writes every byte of `dst` (rows of `encoded_row`) from `base` rows of
+/// `source_row` bytes, cropped to `encoded_row`, then blends `overlay` (RGBA
+/// laid out like `base`) over each row.
+pub(crate) fn compose_rows<'a>(
+    dst: &'a mut [MaybeUninit<u8>],
+    base: &[u8],
+    overlay: Option<&[u8]>,
+    source_row: usize,
+    encoded_row: usize,
+) -> &'a mut [u8] {
+    assert_eq!(dst.len() % encoded_row, 0, "sample is not a whole number of rows");
+    for (y, row) in dst.chunks_exact_mut(encoded_row).enumerate() {
+        let start = y * source_row;
+        let row = init_bytes(row, &base[start..start + encoded_row]);
+        if let Some(overlay) = overlay {
+            blend_pixels(row, &overlay[start..start + encoded_row]);
+        }
+    }
+    // SAFETY: every row of `dst` was initialized by `init_bytes` above.
+    unsafe { &mut *(dst as *mut [MaybeUninit<u8>] as *mut [u8]) }
+}
+
 /// Capture surfaces may carry undefined alpha; screenshots are opaque.
 pub(crate) fn make_opaque(bgra: &mut [u8]) {
     bgra.chunks_exact_mut(4).for_each(|pixel| pixel[3] = 255);
@@ -172,6 +218,41 @@ mod tests {
             FrameError::SizeMismatch { source: FrameSize::new(2, 2), layer: FrameSize::new(1, 1) }
         );
         assert_eq!(base, vec![0; 16], "rejected overlay must not touch the frame");
+    }
+
+    #[test]
+    fn pitched_rows_copy_only_pixel_bytes_and_never_read_row_padding() {
+        // 2x2 BGRA rows (8 bytes) in a 12-byte pitch; padding stays uninitialized.
+        let (row, pitch) = (8, 12);
+        let mut mapped = vec![std::mem::MaybeUninit::<u8>::uninit(); pitch + row];
+        for (y, line) in [[1u8, 2, 3, 4, 5, 6, 7, 8], [9, 10, 11, 12, 13, 14, 15, 16]].iter().enumerate() {
+            for (x, byte) in line.iter().enumerate() {
+                mapped[y * pitch + x].write(*byte);
+            }
+        }
+        let mut live = vec![0u8; row * 2];
+        // SAFETY: each row start + 8 bytes is initialized and inside `mapped`.
+        unsafe { copy_pitched_rows(&mut live, mapped.as_ptr().cast(), pitch, row) };
+        assert_eq!(live, (1..=16).collect::<Vec<u8>>());
+    }
+
+    #[test]
+    fn composed_rows_fill_an_uninitialized_sample_cropped_and_blended() {
+        // 3x2 source cropped to 2x2; overlay paints pixel (1,1) opaque blue.
+        let base: Vec<u8> = (0..24).collect();
+        let mut overlay = vec![0u8; 24];
+        overlay[16..20].copy_from_slice(&[0, 0, 255, 255]);
+        let mut sample = vec![std::mem::MaybeUninit::<u8>::uninit(); 16];
+        let filled = compose_rows(&mut sample, &base, Some(&overlay), 12, 8);
+        assert_eq!(filled, &[0, 1, 2, 3, 4, 5, 6, 7, 12, 13, 14, 15, 255, 0, 0, 255][..]);
+        let mut plain = vec![std::mem::MaybeUninit::<u8>::uninit(); 16];
+        assert_eq!(compose_rows(&mut plain, &base, None, 12, 8), &[0, 1, 2, 3, 4, 5, 6, 7, 12, 13, 14, 15, 16, 17, 18, 19][..]);
+    }
+
+    #[test]
+    fn init_bytes_copies_into_uninitialized_memory() {
+        let mut buffer = [std::mem::MaybeUninit::<u8>::uninit(); 3];
+        assert_eq!(init_bytes(&mut buffer, &[7, 8, 9]), &[7, 8, 9]);
     }
 
     #[test]

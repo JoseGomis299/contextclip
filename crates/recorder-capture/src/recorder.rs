@@ -2,14 +2,17 @@
 //! -> overlay composition -> Sink Writer, paced on the pause-free media clock.
 
 use crate::{
-    compose::{blend_pixels, check_overlay, encoded_size, make_opaque, ComposedFrame, FrameError, FrameSize, RgbaLayer},
+    compose::{
+        blend_pixels, check_overlay, compose_rows, copy_pitched_rows, encoded_size, make_opaque, ComposedFrame, FrameError,
+        FrameSize, RgbaLayer,
+    },
     d3d_device,
-    media::{default_bitrate, pcm16, AudioError, AudioFormat, FramePacer},
+    media::{default_bitrate, pcm16, Admission, AudioError, AudioFormat, FramePacer, Timeline},
     pick,
     writer::{EncoderInfo, MediaFoundation, Writer},
     Apartment,
 };
-use recorder_session::{ClockError, RecordingClock, RecordingState};
+use recorder_session::{ClockError, RecordingState};
 use std::{
     fmt,
     path::PathBuf,
@@ -29,7 +32,7 @@ use windows::{
         SizeInt32,
     },
     Win32::{
-        Foundation::POINT,
+        Foundation::{E_INVALIDARG, E_POINTER, POINT},
         Graphics::{
             Direct3D11::*,
             Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC},
@@ -96,7 +99,7 @@ impl From<ClockError> for RecorderError {
 
 /// A window or display chosen by the user (or the primary monitor).
 pub struct CaptureTarget {
-    item: GraphicsCaptureItem,
+    pub(crate) item: GraphicsCaptureItem,
 }
 
 impl CaptureTarget {
@@ -197,14 +200,15 @@ impl Frames {
 
 struct Shared {
     size: FrameSize,
-    clock: Mutex<RecordingClock>,
+    /// Pause/resume/stop and audio admission are serialized by this lock.
+    clock: Mutex<Timeline>,
     frames: Mutex<Frames>,
     written: AtomicU64,
     dropped: AtomicU64,
 }
 
 impl Shared {
-    fn clock(&self) -> MutexGuard<'_, RecordingClock> {
+    fn clock(&self) -> MutexGuard<'_, Timeline> {
         self.clock.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
@@ -219,7 +223,7 @@ impl Shared {
 }
 
 enum Command {
-    Audio { track: usize, pcm: Vec<u8>, pts: Duration, duration: Duration },
+    Audio { track: usize, pcm: Vec<u8>, pts: Duration, duration: Duration, admitted: Admission },
     Stop,
 }
 
@@ -314,15 +318,24 @@ impl Recorder {
 
     /// Muxes interleaved samples at `media_time`. Returns `false` (nothing
     /// written) unless the recorder is recording: paused audio is discarded.
+    /// Admission is atomic with pause/stop; audio that runs past a pause or
+    /// stop point is cut there when written.
     pub fn write_audio(&self, track: TrackId, samples: &[f32], media_time: Duration) -> Result<bool, RecorderError> {
         let format = *self.tracks.get(track.0).ok_or(AudioError::UnknownTrack(track.0))?;
         let duration = format.chunk_duration(samples)?;
+        // Cheap early rejection; the authoritative check is under the lock below.
         if self.state() != RecordingState::Recording || samples.is_empty() {
             return Ok(false);
         }
-        let command = Command::Audio { track: track.0, pcm: pcm16(samples), pts: media_time, duration };
-        self.commands.send(command).map_err(|_| RecorderError::WorkerFailed)?;
-        Ok(true)
+        let pcm = pcm16(samples);
+        let sent = Timeline::submit(&self.shared.clock, |admitted| {
+            self.commands.send(Command::Audio { track: track.0, pcm, pts: media_time, duration, admitted })
+        });
+        match sent {
+            None => Ok(false),
+            Some(Ok(())) => Ok(true),
+            Some(Err(_)) => Err(RecorderError::WorkerFailed),
+        }
     }
 
     /// Stops (also while paused) and finalizes a playable MP4.
@@ -364,7 +377,7 @@ fn run(target: CaptureTarget, options: RecordingOptions, inbox: mpsc::Receiver<C
         let writer = Writer::create(&options.output, encoded, options.frame_rate, bitrate, &options.audio_tracks)?;
         let shared = Arc::new(Shared {
             size,
-            clock: Mutex::new(RecordingClock::start(Instant::now())),
+            clock: Mutex::new(Timeline::start(Instant::now())),
             frames: Mutex::default(),
             written: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
@@ -375,7 +388,7 @@ fn run(target: CaptureTarget, options: RecordingOptions, inbox: mpsc::Receiver<C
             capture.stop();
             return Err(RecorderError::NoSourceFrame);
         }
-        *shared.clock() = RecordingClock::start(Instant::now());
+        *shared.clock() = Timeline::start(Instant::now());
         Ok((apartment, mf, writer, shared, capture, encoded))
     })();
     let (apartment, mf, writer, shared, capture, encoded) = match started {
@@ -386,7 +399,7 @@ fn run(target: CaptureTarget, options: RecordingOptions, inbox: mpsc::Receiver<C
         }
     };
     let _ = ready.send(Ok((Arc::clone(&shared), writer.encoder.clone())));
-    let result = encode(&writer, &shared, &inbox, options.frame_rate, encoded);
+    let result = encode(&writer, &shared, &inbox, &options.audio_tracks, options.frame_rate, encoded);
     capture.stop();
     let finalized = writer.finalize();
     drop(shared);
@@ -396,7 +409,14 @@ fn run(target: CaptureTarget, options: RecordingOptions, inbox: mpsc::Receiver<C
     Ok(finalized?)
 }
 
-fn encode(writer: &Writer, shared: &Shared, inbox: &mpsc::Receiver<Command>, fps: u32, encoded: FrameSize) -> Result<(), RecorderError> {
+fn encode(
+    writer: &Writer,
+    shared: &Shared,
+    inbox: &mpsc::Receiver<Command>,
+    tracks: &[AudioFormat],
+    fps: u32,
+    encoded: FrameSize,
+) -> Result<(), RecorderError> {
     let mut pacer = FramePacer::new(fps);
     let source_row = shared.size.width as usize * 4;
     let encoded_row = encoded.width as usize * 4;
@@ -404,7 +424,14 @@ fn encode(writer: &Writer, shared: &Shared, inbox: &mpsc::Receiver<Command>, fps
         let (state, position) = shared.snapshot();
         let wait = if state == RecordingState::Recording { pacer.until_next(position) } else { PAUSED_POLL };
         match inbox.recv_timeout(wait) {
-            Ok(Command::Audio { track, pcm, pts, duration }) => writer.write_audio(track, &pcm, pts, duration)?,
+            Ok(Command::Audio { track, pcm, pts, duration, admitted }) => {
+                // Recheck at consumption: a pause or stop after admission cuts the chunk.
+                let audible = shared.clock().audible(admitted, pts, duration);
+                let (pcm, kept) = tracks[track].audible_pcm(&pcm, duration, audible);
+                if !pcm.is_empty() {
+                    writer.write_audio(track, pcm, pts, kept)?;
+                }
+            }
             Ok(Command::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
@@ -415,14 +442,9 @@ fn encode(writer: &Writer, shared: &Shared, inbox: &mpsc::Receiver<Command>, fps
         let Some(due) = pacer.poll(position) else { continue };
         let frames = shared.frames();
         let Some(base) = frames.base() else { continue };
+        let overlay = frames.overlay.as_ref().map(RgbaLayer::pixels);
         writer.write_video(due.pts, pacer.frame_duration(), |sample| {
-            for (y, row) in sample.chunks_exact_mut(encoded_row).enumerate() {
-                let start = y * source_row;
-                row.copy_from_slice(&base[start..start + encoded_row]);
-                if let Some(overlay) = &frames.overlay {
-                    blend_pixels(row, &overlay.pixels()[start..start + encoded_row]);
-                }
-            }
+            compose_rows(sample, base, overlay, source_row, encoded_row);
         })?;
         shared.written.fetch_add(1, Ordering::Relaxed);
         shared.dropped.fetch_add(due.skipped, Ordering::Relaxed);
@@ -487,22 +509,123 @@ fn read_frame(frame: &Direct3D11CaptureFrame, size: SizeInt32, context: &ID3D11D
     let row = shared.size.width as usize * 4;
     let rows = shared.size.height as usize;
     // SAFETY: both textures are BGRA of the pool size on the same device; the
-    // callback is the only user of `context`. The mapped pointer is read only
-    // between Map and Unmap, within RowPitch * (rows - 1) + row bytes.
+    // callback is the only user of `context`.
     unsafe {
         let texture: ID3D11Texture2D = access.GetInterface()?;
         context.CopyResource(staging, &texture);
-        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-        context.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
-        let pitch = mapped.RowPitch as usize;
-        let source = std::slice::from_raw_parts(mapped.pData as *const u8, pitch * (rows - 1) + row);
-        let mut frames = shared.frames();
-        let live = frames.live.get_or_insert_with(|| vec![0; row * rows]);
-        for (y, dst) in live.chunks_exact_mut(row).enumerate() {
-            dst.copy_from_slice(&source[y * pitch..y * pitch + row]);
-        }
-        drop(frames);
-        context.Unmap(staging, 0);
     }
+    let mapped = Mapped::read(context, staging)?;
+    let mut frames = shared.frames();
+    let live = frames.live.get_or_insert_with(|| vec![0; row * rows]);
+    mapped.copy_rows(live, row)?;
     Ok(true)
+}
+
+/// Subresource 0 of a CPU-readable staging texture, mapped for reading and
+/// unmapped when dropped, including during unwinding.
+struct Mapped<'a> {
+    context: &'a ID3D11DeviceContext,
+    texture: &'a ID3D11Texture2D,
+    data: *const u8,
+    pitch: usize,
+    height: usize,
+}
+
+impl<'a> Mapped<'a> {
+    fn read(context: &'a ID3D11DeviceContext, texture: &'a ID3D11Texture2D) -> windows::core::Result<Self> {
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        // SAFETY: `texture` is a live staging texture of `context`'s device;
+        // the out pointers are locals. A successful Map is balanced by Drop.
+        unsafe {
+            texture.GetDesc(&mut desc);
+            context.Map(texture, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+        }
+        let guard = Self {
+            context,
+            texture,
+            data: mapped.pData as *const u8,
+            pitch: mapped.RowPitch as usize,
+            height: desc.Height as usize,
+        };
+        if guard.data.is_null() {
+            return Err(windows::core::Error::from(E_POINTER));
+        }
+        Ok(guard)
+    }
+
+    /// Copies the first `row` bytes of each mapped row into `dst` (whole rows
+    /// of `row` bytes). Only checked pixel bytes are read, never row padding.
+    fn copy_rows(&self, dst: &mut [u8], row: usize) -> windows::core::Result<()> {
+        if row == 0 || row > self.pitch || dst.len() % row != 0 || dst.len() / row > self.height {
+            return Err(windows::core::Error::from(E_INVALIDARG));
+        }
+        // SAFETY: while mapped, each of the `height` rows starts at
+        // `data + y * pitch` and holds `pitch >= row` bytes that CopyResource
+        // (or the texture's creation) initialized; we read `row` bytes of at
+        // most `height` rows.
+        unsafe { copy_pitched_rows(dst, self.data, self.pitch, row) };
+        Ok(())
+    }
+}
+
+impl Drop for Mapped<'_> {
+    fn drop(&mut self) {
+        // SAFETY: balances the successful Map in `read` on the same context.
+        unsafe { self.context.Unmap(self.texture, 0) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use windows::Win32::{Foundation::HMODULE, Graphics::Direct3D::D3D_DRIVER_TYPE_WARP};
+
+    fn warp_staging(width: u32, height: u32) -> (ID3D11DeviceContext, ID3D11Texture2D) {
+        let (mut device, mut context) = (None, None);
+        // SAFETY: software (WARP) adapter, valid out pointers.
+        unsafe {
+            D3D11CreateDevice(None, D3D_DRIVER_TYPE_WARP, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, None,
+                D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut context)).unwrap();
+        }
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+        };
+        let mut staging = None;
+        // SAFETY: desc is a valid local; the out pointer receives an owned texture.
+        unsafe { device.unwrap().CreateTexture2D(&desc, None, Some(&mut staging)).unwrap() };
+        (context.unwrap(), staging.unwrap())
+    }
+
+    #[test]
+    fn staging_texture_is_unmapped_even_when_reading_panics() {
+        let (context, staging) = warp_staging(4, 2);
+        let read = catch_unwind(AssertUnwindSafe(|| {
+            let mapped = Mapped::read(&context, &staging).unwrap();
+            assert!(Mapped::read(&context, &staging).is_err(), "a mapped texture cannot be mapped twice");
+            let mut live = vec![0; 4 * 4 * 2];
+            mapped.copy_rows(&mut live, 4 * 4).unwrap();
+            panic!("simulated failure while the texture is mapped");
+        }));
+        assert!(read.is_err());
+        assert!(Mapped::read(&context, &staging).is_ok(), "the guard unmapped during unwind");
+    }
+
+    #[test]
+    fn mapped_rows_wider_than_the_pitch_are_rejected() {
+        let (context, staging) = warp_staging(4, 2);
+        let mapped = Mapped::read(&context, &staging).unwrap();
+        let mut live = vec![0; 4096 * 2];
+        assert!(mapped.copy_rows(&mut live, 4096).is_err(), "row longer than the mapped pitch");
+    }
 }
