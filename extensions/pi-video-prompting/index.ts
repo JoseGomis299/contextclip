@@ -22,7 +22,6 @@ import {
 
 const STATUS_KEY = "video-prompting";
 const WIDGET_KEY = "video-prompting";
-const REC_WIDGET_KEY = "video-prompting-rec";
 const LIVE_WIDGET_KEY = "video-prompting-live";
 const WHISPER_STATUS = "⏳ Waiting for Whisper transcript (/rec ready to skip)…";
 /** Safety timeout used only while the app status file does not describe the recording (older app). */
@@ -338,41 +337,6 @@ export function createVideoPromptingExtension(deps: PluginDeps = {}) {
 				}
 			})();
 		}
-
-		pi.on("session_start", (_event, ctx) => {
-			if (!ctx.hasUI || ctx.mode !== "tui") return;
-			ctx.ui.setWidget(REC_WIDGET_KEY, (tui, theme) => {
-				const button = "[ Rec ]";
-				const hint = "  Alt+R";
-				let disposed = false;
-				const visible = () => !disposed && !tui.hasOverlay();
-				return {
-					render(width) {
-						if (!visible()) return [];
-						const fullscreen = tui.mode === "fullscreen";
-						const label = fullscreen ? button : "Rec";
-						if (width >= label.length + hint.length) {
-							return [theme.fg(fullscreen ? "accent" : "dim", label) + theme.fg("dim", hint)];
-						}
-						return fullscreen && width >= button.length ? [theme.fg("accent", button)] : [];
-					},
-					invalidate() {},
-					dispose() { disposed = true; },
-					handleMouse(event) {
-						if (!visible() || tui.mode !== "fullscreen" || event.width < button.length) return;
-						if (
-							event.button !== "left" || event.shift || event.alt || event.ctrl ||
-							event.y !== 0 || event.x < 0 || event.x >= button.length
-						) return;
-						// Pi sends `click` only after a handled press and a release without a drag.
-						if (event.type === "press") return { handled: true };
-						if (event.type !== "click") return;
-						void startFlow(ctx, "").catch((error) => ctx.ui.notify(String(error), "error"));
-						return { handled: true };
-					},
-				};
-			}, { placement: "belowEditor" });
-		});
 
 		pi.registerCommand("rec", {
 			description: "Open Video Prompting recording setup, or use /rec with a direct mode, attach, ready, clear, or prune (with desktop confirmation).",
