@@ -455,8 +455,12 @@ impl AudioSink {
             match recorder.write_audio(track.id, &samples, chunk.media_time) {
                 Err(RecorderError::AudioQueueFull) => {
                     if !std::mem::replace(&mut state.mux_overrun_reported, true) {
-                        self.notice("The video encoder fell behind, so some audio is missing from video.mp4; \
-                            the separate WAV files are complete.".into());
+                        let wav = if state.narration_failed || state.loopback_failed {
+                            "a separate WAV file also failed to save (see the earlier notice)"
+                        } else {
+                            "the separate WAV files are complete"
+                        };
+                        self.notice(format!("The video encoder fell behind, so some audio is missing from video.mp4; {wav}."));
                     }
                 }
                 Err(error) => eprintln!("{} chunk not muxed: {error}", kind_name(chunk.source)),

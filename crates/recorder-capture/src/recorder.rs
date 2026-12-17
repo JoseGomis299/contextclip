@@ -250,11 +250,12 @@ enum Command {
     Stop,
 }
 
-/// Audio packets the encoder may lag behind. WASAPI delivers roughly 10 ms
-/// packets per source, so 64 queued packets is about 0.3 s per track with
-/// three sources: enough to absorb a slow frame, small enough that an
-/// overloaded encoder rejects audio instead of buffering it without bound.
-const AUDIO_QUEUE: usize = 64;
+/// Commands (all tracks share it) the encoder may lag behind. WASAPI delivers
+/// roughly 10 ms packets per source, so with three sources (~300 packets/s)
+/// 2048 slots absorb a stall of about 6.8 s (~4 MB of PCM16) before audio is
+/// rejected: enough for encoder warm-up and GPU contention, yet a stuck
+/// encoder can no longer grow memory without bound.
+const AUDIO_QUEUE: usize = 2048;
 
 // Shared by Recorder::start and the hardware-free command tests.
 fn command_channel() -> (mpsc::SyncSender<Command>, mpsc::Receiver<Command>) {
@@ -626,7 +627,7 @@ mod tests {
     use std::panic::{catch_unwind, AssertUnwindSafe};
     use windows::Win32::{Foundation::HMODULE, Graphics::Direct3D::D3D_DRIVER_TYPE_WARP};
 
-    const QUEUED_PACKETS: usize = 64;
+    const QUEUED_PACKETS: usize = AUDIO_QUEUE;
     const TEST_WAIT: Duration = Duration::from_secs(5);
     const PACKET: [f32; 960] = [0.0; 960]; // 10 ms of stereo 48 kHz audio
 
@@ -662,7 +663,7 @@ mod tests {
         // Do not drain even one packet until the producer has returned.
         let (recorder, overflow) = result.recv_timeout(TEST_WAIT).expect("a held consumer must not block admission");
         producer.join().unwrap();
-        let error = overflow.expect_err("the 65th packet must be rejected, not admitted or reported as paused");
+        let error = overflow.expect_err("the packet past AUDIO_QUEUE must be rejected, not admitted or reported as paused");
         assert_eq!(error.to_string(), "MP4 audio encoder queue is full");
         assert_eq!(inbox.try_iter().count(), QUEUED_PACKETS, "rejected audio must not enter the queue");
 
