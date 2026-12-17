@@ -1,0 +1,437 @@
+use recorder_library::{
+    AudioSource, Finalization, HitKind, KeyMoment, Library, LibraryError, NewRecording, NewReview,
+    PixelRegion, RecordingId, Transcript, TranscriptSegment,
+};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
+
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\nnot-really-pixels";
+
+/// An isolated library root under the system temp directory, removed on drop.
+struct TempRoot(PathBuf);
+
+impl TempRoot {
+    fn new() -> Self {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "recorder-library-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempRoot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn new_recording(title: &str) -> NewRecording {
+    NewRecording {
+        title: title.to_string(),
+        source: "Monitor 1".to_string(),
+        audio: vec![AudioSource::Microphone, AudioSource::System],
+    }
+}
+
+fn finalization(seconds: u64) -> Finalization {
+    Finalization {
+        duration: Duration::from_secs(seconds),
+        encoder: "test".to_string(),
+        frames_written: 30 * seconds,
+        frames_dropped: 0,
+    }
+}
+
+fn finalized(library: &Library, title: &str) -> RecordingId {
+    let id = library.create_recording(new_recording(title)).unwrap().id();
+    library.finalize(id, finalization(5)).unwrap();
+    id
+}
+
+fn review(summary: &str) -> NewReview {
+    NewReview {
+        summary: summary.to_string(),
+        key_moments: vec![KeyMoment {
+            at_ms: 4_000,
+            note: "the dialog opens".to_string(),
+        }],
+        reviewer: "pi".to_string(),
+    }
+}
+
+#[test]
+fn a_recording_still_in_progress_is_invisible() {
+    let root = TempRoot::new();
+    let library = Library::open(root.path()).unwrap();
+    let done = finalized(&library, "Finished demo");
+    let in_progress = library
+        .create_recording(new_recording("Ongoing capture"))
+        .unwrap()
+        .id();
+
+    let listing = library.list().unwrap();
+    let ids: Vec<_> = listing.recordings.iter().map(|r| r.id).collect();
+    assert_eq!(ids, vec![done]);
+    assert!(listing.warnings.is_empty(), "{:?}", listing.warnings);
+    assert_eq!(library.latest().unwrap().map(|r| r.id), Some(done));
+    assert!(matches!(
+        library.get(in_progress),
+        Err(LibraryError::NotFound(id)) if id == in_progress
+    ));
+    assert!(library.search("Ongoing", 10).unwrap().is_empty());
+}
+
+#[test]
+fn latest_is_the_last_finalized_not_the_last_created_or_transcribed() {
+    let root = TempRoot::new();
+    let library = Library::open(root.path()).unwrap();
+    let first = library.create_recording(new_recording("first")).unwrap().id();
+    let second = library.create_recording(new_recording("second")).unwrap().id();
+    library.finalize(second, finalization(3)).unwrap();
+    library.finalize(first, finalization(4)).unwrap();
+    library
+        .write_transcript(
+            second,
+            &Transcript {
+                language: Some("es".to_string()),
+                segments: vec![],
+            },
+        )
+        .unwrap();
+    let ongoing = library.create_recording(new_recording("third")).unwrap().id();
+
+    let latest = library.latest().unwrap().unwrap();
+    assert_eq!(latest.id, first);
+    assert_eq!(latest.duration_ms, Some(4_000));
+    let order: Vec<_> = library.list().unwrap().recordings.iter().map(|r| r.id).collect();
+    assert_eq!(order, vec![first, second]);
+    assert!(!order.contains(&ongoing));
+}
+
+#[test]
+fn finalizing_twice_or_an_unknown_recording_is_rejected() {
+    let root = TempRoot::new();
+    let library = Library::open(root.path()).unwrap();
+    let id = finalized(&library, "once");
+    assert!(matches!(
+        library.finalize(id, finalization(1)),
+        Err(LibraryError::AlreadyFinalized(other)) if other == id
+    ));
+    let unknown: RecordingId = "0123456789abcdef0123456789abcdef".parse().unwrap();
+    assert!(matches!(
+        library.finalize(unknown, finalization(1)),
+        Err(LibraryError::NotFound(_))
+    ));
+    assert!(!root.path().join(unknown.to_string()).exists());
+}
+
+#[test]
+fn reviews_append_in_order_and_survive_reopening() {
+    let root = TempRoot::new();
+    let id = {
+        let library = Library::open(root.path()).unwrap();
+        let id = finalized(&library, "review me");
+        let first = library.append_review(id, review("first look")).unwrap();
+        let second = library.append_review(id, review("second look")).unwrap();
+        assert_eq!((first.number, second.number), (1, 2));
+        id
+    };
+
+    let reopened = Library::open(root.path()).unwrap();
+    let reviews = reopened.reviews(id).unwrap();
+    let summaries: Vec<_> = reviews.iter().map(|r| r.summary.as_str()).collect();
+    assert_eq!(summaries, vec!["first look", "second look"]);
+    assert_eq!(reviews[0].key_moments[0].at_ms, 4_000);
+    assert_eq!(reviews[0].reviewer, "pi");
+    assert!(reviews[0].created_at_ms <= reviews[1].created_at_ms);
+
+    let third = reopened.append_review(id, review("third look")).unwrap();
+    assert_eq!(third.number, 3);
+    assert_eq!(reopened.reviews(id).unwrap()[0].summary, "first look");
+}
+
+#[test]
+fn a_recording_still_in_progress_cannot_be_reviewed() {
+    let root = TempRoot::new();
+    let library = Library::open(root.path()).unwrap();
+    let id = library.create_recording(new_recording("busy")).unwrap().id();
+    assert!(matches!(
+        library.append_review(id, review("too early")),
+        Err(LibraryError::NotFound(_))
+    ));
+    library.finalize(id, finalization(2)).unwrap();
+    assert!(library.reviews(id).unwrap().is_empty());
+}
+
+#[test]
+fn reading_and_listing_never_create_a_review() {
+    let root = TempRoot::new();
+    let library = Library::open(root.path()).unwrap();
+    let id = finalized(&library, "quiet");
+
+    library.get(id).unwrap();
+    library.list().unwrap();
+    library.latest().unwrap();
+    library.transcript(id).unwrap();
+    library.search("quiet", 10).unwrap();
+    library.reviews(id).unwrap();
+
+    assert!(library.reviews(id).unwrap().is_empty());
+}
+
+#[test]
+fn search_finds_review_summaries_key_moments_transcripts_and_titles() {
+    let root = TempRoot::new();
+    let library = Library::open(root.path()).unwrap();
+    let id = finalized(&library, "Checkout walkthrough");
+    library.append_review(id, review("Shows the Payment form failing")).unwrap();
+    library
+        .write_transcript(
+            id,
+            &Transcript {
+                language: Some("en".to_string()),
+                segments: vec![
+                    TranscriptSegment {
+                        start_ms: 1_000,
+                        end_ms: 2_500,
+                        source: AudioSource::Microphone,
+                        text: "first we open the cart".to_string(),
+                    },
+                    TranscriptSegment {
+                        start_ms: 7_250,
+                        end_ms: 9_000,
+                        source: AudioSource::System,
+                        text: "the error toast appears".to_string(),
+                    },
+                ],
+            },
+        )
+        .unwrap();
+
+    let summary = library.search("payment", 10).unwrap();
+    assert_eq!(summary.len(), 1);
+    assert_eq!(summary[0].recording_id, id);
+    assert_eq!(summary[0].kind, HitKind::ReviewSummary);
+    assert_eq!(summary[0].media_time_ms, None);
+
+    let spoken = library.search("ERROR toast", 10).unwrap();
+    assert_eq!(spoken.len(), 1);
+    assert_eq!(spoken[0].recording_id, id);
+    assert_eq!(spoken[0].kind, HitKind::Transcript);
+    assert_eq!(spoken[0].media_time_ms, Some(7_250));
+    assert_eq!(spoken[0].text, "the error toast appears");
+
+    let moment = library.search("dialog opens", 10).unwrap();
+    assert_eq!(moment.len(), 1);
+    assert_eq!(moment[0].kind, HitKind::KeyMoment);
+    assert_eq!(moment[0].media_time_ms, Some(4_000));
+
+    let title = library.search("walkthrough", 10).unwrap();
+    assert_eq!(title.len(), 1);
+    assert_eq!(title[0].kind, HitKind::Title);
+
+    assert!(library.search("absent-term", 10).unwrap().is_empty());
+    assert!(library.search("   ", 10).unwrap().is_empty());
+    assert_eq!(library.search("e", 2).unwrap().len(), 2);
+}
+
+#[test]
+fn transcript_round_trips_and_is_absent_until_written() {
+    let root = TempRoot::new();
+    let library = Library::open(root.path()).unwrap();
+    let id = finalized(&library, "talk");
+    assert_eq!(library.transcript(id).unwrap(), None);
+    let transcript = Transcript {
+        language: None,
+        segments: vec![TranscriptSegment {
+            start_ms: 0,
+            end_ms: 900,
+            source: AudioSource::Application,
+            text: "hola".to_string(),
+        }],
+    };
+    library.write_transcript(id, &transcript).unwrap();
+    assert_eq!(library.transcript(id).unwrap(), Some(transcript));
+}
+
+#[test]
+fn a_screenshot_keeps_its_media_time_and_region() {
+    let root = TempRoot::new();
+    let library = Library::open(root.path()).unwrap();
+    let id = library.create_recording(new_recording("shots")).unwrap().id();
+    let region = PixelRegion {
+        x: 10,
+        y: 20,
+        width: 300,
+        height: 200,
+    };
+
+    let shot = library
+        .add_screenshot(id, Duration::from_millis(15_000), region, PNG)
+        .unwrap();
+    assert_eq!(shot.number, 1);
+    assert_eq!(shot.media_time_ms, 15_000);
+    assert_eq!(shot.region, region);
+    library.finalize(id, finalization(20)).unwrap();
+
+    let details = library.get(id).unwrap();
+    assert_eq!(details.screenshots, vec![shot.clone()]);
+    assert_eq!(std::fs::read(&shot.image).unwrap(), PNG);
+    assert!(shot.image.starts_with(root.path().join(id.to_string()).join("screenshots")));
+
+    let second = library
+        .add_screenshot(id, Duration::from_millis(18_000), region, PNG)
+        .unwrap();
+    assert_eq!(second.number, 2);
+}
+
+#[test]
+fn a_screenshot_must_be_png_with_a_non_empty_region() {
+    let root = TempRoot::new();
+    let library = Library::open(root.path()).unwrap();
+    let id = library.create_recording(new_recording("bad shots")).unwrap().id();
+    let region = PixelRegion {
+        x: 0,
+        y: 0,
+        width: 0,
+        height: 10,
+    };
+    assert!(matches!(
+        library.add_screenshot(id, Duration::ZERO, region, PNG),
+        Err(LibraryError::InvalidInput(_))
+    ));
+    let region = PixelRegion { width: 10, ..region };
+    assert!(matches!(
+        library.add_screenshot(id, Duration::ZERO, region, b"GIF89a"),
+        Err(LibraryError::InvalidInput(_))
+    ));
+    library.finalize(id, finalization(1)).unwrap();
+    assert!(library.get(id).unwrap().screenshots.is_empty());
+}
+
+#[test]
+fn existing_screenshot_sidecar_does_not_acquire_new_pixels() {
+    let root = TempRoot::new();
+    let library = Library::open(root.path()).unwrap();
+    let package = library.create_recording(new_recording("stale")).unwrap();
+    let shots = package.screenshots();
+    std::fs::create_dir_all(&shots).unwrap();
+    let stale = br#"{"number":1,"media_time_ms":99,"region":{"x":0,"y":0,"width":1,"height":1}}"#;
+    std::fs::write(shots.join("1.json"), stale).unwrap();
+    let region = PixelRegion {
+        x: 1,
+        y: 2,
+        width: 3,
+        height: 4,
+    };
+
+    let added = library.add_screenshot(package.id(), Duration::from_millis(500), region, PNG);
+
+    assert_eq!(std::fs::read(shots.join("1.json")).unwrap(), stale);
+    assert!(!shots.join("1.png").exists());
+    let added = added.unwrap();
+    assert_eq!(added.number, 2);
+    assert_eq!(std::fs::read(&added.image).unwrap(), PNG);
+}
+
+#[test]
+fn corrupt_review_does_not_hide_intact_summary() {
+    let root = TempRoot::new();
+    let library = Library::open(root.path()).unwrap();
+    let id = finalized(&library, "history");
+    library.append_review(id, review("unique-summary here")).unwrap();
+    let reviews_dir = root.path().join(id.to_string()).join("reviews");
+    std::fs::write(reviews_dir.join("2.json"), b"{ truncated").unwrap();
+
+    let hits = library.search("unique-summary", 10).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].review_number, Some(1));
+    assert!(matches!(library.reviews(id), Err(LibraryError::Corrupt { .. })));
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_review_case_alias_does_not_stall_append() {
+    let root = TempRoot::new();
+    let library = Library::open(root.path()).unwrap();
+    let id = finalized(&library, "aliases");
+    let reviews_dir = root.path().join(id.to_string()).join("reviews");
+    std::fs::create_dir_all(&reviews_dir).unwrap();
+    std::fs::write(reviews_dir.join("1.JSON"), b"alias bytes").unwrap();
+
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let worker = library.clone();
+    std::thread::spawn(move || {
+        let _ = sender.send(worker.append_review(id, review("after alias")));
+    });
+    let appended = receiver
+        .recv_timeout(Duration::from_secs(3))
+        .expect("append_review stalled")
+        .unwrap();
+
+    assert_eq!(appended.number, 2);
+    assert_eq!(std::fs::read(reviews_dir.join("1.JSON")).unwrap(), b"alias bytes");
+}
+
+#[test]
+fn path_like_ids_are_rejected_before_reaching_the_library() {
+    for invalid in [
+        "../0123456789abcdef0123456789abcd",
+        "0123456789ABCDEF0123456789ABCDEF",
+        "0123456789abcdef0123456789abcdef/..",
+        r"C:\0123456789abcdef0123456789abc",
+    ] {
+        assert!(invalid.parse::<RecordingId>().is_err(), "{invalid:?}");
+    }
+    let root = TempRoot::new();
+    let library = Library::open(root.path()).unwrap();
+    let unknown: RecordingId = "ffffffffffffffffffffffffffffffff".parse().unwrap();
+    assert!(matches!(library.get(unknown), Err(LibraryError::NotFound(_))));
+    assert!(matches!(
+        library.append_review(unknown, review("nothing")),
+        Err(LibraryError::NotFound(_))
+    ));
+    assert!(!root.path().join(unknown.to_string()).exists());
+}
+
+#[test]
+fn generated_ids_are_32_lowercase_hex_and_distinct() {
+    let root = TempRoot::new();
+    let library = Library::open(root.path()).unwrap();
+    let a = library.create_recording(new_recording("a")).unwrap();
+    let b = library.create_recording(new_recording("b")).unwrap();
+    assert_ne!(a.id(), b.id());
+    let text = a.id().to_string();
+    assert_eq!(text.len(), 32);
+    assert_eq!(text.parse::<RecordingId>().unwrap(), a.id());
+    assert_eq!(a.video(), root.path().join(&text).join("video.mp4"));
+}
+
+#[test]
+fn a_corrupt_recording_is_reported_without_hiding_the_others() {
+    let root = TempRoot::new();
+    let library = Library::open(root.path()).unwrap();
+    let older = finalized(&library, "older");
+    let broken = library.create_recording(new_recording("broken")).unwrap();
+    std::fs::write(broken.metadata(), b"{ not json").unwrap();
+    let newer = finalized(&library, "newer");
+    std::fs::create_dir(root.path().join("not-a-recording")).unwrap();
+
+    let listing = library.list().unwrap();
+    let ids: Vec<_> = listing.recordings.iter().map(|r| r.id).collect();
+    assert_eq!(ids, vec![newer, older]);
+    let flagged: Vec<_> = listing.warnings.iter().map(|w| w.entry.as_str()).collect();
+    assert!(flagged.contains(&broken.id().to_string().as_str()), "{flagged:?}");
+    assert!(flagged.contains(&"not-a-recording"), "{flagged:?}");
+    assert_eq!(library.latest().unwrap().map(|r| r.id), Some(newer));
+    assert_eq!(library.search("older", 10).unwrap().len(), 1);
+}
