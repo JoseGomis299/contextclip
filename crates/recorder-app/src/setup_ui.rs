@@ -165,7 +165,6 @@ pub struct OptionChipLayout {
     pub control: OptionControl,
     pub rect: RectF,
     pub checked: bool,
-    pub enabled: bool,
 }
 
 /// Complete computed layout for one frame of the Discord-style capture picker.
@@ -225,7 +224,7 @@ impl SetupLayout {
             }
         }
         for chip in &self.option_chips {
-            if chip.enabled && chip.rect.contains(x, y) {
+            if chip.rect.contains(x, y) {
                 return Some(HitTarget::Option(chip.control));
             }
         }
@@ -584,12 +583,7 @@ fn compute_layout(sources: &[Source], state: &SetupUiState, width: f32, height: 
             SetupTab::Audio => unreachable!(),
         };
         for (control, w, checked) in video_chips {
-            option_chips.push(OptionChipLayout {
-                control,
-                rect: RectF::xywh(cx, row1_y, w, chip_h),
-                checked,
-                enabled: true,
-            });
+            option_chips.push(OptionChipLayout { control, rect: RectF::xywh(cx, row1_y, w, chip_h), checked });
             cx += w + chip_gap;
         }
         (Some(q_label), Some(group), Some(pills))
@@ -597,23 +591,19 @@ fn compute_layout(sources: &[Source], state: &SetupUiState, width: f32, height: 
         (None, None, None)
     };
 
-    // Row 2: always-available transcription options.
     let live_w = 196.0;
     let save_w = 156.0;
     option_chips.push(OptionChipLayout {
         control: OptionControl::LiveTranscription,
         rect: RectF::xywh(pad, row2_y, live_w, chip_h),
         checked: state.checks.live_transcription,
-        enabled: true,
     });
     option_chips.push(OptionChipLayout {
         control: OptionControl::SaveTranscript,
         rect: RectF::xywh(pad + live_w + 10.0, row2_y, save_w, chip_h),
         checked: state.checks.save_transcript,
-        enabled: true,
     });
 
-    // Bottom action bar: Cancel + Start Recording right-aligned.
     let btn_h = 38.0;
     let btn_y = action_band.top + (action_band.height() - btn_h) * 0.5;
     let start_w = 148.0;

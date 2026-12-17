@@ -442,6 +442,22 @@ impl Renderer {
         }
     }
 
+    unsafe fn draw_focus_ring(&self, rect: RectF, pad: f32, radius: f32) {
+        let ring = RectF::new(rect.left - pad, rect.top - pad, rect.right + pad, rect.bottom + pad);
+        unsafe { self.stroke_round(ring, radius, 1.5, FOCUS_RING) };
+    }
+
+    unsafe fn draw_selected_badge(&self, cx: f32, cy: f32) {
+        unsafe {
+            self.set_color(ACCENT);
+            self.ctx.FillEllipse(
+                &D2D1_ELLIPSE { point: pt(cx, cy), radiusX: 11.0, radiusY: 11.0 },
+                &self.brush,
+            );
+            self.draw_checkmark(cx, cy, 4.5, WHITE, 2.0);
+        }
+    }
+
     unsafe fn draw_header(&self, client: &str, layout: &SetupLayout) {
         unsafe {
             self.fill_rect(layout.header_rect, BG_CHROME);
@@ -503,16 +519,13 @@ impl Renderer {
                     TEXT_SECONDARY
                 };
 
-                // Crisp vector icon inside the tab.
                 let icon_cx = rect.left + 18.0;
                 let icon_cy = rect.top + (rect.height() - 4.0) * 0.5;
                 self.draw_tab_icon(tab, icon_cx, icon_cy, if active { ACCENT } else { text_color });
 
-                // Tab label.
                 let label_rect = RectF::new(rect.left + 32.0, rect.top, rect.right - 34.0, rect.bottom - 4.0);
                 self.draw_text(tab.label(), &self.fonts.tab, label_rect, text_color);
 
-                // Count pill badge.
                 let count_str = count.to_string();
                 let count_w = if count >= 10 { 26.0 } else { 22.0 };
                 let count_rect = RectF::xywh(rect.right - count_w - 8.0, icon_cy - 9.0, count_w, 18.0);
@@ -524,7 +537,6 @@ impl Renderer {
                     if active { ACCENT_TEXT_SOFT } else { TEXT_MUTED },
                 );
 
-                // Discord Blurple bottom indicator on active tab.
                 if active {
                     self.fill_round(
                         RectF::xywh(rect.left + 6.0, layout.tab_bar_rect.bottom - 3.5, rect.width() - 12.0, 3.5),
@@ -804,16 +816,8 @@ impl Renderer {
                 self.draw_text("LIVE", &self.fonts.badge, l_txt, TEXT_PRIMARY);
             }
 
-            // Top-right selection checkmark circle.
             if selected {
-                let check_cx = well.right - 16.0;
-                let check_cy = well.top + 16.0;
-                self.set_color(ACCENT);
-                self.ctx.FillEllipse(
-                    &D2D1_ELLIPSE { point: pt(check_cx, check_cy), radiusX: 11.0, radiusY: 11.0 },
-                    &self.brush,
-                );
-                self.draw_checkmark(check_cx, check_cy, 4.5, WHITE, 2.0);
+                self.draw_selected_badge(well.right - 16.0, well.top + 16.0);
             }
 
             // Bottom metadata strip: real icon + full name + app/monitor subtitle.
@@ -847,12 +851,10 @@ impl Renderer {
             self.draw_text(&primary_text, &self.fonts.card_title, title_r, TEXT_PRIMARY);
             self.draw_text(&secondary_text, &self.fonts.card_sub, sub_r, TEXT_SECONDARY);
 
-            // Outer card border + optional keyboard focus ring.
             let border_w = if selected { 2.5 } else { 1.0 };
             self.stroke_round(card.rect, 11.0, border_w, border);
             if focused {
-                let ring = RectF::new(card.rect.left - 2.0, card.rect.top - 2.0, card.rect.right + 2.0, card.rect.bottom + 2.0);
-                self.stroke_round(ring, 12.5, 1.5, FOCUS_RING);
+                self.draw_focus_ring(card.rect, 2.0, 12.5);
             }
         }
     }
@@ -893,14 +895,7 @@ impl Renderer {
             self.fill_round(card.rect, 12.0, bg);
 
             if selected {
-                let check_cx = card.rect.right - 20.0;
-                let check_cy = card.rect.top + 20.0;
-                self.set_color(ACCENT);
-                self.ctx.FillEllipse(
-                    &D2D1_ELLIPSE { point: pt(check_cx, check_cy), radiusX: 11.0, radiusY: 11.0 },
-                    &self.brush,
-                );
-                self.draw_checkmark(check_cx, check_cy, 4.5, WHITE, 2.0);
+                self.draw_selected_badge(card.rect.right - 20.0, card.rect.top + 20.0);
             }
 
             let cx = card.rect.left + card.rect.width() * 0.5;
@@ -927,8 +922,7 @@ impl Renderer {
 
             self.stroke_round(card.rect, 12.0, if selected { 2.5 } else { 1.0 }, border);
             if focused {
-                let ring = RectF::new(card.rect.left - 2.0, card.rect.top - 2.0, card.rect.right + 2.0, card.rect.bottom + 2.0);
-                self.stroke_round(ring, 13.5, 1.5, FOCUS_RING);
+                self.draw_focus_ring(card.rect, 2.0, 13.5);
             }
         }
     }
@@ -1154,19 +1148,16 @@ impl Renderer {
                 );
 
                 if focused {
-                    let ring = RectF::new(chip.rect.left - 1.5, chip.rect.top - 1.5, chip.rect.right + 1.5, chip.rect.bottom + 1.5);
-                    self.stroke_round(ring, 9.5, 1.5, FOCUS_RING);
+                    self.draw_focus_ring(chip.rect, 1.5, 9.5);
                 }
             }
 
-            // Bottom action bar.
             self.fill_rect(layout.action_band, BG_ACTION_BAR);
             self.fill_rect(
                 RectF::xywh(0.0, layout.action_band.top, layout.width, 1.0),
                 BORDER_SUBTLE,
             );
 
-            // Selected source summary on the left of the action bar.
             let summary = match state.selected_source(sources) {
                 Some((_, source)) => {
                     let (title, sub) = card_labels(source);
@@ -1186,7 +1177,6 @@ impl Renderer {
             );
             self.draw_text(&summary, &self.fonts.chip, summary_rect, TEXT_SECONDARY);
 
-            // Cancel button.
             let cancel_hover = state.hover == Some(HitTarget::Cancel);
             self.fill_round(
                 layout.cancel_rect,
@@ -1196,16 +1186,9 @@ impl Renderer {
             self.stroke_round(layout.cancel_rect, 8.0, 1.0, BORDER_BUTTON);
             self.draw_text("Cancel", &self.fonts.button, layout.cancel_rect, TEXT_PRIMARY);
             if state.focus == FocusTarget::Cancel {
-                let ring = RectF::new(
-                    layout.cancel_rect.left - 2.0,
-                    layout.cancel_rect.top - 2.0,
-                    layout.cancel_rect.right + 2.0,
-                    layout.cancel_rect.bottom + 2.0,
-                );
-                self.stroke_round(ring, 9.5, 1.5, FOCUS_RING);
+                self.draw_focus_ring(layout.cancel_rect, 2.0, 9.5);
             }
 
-            // Primary Start Recording CTA button.
             let can_start = state.selected_source(sources).is_some();
             let start_hover = can_start && state.hover == Some(HitTarget::Start);
             let start_pressed = can_start && state.pressed == Some(HitTarget::Start);
@@ -1244,13 +1227,7 @@ impl Renderer {
                 if can_start { WHITE } else { TEXT_DISABLED },
             );
             if state.focus == FocusTarget::Start {
-                let ring = RectF::new(
-                    layout.start_rect.left - 2.0,
-                    layout.start_rect.top - 2.0,
-                    layout.start_rect.right + 2.0,
-                    layout.start_rect.bottom + 2.0,
-                );
-                self.stroke_round(ring, 9.5, 1.5, FOCUS_RING);
+                self.draw_focus_ring(layout.start_rect, 2.0, 9.5);
             }
         }
     }
@@ -1364,34 +1341,11 @@ fn extract_window_icon_bgra(hwnd: HWND, process_id: u32) -> Option<Vec<u8>> {
                 }
             }
         }
-        if icon.is_invalid() && process_id != 0 {
-            if let Ok(proc_handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process_id) {
-                let mut buf = [0u16; 512];
-                let mut len = buf.len() as u32;
-                let ok = QueryFullProcessImageNameW(
-                    proc_handle,
-                    PROCESS_NAME_FORMAT(0),
-                    PWSTR(buf.as_mut_ptr()),
-                    &mut len,
-                )
-                .is_ok();
-                let _ = windows::Win32::Foundation::CloseHandle(proc_handle);
-                if ok && len > 0 {
-                    let mut sfi = SHFILEINFOW::default();
-                    if SHGetFileInfoW(
-                        PCWSTR(buf.as_ptr()),
-                        FILE_FLAGS_AND_ATTRIBUTES(0),
-                        Some(&mut sfi),
-                        size_of::<SHFILEINFOW>() as u32,
-                        SHGFI_ICON | SHGFI_LARGEICON,
-                    ) != 0
-                        && !sfi.hIcon.is_invalid()
-                    {
-                        icon = sfi.hIcon;
-                        owned_icon = Some(sfi.hIcon);
-                    }
-                }
-            }
+        if icon.is_invalid()
+            && let Some(shell_icon) = process_shell_icon(process_id)
+        {
+            icon = shell_icon;
+            owned_icon = Some(shell_icon);
         }
 
         if icon.is_invalid() {
@@ -1402,6 +1356,37 @@ fn extract_window_icon_bgra(hwnd: HWND, process_id: u32) -> Option<Vec<u8>> {
             let _ = DestroyIcon(h);
         }
         bgra
+    }
+}
+
+unsafe fn process_shell_icon(process_id: u32) -> Option<HICON> {
+    if process_id == 0 {
+        return None;
+    }
+    unsafe {
+        let proc_handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process_id).ok()?;
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            proc_handle,
+            PROCESS_NAME_FORMAT(0),
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok();
+        let _ = windows::Win32::Foundation::CloseHandle(proc_handle);
+        if !ok || len == 0 {
+            return None;
+        }
+        let mut sfi = SHFILEINFOW::default();
+        let found = SHGetFileInfoW(
+            PCWSTR(buf.as_ptr()),
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            Some(&mut sfi),
+            size_of::<SHFILEINFOW>() as u32,
+            SHGFI_ICON | SHGFI_LARGEICON,
+        );
+        (found != 0 && !sfi.hIcon.is_invalid()).then_some(sfi.hIcon)
     }
 }
 

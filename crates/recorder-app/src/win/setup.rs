@@ -135,6 +135,33 @@ impl<'a> Modal<'a> {
         let _ = unsafe { DestroyWindow(hwnd) };
     }
 
+    fn switch_tab(&self, tab: SetupTab, focus_tab: bool) {
+        {
+            let mut state = self.state.borrow_mut();
+            state.set_tab(tab, self.sources);
+            if focus_tab {
+                state.focus = FocusTarget::Tab(tab);
+            }
+        }
+        self.recompute_layout();
+        self.sync_visible_previews();
+        self.mark_dirty();
+    }
+
+    fn scroll_to_track_y(&self, y: f32, grab_offset: f32) {
+        let (track, thumb, max_scroll) = {
+            let l = self.layout.borrow();
+            (l.scrollbar_track, l.scrollbar_thumb, l.max_scroll)
+        };
+        let (Some(track), Some(thumb)) = (track, thumb) else { return };
+        let travel = (track.height() - thumb.height()).max(1.0);
+        let ratio = ((y - grab_offset - track.top) / travel).clamp(0.0, 1.0);
+        self.state.borrow_mut().scroll_y = ratio * max_scroll;
+        self.recompute_layout();
+        self.sync_visible_previews();
+        self.mark_dirty();
+    }
+
     fn confirm(&self, hwnd: HWND) {
         if Instant::now() >= self.deadline {
             self.finish(hwnd, Outcome::TimedOut);
@@ -229,7 +256,6 @@ pub(super) fn ask(
         return Err(setup_failed());
     };
 
-    // Apply dark DWM titlebar + rounded corners + WDA_EXCLUDEFROMCAPTURE before show.
     // SAFETY: valid owned top-level HWND.
     unsafe {
         let dark: i32 = 1;
@@ -251,51 +277,11 @@ pub(super) fn ask(
             .picker_excluded
             .set(SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE).is_ok());
 
-        let dpi = GetDpiForWindow(hwnd).max(96) as f32;
-        modal.dpi.set(dpi);
-        // Re-adjust outer frame to exact DPI-scaled client size within work area.
-        resize_for_dpi(hwnd, dpi);
-
-        let mut client_rc = RECT::default();
-        if GetClientRect(hwnd, &mut client_rc).is_err() {
-            modal.finish(hwnd, Outcome::Failed);
-        } else {
-            let phys_w = (client_rc.right - client_rc.left).max(1) as u32;
-            let phys_h = (client_rc.bottom - client_rc.top).max(1) as u32;
-            modal.width_dip.set(phys_w as f32 * 96.0 / dpi);
-            modal.height_dip.set(phys_h as f32 * 96.0 / dpi);
-            modal.state.borrow_mut().ensure_selected_visible(
-                modal.sources,
-                modal.width_dip.get(),
-                modal.height_dip.get(),
-            );
-            modal.recompute_layout();
-
-            match render::Renderer::new(hwnd, phys_w, phys_h, dpi) {
-                Ok(mut renderer) => {
-                    renderer.ensure_icons(modal.sources);
-                    modal.renderer.replace(Some(renderer));
-                    modal.preview.replace(Some(preview::PreviewPool::new(modal.deadline)));
-                    modal.sync_visible_previews();
-                    if SetTimer(Some(hwnd), TIMER, preview::TICK_MS, None) == 0 {
-                        modal.finish(hwnd, Outcome::Failed);
-                    } else if Instant::now() >= modal.deadline {
-                        modal.finish(hwnd, Outcome::TimedOut);
-                    } else {
-                        let _ = ShowWindow(hwnd, SW_SHOW);
-                        let _ = SetForegroundWindow(hwnd);
-                        modal.mark_dirty();
-                        modal.paint_if_dirty(hwnd);
-                    }
-                }
-                Err(_) => {
-                    modal.finish(hwnd, Outcome::Failed);
-                }
-            }
+        if let Err(outcome) = initialize_window(&modal, hwnd) {
+            modal.finish(hwnd, outcome);
         }
     }
 
-    // Modal message loop until DestroyWindow transitions `outcome` out of Running.
     let mut msg = MSG::default();
     while modal.outcome.get() == Outcome::Running && unsafe { IsWindow(Some(hwnd)) }.as_bool() {
         let got = unsafe { GetMessageW(&mut msg, None, 0, 0) };
@@ -316,7 +302,6 @@ pub(super) fn ask(
         }
     }
 
-    // Backstop revocation before leaving the stack frame.
     if let Some(pool) = modal.preview.take() {
         pool.revoke();
     }
@@ -353,39 +338,75 @@ fn register_class() {
     });
 }
 
-fn compute_window_rect() -> (i32, i32, i32, i32) {
-    // SAFETY: queries cursor monitor work area for centering.
+unsafe fn initialize_window(modal: &Modal<'_>, hwnd: HWND) -> Result<(), Outcome> {
+    unsafe {
+        let dpi = GetDpiForWindow(hwnd).max(96) as f32;
+        modal.dpi.set(dpi);
+        resize_for_dpi(hwnd, dpi);
+
+        let mut client_rc = RECT::default();
+        GetClientRect(hwnd, &mut client_rc).map_err(|_| Outcome::Failed)?;
+        let phys_w = (client_rc.right - client_rc.left).max(1) as u32;
+        let phys_h = (client_rc.bottom - client_rc.top).max(1) as u32;
+        modal.width_dip.set(phys_w as f32 * 96.0 / dpi);
+        modal.height_dip.set(phys_h as f32 * 96.0 / dpi);
+        modal.state.borrow_mut().ensure_selected_visible(
+            modal.sources,
+            modal.width_dip.get(),
+            modal.height_dip.get(),
+        );
+        modal.recompute_layout();
+
+        let mut renderer = render::Renderer::new(hwnd, phys_w, phys_h, dpi).map_err(|_| Outcome::Failed)?;
+        renderer.ensure_icons(modal.sources);
+        modal.renderer.replace(Some(renderer));
+        modal.preview.replace(Some(preview::PreviewPool::new(modal.deadline)));
+        modal.sync_visible_previews();
+        if SetTimer(Some(hwnd), TIMER, preview::TICK_MS, None) == 0 {
+            return Err(Outcome::Failed);
+        }
+        if Instant::now() >= modal.deadline {
+            return Err(Outcome::TimedOut);
+        }
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
+        modal.mark_dirty();
+        modal.paint_if_dirty(hwnd);
+        Ok(())
+    }
+}
+
+fn cursor_work_area() -> RECT {
+    // SAFETY: read-only monitor geometry query for the cursor's display.
     unsafe {
         let mut cursor = POINT::default();
         let _ = GetCursorPos(&mut cursor);
         let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
         let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-        let work = if GetMonitorInfoW(monitor, &mut info).as_bool() {
+        if GetMonitorInfoW(monitor, &mut info).as_bool() {
             info.rcWork
         } else {
             RECT { left: 0, top: 0, right: 1280, bottom: 800 }
-        };
-        let max_w = ((work.right - work.left) as f32 * 0.92) as i32;
-        let max_h = ((work.bottom - work.top) as f32 * 0.92) as i32;
-        let w = (DEFAULT_WIDTH as i32).min(max_w).max(680);
-        let h = (DEFAULT_HEIGHT as i32).min(max_h).max(520);
-        let x = work.left + (work.right - work.left - w) / 2;
-        let y = work.top + (work.bottom - work.top - h) / 2;
-        (x, y, w, h)
+        }
     }
+}
+
+fn centered_bounds(work: RECT, desired_w: i32, desired_h: i32) -> (i32, i32, i32, i32) {
+    let max_w = ((work.right - work.left) as f32 * 0.92) as i32;
+    let max_h = ((work.bottom - work.top) as f32 * 0.92) as i32;
+    let w = desired_w.min(max_w).max(680);
+    let h = desired_h.min(max_h).max(520);
+    let x = work.left + (work.right - work.left - w) / 2;
+    let y = work.top + (work.bottom - work.top - h) / 2;
+    (x, y, w, h)
+}
+
+fn compute_window_rect() -> (i32, i32, i32, i32) {
+    centered_bounds(cursor_work_area(), DEFAULT_WIDTH as i32, DEFAULT_HEIGHT as i32)
 }
 
 unsafe fn resize_for_dpi(hwnd: HWND, dpi: f32) {
     unsafe {
-        let mut cursor = POINT::default();
-        let _ = GetCursorPos(&mut cursor);
-        let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
-        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-        let work = if GetMonitorInfoW(monitor, &mut info).as_bool() {
-            info.rcWork
-        } else {
-            RECT { left: 0, top: 0, right: 1920, bottom: 1080 }
-        };
         let scale = dpi / 96.0;
         let mut rc = RECT {
             left: 0,
@@ -399,12 +420,7 @@ unsafe fn resize_for_dpi(hwnd: HWND, dpi: f32) {
             false,
             WS_EX_TOPMOST | WS_EX_APPWINDOW,
         );
-        let max_w = ((work.right - work.left) as f32 * 0.92) as i32;
-        let max_h = ((work.bottom - work.top) as f32 * 0.92) as i32;
-        let w = (rc.right - rc.left).min(max_w).max(680);
-        let h = (rc.bottom - rc.top).min(max_h).max(520);
-        let x = work.left + (work.right - work.left - w) / 2;
-        let y = work.top + (work.bottom - work.top - h) / 2;
+        let (x, y, w, h) = centered_bounds(cursor_work_area(), rc.right - rc.left, rc.bottom - rc.top);
         let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
     }
 }
@@ -493,19 +509,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     let _ = TrackMouseEvent(&mut tme);
                 }
                 let (x, y) = lparam_dip(lparam, modal.dpi.get());
-                if let Some(drag) = modal.scroll_drag.borrow().as_ref() {
-                    let (track_opt, thumb_opt, max_scroll) = {
-                        let l = modal.layout.borrow();
-                        (l.scrollbar_track, l.scrollbar_thumb, l.max_scroll)
-                    };
-                    if let (Some(track), Some(thumb)) = (track_opt, thumb_opt) {
-                        let travel = (track.height() - thumb.height()).max(1.0);
-                        let ratio = ((y - drag.grab_offset_y - track.top) / travel).clamp(0.0, 1.0);
-                        modal.state.borrow_mut().scroll_y = ratio * max_scroll;
-                        modal.recompute_layout();
-                        modal.sync_visible_previews();
-                        modal.mark_dirty();
-                    }
+                let drag_offset = modal.scroll_drag.borrow().as_ref().map(|d| d.grab_offset_y);
+                if let Some(grab_offset_y) = drag_offset {
+                    modal.scroll_to_track_y(y, grab_offset_y);
                     return LRESULT(0);
                 }
                 let hit = modal.layout.borrow().hit_test(x, y);
@@ -551,17 +557,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                         }
                     }
                     Some(HitTarget::ScrollbarTrack) => {
-                        let (track_opt, thumb_opt, max_scroll) = {
-                            let l = modal.layout.borrow();
-                            (l.scrollbar_track, l.scrollbar_thumb, l.max_scroll)
-                        };
-                        if let (Some(track), Some(thumb)) = (track_opt, thumb_opt) {
-                            let travel = (track.height() - thumb.height()).max(1.0);
-                            let ratio = ((y - thumb.height() * 0.5 - track.top) / travel).clamp(0.0, 1.0);
-                            modal.state.borrow_mut().scroll_y = ratio * max_scroll;
-                            modal.recompute_layout();
-                            modal.sync_visible_previews();
-                            modal.mark_dirty();
+                        let thumb_h = modal.layout.borrow().scrollbar_thumb.map(|t| t.height());
+                        if let Some(thumb_h) = thumb_h {
+                            modal.scroll_to_track_y(y, thumb_h * 0.5);
                         }
                     }
                     other => {
@@ -584,15 +582,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
 
                 if pressed.is_some() && pressed == released_on {
                     match released_on {
-                        Some(HitTarget::Tab(tab)) => {
-                            {
-                                let mut state = modal.state.borrow_mut();
-                                state.set_tab(tab, modal.sources);
-                                state.focus = FocusTarget::Tab(tab);
-                            }
-                            modal.recompute_layout();
-                            modal.sync_visible_previews();
-                        }
+                        Some(HitTarget::Tab(tab)) => modal.switch_tab(tab, true),
                         Some(HitTarget::Card(idx)) => {
                             let mut state = modal.state.borrow_mut();
                             state.select_card(idx, modal.sources);
@@ -671,10 +661,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                         b'2' => SetupTab::Applications,
                         _ => SetupTab::Audio,
                     };
-                    modal.state.borrow_mut().set_tab(tab, modal.sources);
-                    modal.recompute_layout();
-                    modal.sync_visible_previews();
-                    modal.mark_dirty();
+                    modal.switch_tab(tab, false);
                     return LRESULT(0);
                 }
                 if vk == VK_LEFT.0 || vk == VK_RIGHT.0 || vk == VK_UP.0 || vk == VK_DOWN.0 {
@@ -697,12 +684,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 if vk == VK_RETURN.0 || vk == VK_SPACE.0 {
                     let focus = modal.state.borrow().focus;
                     match focus {
-                        FocusTarget::Tab(tab) => {
-                            modal.state.borrow_mut().set_tab(tab, modal.sources);
-                            modal.recompute_layout();
-                            modal.sync_visible_previews();
-                            modal.mark_dirty();
-                        }
+                        FocusTarget::Tab(tab) => modal.switch_tab(tab, false),
                         FocusTarget::Quality(q) => {
                             modal.state.borrow_mut().set_quality(q);
                             modal.mark_dirty();
