@@ -22,7 +22,7 @@ pub const MAX_REQUEST_BYTES: usize = 64 * 1024;
 pub const ANSWER_TIMEOUT: Duration = Duration::from_secs(120);
 
 const MAX_CLIENT_CHARS: usize = 200;
-const MAX_TITLE_CHARS: usize = 500;
+const MAX_TITLE_CHARS: usize = 512;
 const MAX_TEXT_CHARS: usize = 1_000;
 const BUSY: &str = "another confirmation is already open in the app";
 
@@ -174,11 +174,17 @@ pub fn handle_line(line: &[u8], decider: &dyn Decider) -> Reply {
 pub fn serve(reader: impl Read, mut writer: impl Write, decider: &dyn Decider) -> io::Result<()> {
     let mut line = Vec::new();
     BufReader::new(reader.take(MAX_REQUEST_BYTES as u64 + 1)).read_until(b'\n', &mut line)?;
-    if line.last() == Some(&b'\n') {
+    let terminated = line.last() == Some(&b'\n');
+    if terminated {
         line.pop();
     }
     let reply = if line.len() > MAX_REQUEST_BYTES {
         Reply::error(Value::Null, format!("request longer than {MAX_REQUEST_BYTES} bytes"))
+    } else if !terminated {
+        if line.is_empty() {
+            return Ok(());
+        }
+        Reply::error(Value::Null, "malformed request: missing newline")
     } else {
         handle_line(&line, decider)
     };
@@ -224,7 +230,7 @@ fn parse(request: &Map<String, Value>) -> Result<Question, String> {
 /// cannot disguise what is being asked.
 fn shown(text: &str, multiline: bool) -> String {
     text.chars()
-        .filter(|c| !matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+        .filter(|c| !matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
         .map(|c| if c.is_control() && !(multiline && c == '\n') { ' ' } else { c })
         .collect()
 }

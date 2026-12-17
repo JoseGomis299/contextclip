@@ -139,3 +139,62 @@ fn a_second_instance_does_not_serve_the_same_pipe() {
     drop(first);
     assert!(ControlPipe::bind(&name).is_ok(), "the name is free again once the first instance closed");
 }
+
+#[test]
+#[ignore = "creates real named pipes"]
+fn premature_client_disconnect_never_releases_pipe_ownership() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let name = pipe_name("single-race");
+    let decider = Arc::new(AutoDeny::default());
+    ControlPipe::bind(&name).unwrap().spawn(decider);
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let hijacked = Arc::new(AtomicBool::new(false));
+
+    let p_client = name.clone();
+    let stop_client = Arc::clone(&stop);
+    let client_churn = std::thread::spawn(move || {
+        while !stop_client.load(Ordering::Relaxed) {
+            if let Ok(handle) = OpenOptions::new().read(true).write(true).open(&p_client) {
+                drop(handle);
+            }
+        }
+    });
+
+    let p_bind = name.clone();
+    let stop_bind = Arc::clone(&stop);
+    let hijacked_bind = Arc::clone(&hijacked);
+    let rival = std::thread::spawn(move || {
+        while !stop_bind.load(Ordering::Relaxed) {
+            if let Ok(stolen) = ControlPipe::bind(&p_bind) {
+                hijacked_bind.store(true, Ordering::SeqCst);
+                drop(stolen);
+                break;
+            }
+        }
+    });
+
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(2) && !hijacked.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    stop.store(true, Ordering::SeqCst);
+    client_churn.join().unwrap();
+    rival.join().unwrap();
+
+    assert!(!hijacked.load(Ordering::SeqCst), "second ControlPipe::bind hijacked pipe during client churn");
+}
+
+#[test]
+#[ignore = "creates real named pipes"]
+fn remote_unc_loopback_client_is_rejected() {
+    let name = pipe_name("remote-reject");
+    ControlPipe::bind(&name).unwrap().spawn(AutoDeny::default());
+    let _local = open(&name);
+    std::thread::sleep(Duration::from_millis(50));
+
+    let unc = name.replacen(r"\\.", r"\\127.0.0.1", 1);
+    let err = OpenOptions::new().read(true).write(true).open(&unc).unwrap_err();
+    assert_eq!(err.raw_os_error(), Some(5), "expected ERROR_ACCESS_DENIED (5), got {err:?}");
+}
