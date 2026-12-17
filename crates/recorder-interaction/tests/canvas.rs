@@ -208,6 +208,77 @@ fn a_short_pen_move_dirties_only_one_segment_after_a_long_stroke() {
 }
 
 #[test]
+fn clipped_diagonal_drags_keep_the_same_damage_and_underlay() {
+    let size = Size::new(320, 240).unwrap();
+    let mut canvas = FrozenCanvas::new(ComposedFrame { size, ..frame(1) }, PreviewRect::new(0, 0, size));
+    let full = Some(PixelRect { x: 0, y: 0, width: 320, height: 240 });
+    let check_draw = |canvas: &mut FrozenCanvas<_>| {
+        assert_eq!(canvas.take_damage(), full);
+        assert_eq!(canvas.layer(), &render_marks(canvas.marks(), size));
+    };
+    canvas.begin(PEN, at(0, 0));
+    canvas.extend(at(400, 400));
+    canvas.finish();
+    check_draw(&mut canvas);
+    let ink = canvas.layer().clone();
+
+    canvas.begin(ERASER, at(319, 0));
+    canvas.extend(at(-40, 400));
+    canvas.finish();
+    check_draw(&mut canvas);
+    assert_eq!(canvas.layer().pixel(160, 120), Some([0; 4]));
+    assert_eq!(canvas.layer().pixel(0, 0), Some([255, 0, 0, 255]));
+    let erased = canvas.layer().clone();
+
+    let blue_arrow = Tool::Arrow { color: Color { r: 0, g: 0, b: 255 }, width: 4 };
+    canvas.begin(blue_arrow, at(0, 0));
+    canvas.extend(at(400, 400));
+    check_draw(&mut canvas);
+    assert_eq!(canvas.layer().pixel(160, 120), Some([0, 0, 255, 255]));
+    canvas.extend(at(400, -40));
+    check_draw(&mut canvas);
+    assert_eq!(canvas.layer().pixel(160, 120), Some([0; 4]));
+    canvas.undo();
+    assert_eq!(canvas.take_damage(), full);
+    assert_eq!(canvas.layer(), &erased);
+    canvas.undo();
+    assert_eq!(canvas.take_damage(), full);
+    assert_eq!(canvas.layer(), &ink);
+}
+
+#[test]
+#[ignore = "micro-benchmark"]
+fn bench_canvas_moves_at_1080p() {
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    let size = Size::new(1920, 1080).unwrap();
+    for (name, tool, start, tips, moves) in [
+        ("long diagonal arrow", ARROW, at(20, 20), [at(1900, 1060), at(1890, 1040)], 80),
+        ("short pen", PEN, at(100, 100), [at(100, 100), at(102, 102)], 100_000),
+    ] {
+        let mut samples = [Duration::ZERO; 5];
+        for sample in &mut samples {
+            let mut canvas = FrozenCanvas::new(ComposedFrame { size, ..frame(1) }, PreviewRect::new(0, 0, size));
+            canvas.begin(tool, start);
+            for i in 1..=32 {
+                canvas.extend(tips[i % 2]);
+            }
+            canvas.take_damage();
+            let start = Instant::now();
+            for i in 1..=moves {
+                canvas.extend(black_box(tips[i as usize % 2]));
+                black_box(canvas.take_damage());
+            }
+            *sample = start.elapsed() / moves;
+            black_box(canvas.layer());
+        }
+        samples.sort_unstable();
+        println!("1080p {name}: {:?}/move (median of {} samples of {moves} moves)", samples[2], samples.len());
+    }
+}
+
+#[test]
 fn strokes_cannot_start_outside_the_source() {
     let mut canvas = canvas();
     for outside in [at(9, 20), at(20, 9), at(110, 20), at(20, 60)] {
