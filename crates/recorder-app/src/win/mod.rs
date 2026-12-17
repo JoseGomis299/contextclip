@@ -57,12 +57,12 @@ use crate::remote_setup::{
 use crate::session::ProcessingUpdate;
 use crate::sources::{AudioOnlyMode, ScreenRect, Source};
 use crate::toolbar::{ToolbarItem, ToolbarSnapshot, ToolbarState, render_toolbar};
-use crate::pixels::{compose_picker_window, window_layer_is_video_layer};
+use crate::pixels::{compose_picker_window_into, update_picker_window, window_layer_is_video_layer};
 use annotation::{Canvas, HoverTip};
 use camera::{CameraCapture, CameraDevice, list_cameras};
 use control::{AppDecider, Answer, ControlPipe, RemoteStart};
 use hooks::{InputHooks, RawInput};
-use layered::{Kind, Overlay};
+use layered::{Dib, Kind, Overlay};
 use processing::ProcessingOverlay;
 use tray::Tray;
 
@@ -180,6 +180,8 @@ struct CameraWindow {
 struct Picker {
     overlay: Overlay,
     session: PickerSession,
+    dib: Dib,
+    needs_full_present: bool,
 }
 
 struct App {
@@ -1512,14 +1514,24 @@ impl App {
 
     fn open_picker(&mut self, frame: Frame) {
         match Overlay::create(Kind::Interactive, self.mapping().bounds()) {
-            Ok(mut overlay) => {
-                let session = PickerSession::open(frame, PreviewRect::new(0, 0, overlay.size()));
-                let window = compose_picker_window(session.frame(), None, overlay.size());
-                if let Err(error) = overlay.present(&window) {
+            Ok(overlay) => {
+                let size = overlay.size();
+                let session = PickerSession::open(frame, PreviewRect::new(0, 0, size));
+                let mut dib = match Dib::new(size, None) {
+                    Ok(dib) => dib,
+                    Err(error) => {
+                        log(&format!("picker draw failed: {error}"));
+                        return;
+                    }
+                };
+                compose_picker_window_into(session.frame(), None, size, dib.pixels_mut());
+                let result = overlay.present_dib(&dib, None);
+                let needs_full_present = result.is_err();
+                if let Err(error) = result {
                     log(&format!("picker draw failed: {error}"));
                 }
                 overlay.focus();
-                self.picker = Some(Picker { overlay, session });
+                self.picker = Some(Picker { overlay, session, dib, needs_full_present });
             }
             Err(error) => self.warn(&format!("cannot show region picker: {error}")),
         }
@@ -1542,17 +1554,26 @@ impl App {
             WM_KEYDOWN if wparam.0 == usize::from(VK_ESCAPE.0) => PickerEvent::Escape,
             _ => return false,
         };
-        let Some(Picker { mut overlay, session }) = self.picker.take() else { return false };
+        let Some(Picker { overlay, session, mut dib, mut needs_full_present }) = self.picker.take() else { return false };
         let before = session.selection();
         match session.handle(event) {
             PickerStep::Open(session) => {
-                if session.selection() != before {
-                    let window = compose_picker_window(session.frame(), session.selection(), overlay.size());
-                    if let Err(error) = overlay.present(&window) {
+                let after = session.selection();
+                if before != after {
+                    let mut damage = update_picker_window(session.frame(), before, after, overlay.size(), dib.pixels_mut());
+                    let result = if needs_full_present {
+                        // A failed GDI transfer can leave the window behind the
+                        // DIB. Resend the retained image, without recomposing it.
+                        overlay.present_dib(&dib, None)
+                    } else {
+                        damage.try_for_each(|rect| overlay.present_dib(&dib, Some(rect)))
+                    };
+                    needs_full_present = result.is_err();
+                    if let Err(error) = result {
                         log(&format!("picker draw failed: {error}"));
                     }
                 }
-                self.picker = Some(Picker { overlay, session });
+                self.picker = Some(Picker { overlay, session, dib, needs_full_present });
             }
             PickerStep::Confirmed(capture) => {
                 drop(overlay);

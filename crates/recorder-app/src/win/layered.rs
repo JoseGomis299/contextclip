@@ -90,12 +90,6 @@ impl Overlay {
         self.size = Size::new(bounds.width.max(1), bounds.height.max(1)).expect("non-zero");
     }
 
-    /// Shows the window with `bgra` (premultiplied, sized to the overlay).
-    pub fn present(&mut self, bgra: &[u8]) -> Result<()> {
-        assert_eq!(bgra.len(), self.size.width() as usize * self.size.height() as usize * 4, "overlay buffer size");
-        self.present_with(|pixels| pixels.copy_from_slice(bgra))
-    }
-
     /// Shows the window with a straight-RGBA `layer` sized to the overlay,
     /// premultiplied straight into the retained surface.
     pub fn present_layer(&mut self, layer: &RgbaLayer) -> Result<()> {

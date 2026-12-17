@@ -197,25 +197,113 @@ pub fn compose_canvas_region(
     }
 }
 
+/// Repaints a retained picker surface and returns disjoint window rectangles
+/// whose selection appearance changed. `out` must hold the `before` image.
+pub fn update_picker_window(
+    base: &Frame, before: Option<PixelRect>, after: Option<PixelRect>, screen: Size, out: &mut [u8],
+) -> impl Iterator<Item = PixelRect> + use<> {
+    let old = PickerAppearance::new(before, base.size, screen);
+    let new = PickerAppearance::new(after, base.size, screen);
+
+    // Where only one outer rectangle reaches, a dim pixel becomes bright or
+    // white (or vice versa). Inside their overlap only a bright/white change
+    // matters: the inner difference clipped to the other outer rectangle.
+    let damage = difference(old.outer, new.outer)
+        .chain(difference(new.outer, old.outer))
+        .chain(difference(intersection(old.inner, new.outer), new.inner))
+        .chain(difference(intersection(new.inner, old.outer), old.inner));
+    for r in damage.clone() {
+        compose_picker_region(base, new, screen, r, out);
+    }
+    damage
+}
+
 /// The region picker window: the invocation frame dimmed outside the
 /// selection, with a white border. Premultiplied BGRA of `screen`.
 pub fn compose_picker_window(base: &Frame, selection: Option<PixelRect>, screen: Size) -> Vec<u8> {
+    let mut out = vec![0; screen.width() as usize * screen.height() as usize * 4];
+    compose_picker_window_into(base, selection, screen, &mut out);
+    out
+}
+
+/// The full initial picker image, written directly into its backing surface.
+pub fn compose_picker_window_into(base: &Frame, selection: Option<PixelRect>, screen: Size, out: &mut [u8]) {
+    let full = PixelRect { x: 0, y: 0, width: screen.width(), height: screen.height() };
+    compose_picker_region(base, PickerAppearance::new(selection, base.size, screen), screen, full, out);
+}
+
+#[derive(Clone, Copy)]
+struct PickerAppearance {
+    inner: Option<PixelRect>,
+    outer: Option<PixelRect>,
+}
+
+impl PickerAppearance {
+    fn new(selection: Option<PixelRect>, frame: Size, screen: Size) -> Self {
+        let project = |r| canvas_window_damage(r, frame, screen);
+        let outer = selection.and_then(|r| {
+            const BORDER: u32 = 2;
+            let x = r.x.saturating_sub(BORDER);
+            let y = r.y.saturating_sub(BORDER);
+            let width = r.x.saturating_add(r.width).saturating_add(BORDER) - x;
+            let height = r.y.saturating_add(r.height).saturating_add(BORDER) - y;
+            project(PixelRect { x, y, width, height })
+        });
+        Self { inner: selection.and_then(project), outer }
+    }
+}
+
+fn rect(x: u32, y: u32, right: u32, bottom: u32) -> Option<PixelRect> {
+    Some(PixelRect { x, y, width: right.checked_sub(x)?, height: bottom.checked_sub(y)? })
+        .filter(|r| r.width != 0 && r.height != 0)
+}
+
+/// Rectangles here are already clipped to the window.
+fn intersection(a: Option<PixelRect>, b: Option<PixelRect>) -> Option<PixelRect> {
+    let (a, b) = (a?, b?);
+    rect(a.x.max(b.x), a.y.max(b.y), (a.x + a.width).min(b.x + b.width), (a.y + a.height).min(b.y + b.height))
+}
+
+/// Up to four disjoint, nonempty strips of `a` not covered by `b`.
+fn difference(a: Option<PixelRect>, b: Option<PixelRect>) -> impl Iterator<Item = PixelRect> + Clone {
+    let strips = match (a, intersection(a, b)) {
+        (Some(a), Some(i)) => {
+            let (ir, ib) = (i.x + i.width, i.y + i.height);
+            let (ar, ab) = (a.x + a.width, a.y + a.height);
+            [
+                rect(a.x, a.y, ar, i.y),
+                rect(a.x, ib, ar, ab),
+                rect(a.x, i.y, i.x, ib),
+                rect(ir, i.y, ar, ib),
+            ]
+        }
+        _ => [a, None, None, None],
+    };
+    strips.into_iter().flatten()
+}
+
+fn compose_picker_region(base: &Frame, appearance: PickerAppearance, screen: Size, r: PixelRect, out: &mut [u8]) {
     const VEIL: [u8; 4] = [0, 0, 0, 120];
-    let mut out = Vec::with_capacity(screen.width() as usize * screen.height() as usize * 4);
-    for y in 0..screen.height() {
-        for x in 0..screen.width() {
-            let (fx, fy) = to_frame(x, y, base.size, screen);
-            let mut px = base_pixel(base, fx, fy).unwrap_or(CATCH_INPUT);
-            let inside = |r: PixelRect, grow: u32| {
-                fx + grow >= r.x && fx < r.x + r.width + grow && fy + grow >= r.y && fy < r.y + r.height + grow
+    let stride = screen.width() as usize * 4;
+    assert_eq!(out.len(), stride * screen.height() as usize, "overlay buffer size");
+    for y in r.y..r.y + r.height {
+        for x in r.x..r.x + r.width {
+            let contains = |rect: Option<PixelRect>| {
+                rect.is_some_and(|r| x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height)
             };
-            match selection {
-                Some(r) if inside(r, 0) => {}
-                Some(r) if inside(r, 2) => px = [255, 255, 255, 255],
-                _ => over(&mut px, VEIL),
-            }
-            out.extend_from_slice(&px);
+            let bright = contains(appearance.inner);
+            let px = if !bright && contains(appearance.outer) {
+                [255; 4]
+            } else {
+                let (fx, fy) = to_frame(x, y, base.size, screen);
+                let mut px = base_pixel(base, fx, fy).unwrap_or(CATCH_INPUT);
+                if !bright {
+                    over(&mut px, VEIL);
+                }
+                px
+            };
+            let i = y as usize * stride + x as usize * 4;
+            out[i..i + 4].copy_from_slice(&px);
         }
     }
-    out
 }

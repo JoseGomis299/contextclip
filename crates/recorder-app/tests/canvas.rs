@@ -5,7 +5,9 @@ use recorder_app::canvas::{
     palette_hit, palette_items, render_palette,
 };
 use recorder_app::config::Config;
-use recorder_app::pixels::{canvas_window_damage, compose_canvas_region, compose_canvas_window};
+use recorder_app::pixels::{
+    canvas_window_damage, compose_canvas_region, compose_canvas_window, compose_picker_window, update_picker_window,
+};
 use recorder_app::picker::{PickerEvent, PickerSession, PickerStep};
 use recorder_interaction::{ComposedFrame, FramePoint, Mark, PixelRect, PreviewPoint, PreviewRect, RgbaLayer, Size, Tool, render_marks};
 
@@ -129,12 +131,98 @@ fn dragging() -> PickerSession {
 }
 
 #[test]
+fn picker_drag_updates_two_strips_instead_of_the_full_1080p_window() {
+    let size = Size::new(1920, 1080).unwrap();
+    let base = ComposedFrame { size, image: [29, 101, 173, 0].repeat(1920 * 1080), ..frame() };
+    let before = Some(PixelRect { x: 100, y: 100, width: 1600, height: 800 });
+    let after = Some(PixelRect { x: 100, y: 100, width: 1601, height: 800 });
+    let mut backing = compose_picker_window(&base, before, size);
+    // A marker in the large overlap proves the compositor didn't rewrite it.
+    let overlap = (200 * 1920 + 200) * 4;
+    let original: [u8; 4] = backing[overlap..overlap + 4].try_into().unwrap();
+    backing[overlap..overlap + 4].copy_from_slice(&[0; 4]);
+    let damage: Vec<_> = update_picker_window(&base, before, after, size, &mut backing).collect();
+
+    assert_eq!(damage.iter().map(|r| r.width * r.height).sum::<u32>(), 1604, "pixels repainted and sent as damage");
+    assert_eq!(damage.len(), 2);
+    assert!(damage.contains(&PixelRect { x: 1700, y: 100, width: 1, height: 800 }));
+    assert!(damage.contains(&PixelRect { x: 1702, y: 98, width: 1, height: 804 }));
+    assert_eq!(backing[overlap..overlap + 4], [0; 4]);
+    backing[overlap..overlap + 4].copy_from_slice(&original);
+    assert!(backing == compose_picker_window(&base, after, size), "partial and full compositions differ");
+}
+
+#[test]
+fn picker_damage_matches_visible_changes_through_scaled_reversals_and_empty_drags() {
+    for (size, screen) in [
+        (Size::new(7, 6).unwrap(), Size::new(11, 9).unwrap()),
+        (Size::new(11, 9).unwrap(), Size::new(7, 6).unwrap()),
+    ] {
+        for has_image in [true, false] {
+            let image = if has_image {
+                (0..size.width() * size.height()).flat_map(|i| [29 + i as u8, 101, 173, 0]).collect()
+            } else {
+                vec![]
+            };
+            let base = ComposedFrame { size, image, ..frame() };
+            let preview = PreviewRect::new(0, 0, screen);
+            let session = step(PickerSession::open(base, preview), PickerEvent::Down(at(3, 3)));
+            let mut backing = compose_picker_window(session.frame(), None, screen);
+            let mut session = session;
+            // Expand beyond an edge, repeat, reverse past the anchor, cross each
+            // degenerate axis, reverse again, and release an empty rectangle.
+            for event in [
+                PickerEvent::Move(at(20, 20)), PickerEvent::Move(at(21, 21)),
+                PickerEvent::Move(at(2, 1)), PickerEvent::Move(at(1, 3)),
+                PickerEvent::Move(at(1, 4)), PickerEvent::Move(at(3, 4)),
+                PickerEvent::Up(at(3, 4)),
+            ] {
+                let before = session.selection();
+                session = step(session, event);
+                let after = session.selection();
+                let base = session.frame();
+                let previous = backing.clone();
+                let damage: Vec<_> = update_picker_window(base, before, after, screen, &mut backing).collect();
+                for r in &damage {
+                    assert!(r.width > 0 && r.height > 0 && r.x + r.width <= screen.width() && r.y + r.height <= screen.height());
+                }
+                for y in 0..screen.height() {
+                    for x in 0..screen.width() {
+                        let fx = x * size.width() / screen.width();
+                        let fy = y * size.height() / screen.height();
+                        let source = fy * size.width() + fx;
+                        let inside = |r: PixelRect, grow| {
+                            fx + grow >= r.x && fx < r.x + r.width + grow
+                                && fy + grow >= r.y && fy < r.y + r.height + grow
+                        };
+                        let expected = match after {
+                            Some(r) if inside(r, 0) && has_image => [29 + source as u8, 101, 173, 255],
+                            Some(r) if inside(r, 0) => [0, 0, 0, 1],
+                            Some(r) if inside(r, 2) => [255; 4],
+                            _ if has_image => [(((29 + source) * 135 + 127) / 255) as u8, 53, 92, 255],
+                            _ => [0, 0, 0, 121],
+                        };
+                        let i = ((y * screen.width() + x) * 4) as usize;
+                        assert_eq!(backing[i..i + 4], expected, "{event:?} pixel ({x}, {y})");
+                        let hits = damage.iter()
+                            .filter(|r| x >= r.x && y >= r.y && x < r.x + r.width && y < r.y + r.height)
+                            .count();
+                        assert_eq!(hits, usize::from(previous[i..i + 4] != expected), "{event:?} damage at ({x}, {y})");
+                    }
+                }
+            }
+            assert_eq!(session.selection(), None);
+        }
+    }
+}
+
+#[test]
 fn releasing_a_drag_captures_at_once_with_the_invocation_time() {
     let session = step(dragging(), PickerEvent::Move(at(39, 29)));
     assert_eq!(session.selection(), Some(PixelRect { x: 10, y: 10, width: 30, height: 20 }));
-    let PickerStep::Confirmed(capture) = session.handle(PickerEvent::Up(at(39, 29))) else { panic!("not confirmed") };
-    assert_eq!(capture.region, PixelRect { x: 10, y: 10, width: 30, height: 20 });
-    assert_eq!(capture.frame.media_time, Duration::from_secs(15));
+    let PickerStep::Confirmed(capture) = session.handle(PickerEvent::Up(at(47, 35))) else { panic!("not confirmed") };
+    assert_eq!(capture.region, PixelRect { x: 10, y: 10, width: 38, height: 26 });
+    assert_eq!(capture.frame, frame());
 }
 
 #[test]
