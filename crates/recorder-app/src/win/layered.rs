@@ -15,7 +15,7 @@ use windows::core::{Error, Result, w};
 
 use recorder_interaction::Size;
 
-use super::{OVERLAY_CLASS, instance};
+use super::{OVERLAY_CLASS, TOOLBAR_CLASS, instance};
 use crate::sources::ScreenRect;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -24,6 +24,8 @@ pub enum Kind {
     ClickThrough,
     /// Takes pointer and keyboard input.
     Interactive,
+    /// Takes mouse clicks and drags without ever stealing keyboard focus.
+    Toolbar,
 }
 
 /// An overlay window, destroyed on drop.
@@ -41,14 +43,17 @@ impl Overlay {
         let size = Size::new(bounds.width.max(1), bounds.height.max(1)).expect("non-zero");
         let origin = POINT { x: bounds.x, y: bounds.y };
         let mut style: WINDOW_EX_STYLE = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
-        if kind == Kind::ClickThrough {
-            style |= WS_EX_TRANSPARENT | WS_EX_NOACTIVATE;
+        match kind {
+            Kind::ClickThrough => style |= WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
+            Kind::Toolbar => style |= WS_EX_NOACTIVATE,
+            Kind::Interactive => {}
         }
         let (width, height) = (size.width() as i32, size.height() as i32);
+        let class = if kind == Kind::Toolbar { TOOLBAR_CLASS } else { OVERLAY_CLASS };
         // SAFETY: the class was registered by `run` before any overlay exists;
         // all pointers passed are static strings or null.
         let hwnd = unsafe {
-            CreateWindowExW(style, OVERLAY_CLASS, w!("Video Prompting overlay"), WS_POPUP, origin.x, origin.y, width, height, None, None, instance(), None)
+            CreateWindowExW(style, class, w!("Video Prompting overlay"), WS_POPUP, origin.x, origin.y, width, height, None, None, instance(), None)
         };
         if hwnd.0 == 0 {
             return Err(Error::from_win32());
@@ -66,6 +71,12 @@ impl Overlay {
     /// Window size in pixels; window pixels are screen pixels.
     pub fn size(&self) -> Size {
         self.size
+    }
+
+    /// Updates the position and size applied on the next [`Overlay::present`].
+    pub fn set_bounds(&mut self, bounds: ScreenRect) {
+        self.origin = POINT { x: bounds.x, y: bounds.y };
+        self.size = Size::new(bounds.width.max(1), bounds.height.max(1)).expect("non-zero");
     }
 
     /// Shows the window with `bgra` (premultiplied, sized to the overlay).

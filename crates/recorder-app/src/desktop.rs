@@ -8,8 +8,9 @@ use std::ffi::c_void;
 
 use recorder_capture::{ScreenBounds, monitors, top_level_windows, window_bounds};
 use recorder_interaction::Size;
-use windows::Win32::Foundation::{CloseHandle, HWND, RECT};
+use windows::Win32::Foundation::{CloseHandle, HWND, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint};
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
@@ -43,6 +44,25 @@ pub fn monitor_sources() -> Vec<Source> {
 
 pub fn primary_monitor() -> Option<Source> {
     monitor_sources().into_iter().find(|source| matches!(source.kind, SourceKind::Monitor { primary: true }))
+}
+
+/// Usable work area (excluding taskbar) of the monitor containing `(x, y)`.
+pub fn work_area_at(x: i32, y: i32) -> Option<ScreenRect> {
+    // SAFETY: `MONITORINFO` has `cbSize` set and lives on this stack frame.
+    unsafe {
+        let monitor = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+        if monitor.0 == 0 {
+            return None;
+        }
+        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+            return None;
+        }
+        let r = info.rcWork;
+        let width = u32::try_from(r.right - r.left).ok().filter(|w| *w > 0)?;
+        let height = u32::try_from(r.bottom - r.top).ok().filter(|h| *h > 0)?;
+        Some(ScreenRect { x: r.left, y: r.top, width, height })
+    }
 }
 
 /// Top-level windows of other processes that are actually shown.

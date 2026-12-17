@@ -203,3 +203,18 @@ fn without_backend_frames_a_blank_frame_of_the_screen_is_used() {
     assert_eq!(frame.size, size());
     assert!(frame.image.is_empty());
 }
+
+#[test]
+fn input_overlay_defaults_on_and_clears_immediately_when_toggled_off() {
+    let mut app = controller();
+    assert!(app.state().input_overlay);
+
+    app.handle(Request::ToggleRecording).unwrap();
+    app.update_input_hud(Some(RgbaLayer::new(size())));
+    assert!(matches!(app.handle(Request::ToggleInputOverlay), Ok(Outcome::InputOverlayOff)));
+    assert!(!app.state().input_overlay);
+    assert_eq!(app.backend().overlays, [Some(32), None]);
+
+    assert!(matches!(app.handle(Request::ToggleInputOverlay), Ok(Outcome::InputOverlayOn)));
+    assert!(app.state().input_overlay);
+}

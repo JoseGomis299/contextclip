@@ -4,6 +4,7 @@
 //! window messages into their inputs and their outputs into pixels.
 
 pub mod control;
+mod hooks;
 mod layered;
 mod tray;
 
@@ -23,10 +24,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW, GetCursorPos,
-    GetMessageW, GetSystemMetrics, IDC_CROSS, KillTimer, LoadCursorW, MENU_ITEM_FLAGS, MF_CHECKED, MF_GRAYED,
-    MF_SEPARATOR, MF_STRING, MSG, MF_POPUP, PostQuitMessage, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SetForegroundWindow, SetTimer,
-    TPM_RETURNCMD, TrackPopupMenu, TranslateMessage, WM_APP, WM_CONTEXTMENU, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+    GetMessageW, GetSystemMetrics, IDC_ARROW, IDC_CROSS, KillTimer, LoadCursorW, MA_NOACTIVATE, MENU_ITEM_FLAGS,
+    MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, PostQuitMessage, RegisterClassW, SM_CXSCREEN,
+    SM_CYSCREEN, SetForegroundWindow, SetTimer, TPM_RETURNCMD, TrackPopupMenu, TranslateMessage, WM_APP,
+    WM_CAPTURECHANGED, WM_CONTEXTMENU, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
+    WM_MOUSEMOVE, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{PCWSTR, Result, w};
 
@@ -38,22 +40,28 @@ use crate::config::{Action, Config};
 use crate::control::{Decision, OneAtATime, recording_prompt};
 use crate::controller::{Controller, Outcome, Phase, Refusal, Request};
 use crate::desktop;
+use crate::input_hud::{InputHudState, render_input_hud};
 use crate::mapping::SourceMapping;
 use crate::picker::{PickerEvent, PickerSession, PickerStep};
 use crate::sources::{ScreenRect, Source};
+use crate::toolbar::{ToolbarItem, ToolbarSnapshot, ToolbarState, render_toolbar};
 use crate::pixels::{compose_canvas_window, compose_picker_window, premultiplied_bgra};
 use control::{AppDecider, Answer, ControlPipe, RemoteStart};
+use hooks::{InputHooks, RawInput};
 use layered::{Kind, Overlay};
 use tray::Tray;
 
 const SHELL_CLASS: PCWSTR = w!("VideoPromptingShell");
 pub(crate) const OVERLAY_CLASS: PCWSTR = w!("VideoPromptingOverlay");
+pub(crate) const TOOLBAR_CLASS: PCWSTR = w!("VideoPromptingToolbar");
 pub(crate) const WM_TRAY: u32 = WM_APP + 1;
 /// A recording request from the control pipe is waiting (see `control`).
 pub(crate) const WM_REMOTE: u32 = WM_APP + 2;
 const TRAIL_TIMER: usize = 1;
 /// Polls the backend for notices (e.g. transcription finished in the background).
 const NOTICE_TIMER: usize = 2;
+/// Refreshes mouse-click ripples and pressed-key HUD while recording.
+const INPUT_TIMER: usize = 3;
 const MK_LBUTTON: usize = 0x1;
 /// Menu ids of the source submenu entries start here.
 const SOURCE_MENU_BASE: usize = 100;
@@ -101,6 +109,7 @@ fn request_for(action: Action) -> Request {
         Action::Screenshot => Request::Screenshot,
         Action::FreezeCanvas => Request::ToggleFreeze,
         Action::CursorTrail => Request::ToggleTrail,
+        Action::InputOverlay => Request::ToggleInputOverlay,
     }
 }
 
@@ -110,6 +119,21 @@ struct Trail {
     window: SourceMapping,
     points: VecDeque<((i32, i32), Instant)>,
     visible: bool,
+}
+
+struct InputHud {
+    overlay: Overlay,
+    window: SourceMapping,
+    hooks: InputHooks,
+    state: InputHudState,
+    visible: bool,
+}
+
+struct Toolbar {
+    overlay: Overlay,
+    state: ToolbarState,
+    hovered: Option<ToolbarItem>,
+    rect: ScreenRect,
 }
 
 struct Canvas {
@@ -130,6 +154,8 @@ struct App {
     screen: Size,
     tray: Tray,
     trail: Option<Trail>,
+    input_hud: Option<InputHud>,
+    toolbar: Option<Toolbar>,
     canvas: Option<Canvas>,
     picker: Option<Picker>,
     /// The source submenu's entries, in menu order.
@@ -153,6 +179,9 @@ pub fn run(backend: Box<dyn RecorderBackend>, control: Option<ControlPipe>) -> R
         RegisterClassW(&class);
         class.lpszClassName = OVERLAY_CLASS;
         class.hCursor = LoadCursorW(None, IDC_CROSS).unwrap_or_default();
+        RegisterClassW(&class);
+        class.lpszClassName = TOOLBAR_CLASS;
+        class.hCursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
         RegisterClassW(&class);
         CreateWindowExW(WS_EX_TOOLWINDOW, SHELL_CLASS, w!("Video Prompting"), WS_POPUP, 0, 0, 0, 0, None, None, instance(), None)
     };
@@ -206,8 +235,20 @@ pub fn run(backend: Box<dyn RecorderBackend>, control: Option<ControlPipe>) -> R
         log("control pipe: serving");
         remote
     });
-    let app =
-        App { hwnd, controller, config, screen, tray, trail: None, canvas: None, picker: None, sources: Vec::new(), remote };
+    let app = App {
+        hwnd,
+        controller,
+        config,
+        screen,
+        tray,
+        trail: None,
+        input_hud: None,
+        toolbar: None,
+        canvas: None,
+        picker: None,
+        sources: Vec::new(),
+        remote,
+    };
     APP.with(|cell| *cell.borrow_mut() = Some(app));
 
     let mut msg = MSG::default();
@@ -248,6 +289,7 @@ impl App {
                 }
                 WM_TRAY if matches!(lparam.0 as u32 & 0xFFFF, WM_RBUTTONUP | WM_LBUTTONUP | WM_CONTEXTMENU) => self.menu(),
                 WM_TIMER if wparam.0 == TRAIL_TIMER => self.tick_trail(),
+                WM_TIMER if wparam.0 == INPUT_TIMER => self.tick_input_hud(),
                 WM_TIMER if wparam.0 == NOTICE_TIMER => {
                     self.poll_notices();
                     // Also catches a WM_REMOTE that arrived while a modal menu was open.
@@ -256,6 +298,8 @@ impl App {
                 WM_REMOTE => self.take_remote(),
                 _ => return None,
             }
+        } else if self.toolbar.as_ref().is_some_and(|toolbar| toolbar.overlay.hwnd() == hwnd) {
+            return self.toolbar_input(hwnd, msg, wparam, lparam);
         } else if self.canvas.as_ref().is_some_and(|canvas| canvas.overlay.hwnd() == hwnd) {
             return self.canvas_input(hwnd, msg, wparam, lparam).then_some(LRESULT(0));
         } else if self.picker.as_ref().is_some_and(|picker| picker.overlay.hwnd() == hwnd) {
@@ -304,6 +348,8 @@ impl App {
             answer = confirm_recording_request(&prompt, remaining);
             answer == Answer::Yes
         });
+        self.sync_toolbar();
+        self.sync_input_hud();
         self.tray.update(self.controller.state().phase, &self.controller.tooltip());
         match result {
             Ok(_) => Decision::Approved,
@@ -352,6 +398,8 @@ impl App {
         if state.phase == Phase::Idle {
             self.picker = None;
         }
+        self.sync_toolbar();
+        self.sync_input_hud();
         self.tray.update(state.phase, &self.controller.tooltip());
         self.poll_notices();
     }
@@ -399,6 +447,7 @@ impl App {
             (3, label("Screenshot", Action::Screenshot), state.phase == Phase::Recording, false),
             (4, label("Freeze canvas", Action::FreezeCanvas), active, state.frozen),
             (5, label("Cursor trail", Action::CursorTrail), true, state.trail),
+            (6, label("Clicks & keys", Action::InputOverlay), true, state.input_overlay),
         ];
         let sources = self.source_menu(active);
         // SAFETY: the menu is created, shown modally and destroyed here; the
@@ -435,6 +484,7 @@ impl App {
             3 => self.request(Request::Screenshot),
             4 => self.request(Request::ToggleFreeze),
             5 => self.request(Request::ToggleTrail),
+            6 => self.request(Request::ToggleInputOverlay),
             id if id >= SOURCE_MENU_BASE as i32 => self.choose_source(id as usize - SOURCE_MENU_BASE),
             9 => {
                 if active {
@@ -491,6 +541,219 @@ impl App {
         let in_video = render_trail(&points(&|x, y| video.to_frame(x, y)), video.frame());
         let visible = trail.visible;
         self.controller.update_trail(visible.then_some(in_video));
+    }
+
+    fn work_area_for(&self, x: i32, y: i32) -> ScreenRect {
+        desktop::work_area_at(x, y).unwrap_or(ScreenRect {
+            x: 0,
+            y: 0,
+            width: self.screen.width(),
+            height: self.screen.height(),
+        })
+    }
+
+    fn sync_toolbar(&mut self) {
+        let state = self.controller.state();
+        if state.phase == Phase::Idle {
+            self.toolbar = None;
+            return;
+        }
+        if self.toolbar.is_none() {
+            let bounds = self.mapping().bounds();
+            let area = self.work_area_for(bounds.x + bounds.width as i32 / 2, bounds.y + bounds.height as i32 / 2);
+            let toolbar_state = ToolbarState::new(area);
+            let rect = toolbar_state.rect(area);
+            match Overlay::create(Kind::Toolbar, rect) {
+                Ok(overlay) => {
+                    self.toolbar = Some(Toolbar { overlay, state: toolbar_state, hovered: None, rect });
+                }
+                Err(error) => {
+                    self.warn(&format!("cannot show recording toolbar: {error}"));
+                    return;
+                }
+            }
+        }
+        self.redraw_toolbar();
+    }
+
+    fn redraw_toolbar(&mut self) {
+        let state = self.controller.state();
+        let Some(toolbar) = self.toolbar.as_mut() else { return };
+        let snapshot = ToolbarSnapshot {
+            phase: state.phase,
+            frozen: state.frozen,
+            trail: state.trail,
+            input_overlay: state.input_overlay,
+            hovered: toolbar.hovered,
+        };
+        let layer = render_toolbar(toolbar.state.orientation(), snapshot);
+        if let Err(error) = toolbar.overlay.present(&premultiplied_bgra(&layer)) {
+            log(&format!("toolbar draw failed: {error}"));
+        }
+    }
+
+    fn toolbar_input(&mut self, hwnd: HWND, msg: u32, _wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
+        match msg {
+            WM_MOUSEACTIVATE => return Some(LRESULT(MA_NOACTIVATE as isize)),
+            WM_LBUTTONDOWN => {
+                let local = point(lparam);
+                let hit = self.toolbar.as_ref().and_then(|tb| tb.state.hit(local.x, local.y));
+                match hit {
+                    Some(ToolbarItem::Handle) => {
+                        let mut pt = POINT::default();
+                        // SAFETY: writes into a local POINT.
+                        let _ = unsafe { GetCursorPos(&mut pt) };
+                        let area = self.work_area_for(pt.x, pt.y);
+                        if let Some(tb) = self.toolbar.as_mut() {
+                            tb.state.begin_drag(pt.x, pt.y, area);
+                        }
+                        // SAFETY: capturing the pointer for our own toolbar window.
+                        unsafe { SetCapture(hwnd) };
+                    }
+                    Some(ToolbarItem::PauseResume) => self.request(Request::TogglePause),
+                    Some(ToolbarItem::Screenshot) => self.request(Request::Screenshot),
+                    Some(ToolbarItem::FreezeCanvas) => self.request(Request::ToggleFreeze),
+                    Some(ToolbarItem::CursorTrail) => self.request(Request::ToggleTrail),
+                    Some(ToolbarItem::InputOverlay) => self.request(Request::ToggleInputOverlay),
+                    Some(ToolbarItem::Stop) => self.request(Request::ToggleRecording),
+                    None => {}
+                }
+                Some(LRESULT(0))
+            }
+            WM_MOUSEMOVE => {
+                let dragging = self.toolbar.as_ref().is_some_and(|tb| tb.state.is_dragging());
+                if dragging {
+                    let mut pt = POINT::default();
+                    // SAFETY: writes into a local POINT.
+                    let _ = unsafe { GetCursorPos(&mut pt) };
+                    let area = self.work_area_for(pt.x, pt.y);
+                    if let Some(tb) = self.toolbar.as_mut() {
+                        let rect = tb.state.drag_to(pt.x, pt.y, area);
+                        tb.rect = rect;
+                        tb.overlay.set_bounds(rect);
+                    }
+                    self.redraw_toolbar();
+                } else {
+                    let local = point(lparam);
+                    let changed = self.toolbar.as_mut().is_some_and(|tb| {
+                        let next = tb.state.hit(local.x, local.y);
+                        if next != tb.hovered {
+                            tb.hovered = next;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    if changed {
+                        self.redraw_toolbar();
+                    }
+                }
+                Some(LRESULT(0))
+            }
+            WM_LBUTTONUP => {
+                let dragging = self.toolbar.as_ref().is_some_and(|tb| tb.state.is_dragging());
+                if dragging {
+                    // SAFETY: releases capture taken on handle press.
+                    let _ = unsafe { ReleaseCapture() };
+                    let mut pt = POINT::default();
+                    // SAFETY: writes into a local POINT.
+                    let _ = unsafe { GetCursorPos(&mut pt) };
+                    let area = self.work_area_for(pt.x, pt.y);
+                    if let Some(tb) = self.toolbar.as_mut() {
+                        let rect = tb.state.end_drag(pt.x, pt.y, area);
+                        tb.rect = rect;
+                        tb.overlay.set_bounds(rect);
+                    }
+                    self.redraw_toolbar();
+                }
+                Some(LRESULT(0))
+            }
+            WM_CAPTURECHANGED => {
+                let dragging = self.toolbar.as_ref().is_some_and(|tb| tb.state.is_dragging());
+                if dragging {
+                    let mut pt = POINT::default();
+                    // SAFETY: writes into a local POINT.
+                    let _ = unsafe { GetCursorPos(&mut pt) };
+                    let area = self.work_area_for(pt.x, pt.y);
+                    if let Some(tb) = self.toolbar.as_mut() {
+                        let rect = tb.state.end_drag(pt.x, pt.y, area);
+                        tb.rect = rect;
+                        tb.overlay.set_bounds(rect);
+                    }
+                    self.redraw_toolbar();
+                }
+                Some(LRESULT(0))
+            }
+            _ => None,
+        }
+    }
+
+    fn sync_input_hud(&mut self) {
+        let state = self.controller.state();
+        let active = state.phase == Phase::Recording && state.input_overlay;
+        if !active {
+            if self.input_hud.take().is_some() {
+                // SAFETY: timer was set on our own window.
+                let _ = unsafe { KillTimer(self.hwnd, INPUT_TIMER) };
+            }
+            self.controller.update_input_hud(None);
+            return;
+        }
+        if self.input_hud.is_some() {
+            return;
+        }
+        let window = self.mapping();
+        match (Overlay::create(Kind::ClickThrough, window.bounds()), InputHooks::install()) {
+            (Ok(overlay), Ok(hooks)) => {
+                self.input_hud = Some(InputHud {
+                    overlay,
+                    window,
+                    hooks,
+                    state: InputHudState::default(),
+                    visible: false,
+                });
+                // SAFETY: timer on our own window, killed when input HUD closes.
+                unsafe { SetTimer(self.hwnd, INPUT_TIMER, 33, None) };
+            }
+            (Err(error), _) | (_, Err(error)) => {
+                self.warn(&format!("cannot show clicks and keys overlay: {error}"));
+            }
+        }
+    }
+
+    fn tick_input_hud(&mut self) {
+        let video = self.mapping();
+        let toolbar_rect = self.toolbar.as_ref().map(|tb| tb.rect);
+        let Some(hud) = self.input_hud.as_mut() else { return };
+        let now = Instant::now();
+        for event in hud.hooks.drain() {
+            match event {
+                RawInput::Click { x, y, button } => {
+                    let on_toolbar = toolbar_rect.is_some_and(|r| {
+                        x >= r.x && x < r.x + r.width as i32 && y >= r.y && y < r.y + r.height as i32
+                    });
+                    if !on_toolbar {
+                        hud.state.push_click(x, y, button, now);
+                    }
+                }
+                RawInput::Key(token) => hud.state.push_key(token, now),
+            }
+        }
+        hud.state.prune(now);
+        if hud.state.is_empty() && !hud.visible {
+            return;
+        }
+        hud.visible = !hud.state.is_empty();
+        let window = hud.window;
+        let on_window = render_input_hud(&hud.state, now, hud.overlay.size(), |x, y| {
+            window.to_window(x, y).map(|(x, y)| FramePoint { x, y })
+        });
+        if let Err(error) = hud.overlay.present(&premultiplied_bgra(&on_window)) {
+            log(&format!("input hud draw failed: {error}"));
+        }
+        let in_video = render_input_hud(&hud.state, now, video.frame(), |x, y| video.to_frame(x, y));
+        let visible = hud.visible;
+        self.controller.update_input_hud(visible.then_some(in_video));
     }
 
     fn open_canvas(&mut self, frame: Frame) {
@@ -618,9 +881,16 @@ impl App {
 
 impl Drop for App {
     fn drop(&mut self) {
-        for id in 1..=Action::ALL.len() as i32 {
-            // SAFETY: unregistering our own hotkeys; failures are harmless.
-            let _ = unsafe { UnregisterHotKey(self.hwnd, id) };
+        self.input_hud = None;
+        self.toolbar = None;
+        // SAFETY: unregistering our own timers and hotkeys; failures are harmless.
+        unsafe {
+            let _ = KillTimer(self.hwnd, TRAIL_TIMER);
+            let _ = KillTimer(self.hwnd, INPUT_TIMER);
+            let _ = KillTimer(self.hwnd, NOTICE_TIMER);
+            for id in 1..=Action::ALL.len() as i32 {
+                let _ = UnregisterHotKey(self.hwnd, id);
+            }
         }
     }
 }
