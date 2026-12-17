@@ -21,6 +21,7 @@ use recorder_library::{
     RecordingId, RecordingPackage, Transcript,
 };
 pub use recorder_transcribe::TranscriptionStep;
+use recorder_transcribe::WhisperEngine;
 
 /// Upper bound on structured input events stored per recording in `events.json`.
 const MAX_RECORDED_EVENTS: usize = 50_000;
@@ -29,6 +30,7 @@ use crate::backend::{BackendError, Frame, RecorderBackend};
 use crate::pixels::crop_bgra;
 use crate::sources::{AudioSettings, Source, audio_plan};
 use crate::status::{STEP_FINALIZE_FAILED, STEP_FINALIZING, StatusState, StatusWriter};
+use crate::transcription::{PreviewReuseDecision, PreviewSummary, evaluate_preview_reuse};
 
 /// The library folder: `library` (`VIDEO_PROMPTING_LIBRARY`) when set, else
 /// `<home>\Videos\VideoPrompting` (`%USERPROFILE%`), as the MCP server does.
@@ -51,6 +53,10 @@ pub struct StartRequest<'a> {
     /// open (and says so in [`Started::notices`]) but never adds any.
     pub audio: Vec<CaptureSource>,
     pub live_transcription: bool,
+    /// Optional shared persistent Whisper engine for live preview so the
+    /// post-Stop final pass can reuse the already-warm server without
+    /// reloading the model.
+    pub live_engine: Option<Arc<WhisperEngine>>,
 }
 
 pub struct Started<S> {
@@ -74,6 +80,16 @@ pub trait Media {
 
     /// PNG of a tightly packed BGRA image.
     fn encode_png(&self, width: u32, height: u32, bgra: &[u8]) -> Result<Vec<u8>, String>;
+}
+
+/// Output of [`MediaSession::stop_with_handoff`], bundling finalization with
+/// the post-audio-stop [`PreviewSummary`] and any deferred cleanup (such as a
+/// cancelled `LiveWhisper` worker) so the UI thread never blocks joining a
+/// preview worker that may be queued behind an overlapping Final pass.
+pub struct StoppedSession {
+    pub finalization: Result<Finalization, String>,
+    pub preview_summary: Option<PreviewSummary>,
+    pub cleanup: Option<Box<dyn Send>>,
 }
 
 /// One running recording: video and audio on one timeline.
@@ -103,8 +119,29 @@ pub trait MediaSession {
     fn closing_notices(&mut self) -> Vec<String> {
         Vec::new()
     }
+    /// Summary of what the live preview observed during this recording, taken
+    /// just before [`Self::stop`] to evaluate lossless preview reuse.
+    fn preview_summary(&mut self) -> Option<PreviewSummary> {
+        None
+    }
+    /// Takes any deferred background cleanup (such as a cancelled `LiveWhisper`
+    /// worker) to be dropped off the UI thread.
+    fn take_cleanup(&mut self) -> Option<Box<dyn Send>> {
+        None
+    }
     /// Stops (also while paused) and finishes every file of the package.
     fn stop(self) -> Result<Finalization, String>;
+    /// Stops the session and hands off post-audio-stop preview summary and
+    /// deferred cleanup without blocking the caller on preview worker joins.
+    fn stop_with_handoff(mut self) -> StoppedSession
+    where
+        Self: Sized,
+    {
+        let preview_summary = self.preview_summary();
+        let cleanup = self.take_cleanup();
+        let finalization = self.stop();
+        StoppedSession { finalization, preview_summary, cleanup }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -112,6 +149,26 @@ pub enum TranscriptOutcome {
     Completed(Transcript),
     Unavailable(String),
     Failed(String),
+}
+
+/// Active session lease returned by [`Transcriber::begin_session`].
+///
+/// Keeps the underlying persistent [`WhisperEngine`] (if any) warm across live
+/// preview and final transcription; dropping the guard releases the lease so
+/// idle servers shut down promptly.
+pub struct TranscriberSession {
+    engine: Option<Arc<WhisperEngine>>,
+    _lease: Box<dyn Send + Sync>,
+}
+
+impl TranscriberSession {
+    pub fn new(engine: Option<Arc<WhisperEngine>>, lease: Box<dyn Send + Sync>) -> Self {
+        Self { engine, _lease: lease }
+    }
+
+    pub fn engine(&self) -> Option<Arc<WhisperEngine>> {
+        self.engine.clone()
+    }
 }
 
 pub trait Transcriber: Send + Sync + 'static {
@@ -132,6 +189,19 @@ pub trait Transcriber: Send + Sync + 'static {
             }
         }
         outcome
+    }
+
+    /// Acquires a session lease for a recording's live preview and/or final
+    /// transcription pass. Test doubles without a persistent engine inherit
+    /// the default `None`.
+    fn begin_session(&self) -> Option<TranscriberSession> {
+        None
+    }
+
+    /// Drains non-fatal operational notices (such as a `whisper-server`
+    /// fallback to `whisper-cli`) without blocking on active inference.
+    fn take_notices(&self) -> Vec<String> {
+        Vec::new()
     }
 }
 
@@ -164,6 +234,8 @@ struct Active<S> {
     package: RecordingPackage,
     session: S,
     events: Vec<InputEvent>,
+    /// Keeps the persistent Whisper engine warm across live preview and Stop.
+    transcription_session: Option<TranscriberSession>,
 }
 
 pub struct LibraryBackend<M: Media> {
@@ -239,7 +311,67 @@ impl<M: Media> LibraryBackend<M> {
         self.active.as_mut().map(|active| &mut active.session).ok_or_else(|| BackendError("not recording".into()))
     }
 
-    fn transcribe_in_background(&mut self, package: RecordingPackage, audio: Vec<AudioSource>) {
+    fn reap_finished_transcriptions(&mut self) {
+        let mut pending = Vec::with_capacity(self.transcriptions.len());
+        for handle in self.transcriptions.drain(..) {
+            if handle.is_finished() {
+                let _ = handle.join();
+            } else {
+                pending.push(handle);
+            }
+        }
+        self.transcriptions = pending;
+    }
+
+    fn drain_transcriber_notices(&self) {
+        for notice in self.transcriber.take_notices() {
+            self.notify(notice);
+        }
+    }
+
+    /// Releases deferred session cleanup (e.g. a cancelled `LiveWhisper` worker
+    /// that might be waiting behind an overlapping Final pass) and its
+    /// `TranscriberSession` off the UI thread when no transcription runs.
+    fn defer_cleanup(
+        &mut self,
+        cleanup: Option<Box<dyn Send>>,
+        transcription_session: Option<TranscriberSession>,
+    ) {
+        if cleanup.is_none() {
+            drop(transcription_session);
+            self.drain_transcriber_notices();
+            return;
+        }
+        self.reap_finished_transcriptions();
+        let (transcriber, notices) = (Arc::clone(&self.transcriber), Arc::clone(&self.notices));
+        let spawned = std::thread::Builder::new().name("transcription-cleanup".into()).spawn(move || {
+            // Join/drop any cancelled live preview worker BEFORE releasing the
+            // engine lease so its Arc<WhisperEngine> is dropped first.
+            drop(cleanup);
+            drop(transcription_session);
+            for notice in transcriber.take_notices() {
+                push(&notices, notice);
+            }
+        });
+        match spawned {
+            Ok(handle) => self.transcriptions.push(handle),
+            Err(_) => {
+                // `cleanup` and `transcription_session` were moved into the closure
+                // and dropped cleanly when spawn failed.
+                self.drain_transcriber_notices();
+            }
+        }
+    }
+
+    fn transcribe_in_background(
+        &mut self,
+        package: RecordingPackage,
+        audio: Vec<AudioSource>,
+        transcription_session: Option<TranscriberSession>,
+        preview_summary: Option<PreviewSummary>,
+        cleanup: Option<Box<dyn Send>>,
+    ) {
+        self.reap_finished_transcriptions();
         let id = package.id();
         let sender = self.processing.clone();
         let (status, status_notices) = (Arc::clone(&self.status), Arc::clone(&self.notices));
@@ -253,6 +385,7 @@ impl<M: Media> LibraryBackend<M> {
         };
         report(ProcessingStage::Finalized);
         if audio.is_empty() {
+            self.defer_cleanup(cleanup, transcription_session);
             report(ProcessingStage::SkippedNoAudio);
             return;
         }
@@ -260,7 +393,21 @@ impl<M: Media> LibraryBackend<M> {
         let (transcriber, notices) = (Arc::clone(&self.transcriber), Arc::clone(&self.notices));
         let report_worker = report.clone();
         let spawned = std::thread::Builder::new().name("transcription".into()).spawn(move || {
-            let terminal = match transcribe_recording(transcriber.as_ref(), &package, &audio, &report_worker) {
+            // Drop any cancelled preview handle off the UI thread first so
+            // LiveWhisper::drop joins here (not on the UI thread) before the
+            // final pass runs and before the engine lease is released.
+            drop(cleanup);
+            // Reuse the recording's warm engine lease when live preview ran, or
+            // acquire one here for live-off recordings so multi-track fallbacks
+            // stay warm and shut down cleanly when this worker exits.
+            let session = transcription_session.or_else(|| transcriber.begin_session());
+            let terminal = match transcribe_recording(
+                transcriber.as_ref(),
+                &package,
+                &audio,
+                preview_summary.as_ref(),
+                &report_worker,
+            ) {
                 TranscriptOutcome::Completed(transcript) => {
                     report_worker(ProcessingStage::SavingTranscript);
                     match library.write_transcript(id, &transcript) {
@@ -273,6 +420,13 @@ impl<M: Media> LibraryBackend<M> {
                 }
                 TranscriptOutcome::Failed(why) => ProcessingStage::Failed(format!("Transcription failed: {why}")),
             };
+            // Release the lease before publishing the terminal stage so any idle
+            // whisper-server is already shut down and reaped by the time callers
+            // observe completion.
+            drop(session);
+            for notice in transcriber.take_notices() {
+                push(&notices, notice);
+            }
             if let ProcessingStage::Unavailable(message) | ProcessingStage::Failed(message) = &terminal {
                 push(&notices, message.clone());
             }
@@ -281,6 +435,7 @@ impl<M: Media> LibraryBackend<M> {
         match spawned {
             Ok(handle) => self.transcriptions.push(handle),
             Err(error) => {
+                self.drain_transcriber_notices();
                 let message = format!("Transcription failed: {error}");
                 self.notify(message.clone());
                 report(ProcessingStage::Failed(message));
@@ -289,12 +444,30 @@ impl<M: Media> LibraryBackend<M> {
     }
 }
 
+impl<M: Media> Drop for LibraryBackend<M> {
+    fn drop(&mut self) {
+        // Stop any active capture/live preview first so its session lease is
+        // released before joining every background transcription/cleanup thread;
+        // guarantees no detached thread, EngineLease, or whisper-server outlives
+        // the backend.
+        self.active = None;
+        self.wait_for_transcriptions();
+    }
+}
+
 fn transcribe_recording(
     transcriber: &dyn Transcriber,
     package: &RecordingPackage,
     audio: &[AudioSource],
+    preview_summary: Option<&PreviewSummary>,
     report: &impl Fn(ProcessingStage),
 ) -> TranscriptOutcome {
+    if let Some(summary) = preview_summary
+        && let PreviewReuseDecision::ReuseTranscript(transcript) =
+            evaluate_preview_reuse(summary, audio)
+    {
+        return TranscriptOutcome::Completed(transcript);
+    }
     let run = |wav: &Path, source| {
         transcriber.transcribe_audio(wav, source, &mut |step| {
             report(ProcessingStage::Transcribing { source, step });
@@ -339,43 +512,64 @@ impl<M: Media> RecorderBackend for LibraryBackend<M> {
         }
         let source = self.source.clone().ok_or_else(|| err("no recording source selected"))?;
         let audio = audio_plan(&source, &self.settings);
+        let live_transcription = std::mem::take(&mut self.live_once);
+        // Acquire a persistent engine lease before capture starts only when live
+        // preview is enabled and audio is planned; otherwise the post-Stop worker
+        // acquires its own lease so VRAM is never held idle during recording.
+        let mut transcription_session = (live_transcription && !audio.is_empty())
+            .then(|| self.transcriber.begin_session())
+            .flatten();
+        let live_engine = transcription_session.as_ref().and_then(TranscriberSession::engine);
         let library = &self.library;
         let mut package = None;
+        let mut recorded_any_audio = false;
         let mut create = |recorded: &[AudioSource]| {
+            recorded_any_audio = !recorded.is_empty();
             let new = NewRecording { title: source.title(), source: source.description(), audio: recorded.to_vec() };
             let created = library.create_recording(new).map_err(|error| error.to_string())?;
             package = Some(created.clone());
             Ok(created)
         };
-        let started = match self.media.start(StartRequest { source: &source, audio, live_transcription: std::mem::take(&mut self.live_once) }, &mut create) {
+        let started = match self.media.start(
+            StartRequest { source: &source, audio, live_transcription, live_engine },
+            &mut create,
+        ) {
             Ok(started) => started,
             Err(error) => {
+                drop(transcription_session);
+                self.drain_transcriber_notices();
                 if let Some(orphan) = package {
                     let _ = std::fs::remove_dir_all(orphan.directory());
                 }
                 return Err(err(format!("cannot start recording: {error}")));
             }
         };
+        if !recorded_any_audio {
+            transcription_session = None;
+            self.drain_transcriber_notices();
+        }
         let package = package.ok_or_else(|| err("cannot start recording: no package was created"))?;
         for notice in started.notices {
             self.notify(notice);
         }
         let failure = self.status.recording(package.id());
         self.report_status_failure(failure);
-        self.active = Some(Active { package, session: started.session, events: Vec::new() });
+        self.active = Some(Active { package, session: started.session, events: Vec::new(), transcription_session });
         Ok(())
     }
 
     /// Ends the recording whatever happens: a session that fails to stop or
     /// finalize is reported as a notice, and the shell returns to idle.
     fn stop(&mut self) -> Result<(), BackendError> {
-        let Active { package, mut session, events } = self.active.take().ok_or_else(|| err("not recording"))?;
+        let Active { package, mut session, events, transcription_session } =
+            self.active.take().ok_or_else(|| err("not recording"))?;
         let failure = self.status.step(package.id(), StatusState::Processing, STEP_FINALIZING);
         self.report_status_failure(failure);
         for notice in session.take_notices().into_iter().chain(session.closing_notices()) {
             self.notify(notice);
         }
-        let stopped = session.stop();
+        let StoppedSession { finalization: stopped, preview_summary, cleanup } =
+            session.stop_with_handoff();
         if stopped.is_ok()
             && !events.is_empty()
             && let Err(error) = self.library.write_events(package.id(), &InputLog { events })
@@ -385,8 +579,17 @@ impl<M: Media> RecorderBackend for LibraryBackend<M> {
         let finalized = stopped
             .and_then(|report| self.library.finalize(package.id(), report).map_err(|error| error.to_string()));
         match finalized {
-            Ok(metadata) => self.transcribe_in_background(package, metadata.audio),
+            Ok(metadata) => {
+                self.transcribe_in_background(
+                    package,
+                    metadata.audio,
+                    transcription_session,
+                    preview_summary,
+                    cleanup,
+                )
+            }
             Err(error) => {
+                self.defer_cleanup(cleanup, transcription_session);
                 self.notify(format!("Recording could not be finalized: {error}"));
                 let failure = self.status.step(package.id(), StatusState::Failed, STEP_FINALIZE_FAILED);
                 self.report_status_failure(failure);

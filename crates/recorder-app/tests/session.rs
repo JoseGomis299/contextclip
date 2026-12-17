@@ -15,6 +15,7 @@ use recorder_app::session::{
     Transcriber, TranscriptionStep,
 };
 use recorder_app::sources::{AudioSettings, ScreenRect, Source, SourceKind};
+use recorder_app::transcription::{PreviewSummary, WhisperTranscriber};
 use recorder_audio::CaptureSource;
 use recorder_interaction::{ComposedFrame, PixelRect, RegionCapture, RgbaLayer, Size};
 use recorder_library::{
@@ -38,6 +39,8 @@ struct Script {
     closing_notice: Option<String>,
     /// Overrides the live preview's caption while it runs (shared with the test).
     caption: Rc<RefCell<Option<String>>>,
+    /// Optional preview summary returned by `FakeSession::preview_summary`.
+    preview_summary: Option<PreviewSummary>,
 }
 
 struct FakeMedia {
@@ -120,6 +123,9 @@ impl MediaSession for FakeSession {
     }
     fn closing_notices(&mut self) -> Vec<String> {
         self.script.closing_notice.take().into_iter().collect()
+    }
+    fn preview_summary(&mut self) -> Option<PreviewSummary> {
+        self.script.preview_summary.take()
     }
     fn stop(self) -> Result<Finalization, String> {
         self.calls.borrow_mut().push("stop".into());
@@ -792,4 +798,776 @@ fn recorded_input_events_are_saved_on_finalize_and_omitted_when_empty() {
     rig2.backend.wait_for_transcriptions();
     let id2 = rig2.library.latest().unwrap().unwrap().id;
     assert_eq!(rig2.library.events(id2).unwrap(), None);
+}
+
+const SESSION_FAKE_SERVER_SRC: &str = r##"
+use std::collections::HashMap;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::thread;
+use std::time::Duration;
+
+fn append_line(path: &PathBuf, line: &str) {
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+fn read_http_request(stream: &mut std::net::TcpStream) -> Option<(String, String, HashMap<String, String>, Vec<u8>)> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        let n = stream.read(&mut chunk).ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+    };
+    let header_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
+    let mut lines = header_str.lines();
+    let req_line = lines.next()?;
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next()?.to_string();
+    let path = parts.next()?.to_string();
+    let mut headers = HashMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+    let content_len: usize = headers
+        .get("content-length")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let mut body = buf[header_end..].to_vec();
+    while body.len() < content_len {
+        let n = stream.read(&mut chunk).ok()?;
+        if n == 0 {
+            break;
+        }
+        body.extend_from_slice(&chunk[..n]);
+    }
+    body.truncate(content_len);
+    Some((method, path, headers, body))
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    let first = needle[0];
+    let mut i = 0;
+    let end = haystack.len() - needle.len();
+    while i <= end {
+        if haystack[i] == first && &haystack[i..i + needle.len()] == needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_multipart(content_type: &str, body: &[u8]) -> (HashMap<String, String>, Vec<u8>) {
+    let mut fields = HashMap::new();
+    let mut file_bytes = Vec::new();
+    let boundary = match content_type.split("boundary=").nth(1) {
+        Some(b) => b.trim().trim_matches('"').to_string(),
+        None => return (fields, file_bytes),
+    };
+    let delim = format!("--{boundary}").into_bytes();
+    let mut pos = 0;
+    while let Some(rel) = find_subslice(&body[pos..], &delim) {
+        let start = pos + rel + delim.len();
+        if body[start..].starts_with(b"--") {
+            break;
+        }
+        let part_start = if body[start..].starts_with(b"\r\n") { start + 2 } else { start };
+        let next = match find_subslice(&body[part_start..], &delim) {
+            Some(p) => part_start + p,
+            None => body.len(),
+        };
+        let mut part = &body[part_start..next];
+        if part.ends_with(b"\r\n") {
+            part = &part[..part.len() - 2];
+        }
+        if let Some(hdr_end) = find_subslice(part, b"\r\n\r\n") {
+            let hdr = String::from_utf8_lossy(&part[..hdr_end]);
+            let val = &part[hdr_end + 4..];
+            if let Some(name_part) = hdr.split("name=\"").nth(1) {
+                if let Some(name) = name_part.split('"').next() {
+                    if name == "file" {
+                        file_bytes = val.to_vec();
+                    } else {
+                        fields.insert(name.to_string(), String::from_utf8_lossy(val).to_string());
+                    }
+                }
+            }
+        }
+        pos = next;
+    }
+    (fields, file_bytes)
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let mut host = "127.0.0.1".to_string();
+    let mut port: u16 = 8080;
+    let mut inference_path = "/inference".to_string();
+    let mut model_path = PathBuf::new();
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--host" if i + 1 < args.len() => { host = args[i + 1].clone(); i += 2; }
+            "--port" if i + 1 < args.len() => { port = args[i + 1].parse().unwrap_or(8080); i += 2; }
+            "--inference-path" if i + 1 < args.len() => { inference_path = args[i + 1].clone(); i += 2; }
+            "-m" if i + 1 < args.len() => { model_path = PathBuf::from(&args[i + 1]); i += 2; }
+            _ => { i += 1; }
+        }
+    }
+    let dir = model_path.parent().map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+    let mut mode = String::from("heartbeat");
+    let mut gate_req: usize = 0;
+    if let Ok(cfg) = fs::read_to_string(&model_path) {
+        for line in cfg.lines() {
+            if let Some(m) = line.strip_prefix("mode=") {
+                mode = m.trim().to_string();
+            } else if let Some(g) = line.strip_prefix("gate_req=") {
+                gate_req = g.trim().parse().unwrap_or(0);
+            }
+        }
+    }
+    append_line(&dir.join("server-spawns.log"), &args[1..].join(" "));
+
+    if mode == "exit_on_start" {
+        eprintln!("simulated server start failure");
+        std::process::exit(42);
+    }
+
+    let listener = TcpListener::bind(format!("{host}:{port}")).expect("bind failed");
+    let alive_path = dir.join("server-alive.log");
+    thread::spawn(move || loop {
+        append_line(&alive_path, "x");
+        thread::sleep(Duration::from_millis(20));
+    });
+
+    let mut req_count: usize = 0;
+    for incoming in listener.incoming() {
+        let Ok(mut stream) = incoming else { continue };
+        let Some((method, path, headers, body)) = read_http_request(&mut stream) else { continue };
+        if method == "GET" && path == "/health" {
+            let resp = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"status\":\"ok\"}";
+            let _ = stream.write_all(resp);
+            continue;
+        }
+        if method == "POST" && path == inference_path {
+            req_count += 1;
+            let ct = headers.get("content-type").cloned().unwrap_or_default();
+            let (fields, _wav) = parse_multipart(&ct, &body);
+            let mut summary: Vec<String> = fields.iter().map(|(k, v)| format!("{k}={v}")).collect();
+            summary.sort();
+            append_line(
+                &dir.join("server-requests.log"),
+                &format!("req={req_count} {}", summary.join(" ")),
+            );
+            if gate_req != 0 && req_count == gate_req {
+                let _ = fs::write(dir.join("gate-entered.flag"), b"1");
+                while !dir.join("gate-release.flag").exists() {
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+            let payload = format!(
+                r#"{{"task":"transcribe","language":"auto","detected_language":"es","duration":1.5,"text":"server req {req_count}","segments":[{{"id":0,"start":0.25,"end":1.25,"text":" server req {req_count} "}}]}}"#
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                payload.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            continue;
+        }
+        let resp = b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found";
+        let _ = stream.write_all(resp);
+    }
+}
+"##;
+
+fn compiled_session_fake_server() -> &'static Path {
+    use std::path::PathBuf;
+    use std::process::Command;
+    use std::sync::OnceLock;
+    use recorder_transcribe::SERVER_FILE_NAME;
+
+    static BIN: OnceLock<PathBuf> = OnceLock::new();
+    BIN.get_or_init(|| {
+        let tmp = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let src = tmp.join("session_fake_whisper_server.rs");
+        let bin = tmp.join(format!("session_fake_{SERVER_FILE_NAME}"));
+        let up_to_date = bin.is_file()
+            && std::fs::read_to_string(&src).ok().as_deref() == Some(SESSION_FAKE_SERVER_SRC);
+        if !up_to_date {
+            std::fs::write(&src, SESSION_FAKE_SERVER_SRC).unwrap();
+            let rustc = Path::new(env!("CARGO"))
+                .with_file_name(if cfg!(windows) { "rustc.exe" } else { "rustc" });
+            let out = Command::new(&rustc)
+                .args(["--edition", "2021", "-C", "opt-level=0", "-o"])
+                .arg(&bin)
+                .arg(&src)
+                .output()
+                .unwrap_or_else(|e| panic!("failed to invoke {rustc:?}: {e}"));
+            assert!(
+                out.status.success(),
+                "compiling session fake server failed:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        bin
+    })
+}
+
+fn write_session_fake_cli(dir: &Path) -> std::path::PathBuf {
+    let here = dir.display().to_string();
+    let (name, body) = if cfg!(windows) {
+        (
+            "whisper-cli.cmd",
+            format!(
+                "@echo off\r\nset \"OUT=%~7\"\r\n>> \"{here}\\cli-calls.log\" echo called\r\n\
+                 > \"%OUT%.json\" echo {{\"result\":{{\"language\":\"es\"}},\"transcription\":[{{\"offsets\":{{\"from\":100,\"to\":900}},\"text\":\" cli fallback \"}}]}}\r\nexit /b 0\r\n"
+            ),
+        )
+    } else {
+        (
+            "whisper-cli",
+            format!(
+                "#!/bin/sh\necho called >> \"{here}/cli-calls.log\"\n\
+                 printf '%s' '{{\"result\":{{\"language\":\"es\"}},\"transcription\":[{{\"offsets\":{{\"from\":100,\"to\":900}},\"text\":\" cli fallback \"}}]}}' > \"$7.json\"\n"
+            ),
+        )
+    };
+    let cli = dir.join(name);
+    std::fs::write(&cli, body).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    cli
+}
+
+/// Media double that wires `request.live_engine` into a real `LiveWhisper`
+/// preview worker, pushes one 4-second PCM window per recording, and writes a
+/// real narration WAV on `stop()`.
+#[derive(Default)]
+struct LivePreviewMedia {
+    fail_start: bool,
+    fail_stop: bool,
+    recorded_empty: bool,
+}
+
+struct LivePreviewSession {
+    package: RecordingPackage,
+    live: Option<recorder_transcribe::LiveWhisper>,
+    caption: Option<String>,
+    fail_stop: bool,
+}
+
+impl Media for LivePreviewMedia {
+    type Session = LivePreviewSession;
+
+    fn start(
+        &mut self,
+        request: StartRequest<'_>,
+        create: &mut dyn FnMut(&[AudioSource]) -> Result<RecordingPackage, String>,
+    ) -> Result<Started<LivePreviewSession>, String> {
+        if self.fail_start {
+            return Err("simulated start failure".into());
+        }
+        let recorded: &[AudioSource] = if self.recorded_empty { &[] } else { &[AudioSource::Microphone] };
+        let package = create(recorded)?;
+        let live = if request.live_transcription && !recorded.is_empty() {
+            let engine = request.live_engine.expect("shared persistent engine must be passed to media");
+            let live = recorder_transcribe::LiveWhisper::start_with_engine(engine, AudioSource::Microphone)
+                .map_err(|e| e.to_string())?;
+            let pcm = vec![0.25f32; 16_000 * 4];
+            assert!(live.try_push(&pcm, 16_000, 1, Duration::ZERO));
+            Some(live)
+        } else {
+            None
+        };
+        Ok(Started {
+            session: LivePreviewSession { package, live, caption: None, fail_stop: self.fail_stop },
+            notices: Vec::new(),
+        })
+    }
+
+    fn encode_png(&self, _width: u32, _height: u32, _bgra: &[u8]) -> Result<Vec<u8>, String> {
+        Ok(Vec::new())
+    }
+}
+
+impl MediaSession for LivePreviewSession {
+    fn pause(&mut self) -> Result<(), String> { Ok(()) }
+    fn resume(&mut self) -> Result<(), String> { Ok(()) }
+    fn freeze(&mut self) -> Result<(), String> { Ok(()) }
+    fn unfreeze(&mut self) {}
+    fn set_overlay(&mut self, _overlay: Option<RgbaLayer>) {}
+    fn latest_frame(&mut self) -> Option<Frame> { None }
+    fn frame_size(&self) -> Size { Size::new(4, 2).unwrap() }
+    fn live_caption(&mut self) -> Option<String> {
+        if let Some(live) = &self.live
+            && let Some(recorder_transcribe::LiveUpdate::Transcript(t)) = live.try_update()
+        {
+            self.caption = Some(t.segments.into_iter().map(|s| s.text).collect::<Vec<_>>().join(" "));
+        }
+        self.caption.clone()
+    }
+    fn preview_summary(&mut self) -> Option<PreviewSummary> {
+        self.live.as_ref().map(|_| PreviewSummary {
+            profile: recorder_transcribe::EngineProfile::Preview,
+            source: AudioSource::Microphone,
+            window_count: 1,
+            decoded_frames: 64_000,
+            total_frames: 64_000,
+            dropped_packets: 0,
+            discontinuities: 0,
+            interrupted: false,
+            transcript: Some(transcript()),
+        })
+    }
+    fn take_cleanup(&mut self) -> Option<Box<dyn Send>> {
+        // Mirrors WindowsMedia::LiveSession: cancel immediately on the UI thread
+        // and hand off the LiveWhisper join to the background thread.
+        let live = self.live.take()?;
+        live.cancel();
+        Some(Box::new(live))
+    }
+    fn stop(mut self) -> Result<Finalization, String> {
+        drop(self.live.take());
+        if self.fail_stop {
+            return Err("simulated stop failure".into());
+        }
+        std::fs::write(self.package.video(), b"mp4").unwrap();
+        let mut wav = recorder_audio::WavWriter::create(
+            self.package.narration(),
+            16_000,
+            1,
+            recorder_audio::WavSampleFormat::Pcm16,
+        ).unwrap();
+        wav.write_chunk(&recorder_audio::AudioChunk {
+            source: recorder_audio::AudioSource::Microphone,
+            sample_rate: 16_000,
+            channels: 1,
+            samples: vec![0.2; 16_000],
+            media_time: Duration::ZERO,
+        }).unwrap();
+        wav.finalize().unwrap();
+        Ok(Finalization {
+            duration: Duration::from_secs(4),
+            encoder: "fake".into(),
+            frames_written: 120,
+            frames_dropped: 0,
+        })
+    }
+}
+
+fn wait_until(why: &str, mut cond: impl FnMut() -> bool) {
+    let start = std::time::Instant::now();
+    while !cond() {
+        assert!(start.elapsed() < Duration::from_secs(10), "{why}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn live_preview_and_final_pass_share_one_persistent_server_and_reap_on_idle() {
+    use recorder_transcribe::{SERVER_FILE_NAME, WhisperConfig};
+
+    let dir = tempfile::tempdir().unwrap();
+    let cli = write_session_fake_cli(dir.path());
+    std::fs::copy(compiled_session_fake_server(), dir.path().join(SERVER_FILE_NAME)).unwrap();
+    let model = dir.path().join("ggml-tiny-q5_1.bin");
+    std::fs::write(&model, "mode=heartbeat\n").unwrap();
+    let mut cfg = WhisperConfig::new(cli, model);
+    cfg.timeout = Duration::from_secs(5);
+
+    let library = Library::open(dir.path().join("library")).unwrap();
+    let transcriber = Arc::new(WhisperTranscriber::with_config(cfg));
+    let mut backend = LibraryBackend::new(library.clone(), LivePreviewMedia::default(), Arc::clone(&transcriber) as _);
+
+    backend.select_source_for_setup(window(), true).unwrap();
+    backend.start().unwrap();
+    assert!(transcriber.has_active_engine());
+
+    // Wait for the live preview window to complete on the shared server.
+    let mut caption = None;
+    wait_until("live preview caption never arrived", || {
+        caption = backend.live_caption();
+        caption.is_some()
+    });
+    assert_eq!(caption.as_deref(), Some("server req 1"));
+
+    // Stop finalizes the recording and reuses the SAME warm server for Final.
+    backend.stop().unwrap();
+    backend.wait_for_transcriptions();
+
+    let latest = library.latest().unwrap().unwrap();
+    let saved = library.transcript(latest.id).unwrap().expect("final transcript saved");
+    assert_eq!(saved.segments[0].text, "server req 2", "degraded preview text must never replace Final");
+    assert!(backend.take_notices().is_empty());
+
+    // Exactly ONE server spawn served both Preview and Final profiles.
+    let spawns = std::fs::read_to_string(dir.path().join("server-spawns.log")).unwrap();
+    assert_eq!(spawns.lines().count(), 1, "expected 1 server spawn: {spawns}");
+    let reqs = std::fs::read_to_string(dir.path().join("server-requests.log")).unwrap();
+    let req_lines: Vec<_> = reqs.lines().collect();
+    assert_eq!(req_lines.len(), 2, "{req_lines:?}");
+    assert!(req_lines[0].contains("beam_size=1") && req_lines[0].contains("audio_ctx=256"), "{}", req_lines[0]);
+    assert!(req_lines[1].contains("beam_size=5") && req_lines[1].contains("audio_ctx=0"), "{}", req_lines[1]);
+
+    // Idle server was shut down and reaped cleanly.
+    assert!(!transcriber.has_active_engine());
+    assert_eq!(transcriber.active_leases(), 0);
+    let alive = dir.path().join("server-alive.log");
+    let len_after = std::fs::metadata(&alive).unwrap().len();
+    std::thread::sleep(Duration::from_millis(250));
+    assert_eq!(std::fs::metadata(&alive).unwrap().len(), len_after);
+}
+
+#[test]
+fn overlapping_recordings_keep_persistent_server_alive_until_both_finish() {
+    use recorder_transcribe::{SERVER_FILE_NAME, WhisperConfig};
+
+    let dir = tempfile::tempdir().unwrap();
+    let cli = write_session_fake_cli(dir.path());
+    std::fs::copy(compiled_session_fake_server(), dir.path().join(SERVER_FILE_NAME)).unwrap();
+    let model = dir.path().join("ggml-tiny-q5_1.bin");
+    // Gate request 2 (Recording 1's Final pass) so Recording 2 deterministically
+    // overlaps while Recording 1 is still transcribing.
+    std::fs::write(&model, "mode=heartbeat\ngate_req=2\n").unwrap();
+    let mut cfg = WhisperConfig::new(cli, model);
+    cfg.timeout = Duration::from_secs(5);
+
+    let library = Library::open(dir.path().join("library")).unwrap();
+    let transcriber = Arc::new(WhisperTranscriber::with_config(cfg));
+    let mut backend = LibraryBackend::new(library.clone(), LivePreviewMedia::default(), Arc::clone(&transcriber) as _);
+
+    // Recording 1 starts with live preview and completes preview req 1.
+    backend.select_source_for_setup(window(), true).unwrap();
+    backend.start().unwrap();
+    wait_until("rec 1 preview", || backend.live_caption().is_some());
+    backend.stop().unwrap();
+    let rec1_id = library.latest().unwrap().unwrap().id;
+
+    // Wait until Recording 1's Final pass (req 2) is actively executing on the server.
+    wait_until("rec 1 final did not enter gate", || dir.path().join("gate-entered.flag").exists());
+    let leases_during_rec1 = transcriber.active_leases();
+    assert!(leases_during_rec1 >= 1, "expected active lease during rec 1 final: {leases_during_rec1}");
+
+    // Recording 2 starts BEFORE Recording 1's transcription finishes!
+    backend.select_source_for_setup(window(), true).unwrap();
+    backend.start().unwrap();
+    assert_eq!(transcriber.active_leases(), leases_during_rec1 + 1);
+
+    // Release Recording 1's Final pass; once Recording 1 finishes and drops its
+    // leases, exactly Recording 2's lease remains and the server MUST stay alive!
+    std::fs::write(dir.path().join("gate-release.flag"), b"1").unwrap();
+    wait_until("rec 1 leases released while rec 2 holds 1", || {
+        library.transcript(rec1_id).unwrap().is_some() && transcriber.active_leases() == 1
+    });
+    assert!(transcriber.has_active_engine(), "server must not shut down while Recording 2 is active");
+
+    // Recording 2 completes preview req 3 and final req 4 on the SAME server.
+    wait_until("rec 2 preview", || backend.live_caption().as_deref() == Some("server req 3"));
+    backend.stop().unwrap();
+    let rec2_id = library.latest().unwrap().unwrap().id;
+    backend.wait_for_transcriptions();
+
+    assert_eq!(library.transcript(rec1_id).unwrap().unwrap().segments[0].text, "server req 2");
+    assert_eq!(library.transcript(rec2_id).unwrap().unwrap().segments[0].text, "server req 4");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("server-spawns.log")).unwrap().lines().count(),
+        1,
+        "overlapping recordings must share one persistent server without restart"
+    );
+    assert!(!transcriber.has_active_engine());
+    assert_eq!(transcriber.active_leases(), 0);
+    let alive = dir.path().join("server-alive.log");
+    let len_after = std::fs::metadata(&alive).unwrap().len();
+    std::thread::sleep(Duration::from_millis(250));
+    assert_eq!(std::fs::metadata(&alive).unwrap().len(), len_after);
+}
+
+#[test]
+fn server_fallback_in_session_surfaces_notice_without_failing_recording() {
+    use recorder_transcribe::{SERVER_FILE_NAME, WhisperConfig};
+
+    let dir = tempfile::tempdir().unwrap();
+    let cli = write_session_fake_cli(dir.path());
+    std::fs::copy(compiled_session_fake_server(), dir.path().join(SERVER_FILE_NAME)).unwrap();
+    let model = dir.path().join("ggml-tiny-q5_1.bin");
+    std::fs::write(&model, "mode=exit_on_start\n").unwrap();
+    let mut cfg = WhisperConfig::new(cli, model);
+    cfg.timeout = Duration::from_secs(5);
+
+    let library = Library::open(dir.path().join("library")).unwrap();
+    let transcriber = Arc::new(WhisperTranscriber::with_config(cfg));
+    let mut backend = LibraryBackend::new(library.clone(), LivePreviewMedia::default(), Arc::clone(&transcriber) as _);
+
+    backend.select_source(window()).unwrap();
+    backend.start().unwrap();
+    backend.stop().unwrap();
+    backend.wait_for_transcriptions();
+
+    let latest = library.latest().unwrap().unwrap();
+    assert_eq!(latest.state, RecordingState::Finalized);
+    assert_eq!(library.transcript(latest.id).unwrap().unwrap().segments[0].text, "cli fallback");
+    let notices = backend.take_notices();
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(notices[0].contains("whisper-server") && notices[0].contains("whisper-cli"), "{notices:?}");
+}
+
+#[test]
+fn session_lossless_reuse_gate_never_skips_final_for_degraded_or_multitrack_and_reuses_only_proven_lossless() {
+    use recorder_transcribe::EngineProfile;
+
+    let preview_transcript = Transcript {
+        language: Some("es".into()),
+        segments: vec![TranscriptSegment {
+            start_ms: 0,
+            end_ms: 1_000,
+            source: AudioSource::Microphone,
+            text: "from preview".into(),
+        }],
+    };
+    let final_transcript = transcript(); // "hola"
+    let base_summary = PreviewSummary {
+        profile: EngineProfile::Final,
+        source: AudioSource::Microphone,
+        window_count: 1,
+        decoded_frames: 48_000,
+        total_frames: 48_000,
+        dropped_packets: 0,
+        discontinuities: 0,
+        interrupted: false,
+        transcript: Some(preview_transcript.clone()),
+    };
+
+    // Non-lossless cases MUST run the final transcriber.
+    let rejected_cases: Vec<(&str, Vec<AudioSource>, PreviewSummary)> = vec![
+        ("degraded preview profile", vec![AudioSource::Microphone], PreviewSummary { profile: EngineProfile::Preview, ..base_summary.clone() }),
+        ("multi-track recording", vec![AudioSource::Microphone, AudioSource::Application], base_summary.clone()),
+        ("paused discontinuity", vec![AudioSource::Microphone], PreviewSummary { discontinuities: 1, ..base_summary.clone() }),
+        ("encoder overrun interruption", vec![AudioSource::Microphone], PreviewSummary { interrupted: true, ..base_summary.clone() }),
+        ("dropped preview packet", vec![AudioSource::Microphone], PreviewSummary { dropped_packets: 1, ..base_summary.clone() }),
+    ];
+    for (label, recorded, summary) in rejected_cases {
+        let mut rig = rig(
+            Script { recorded, narration: true, preview_summary: Some(summary), ..Script::default() },
+            TranscriptOutcome::Completed(final_transcript.clone()),
+        );
+        rig.backend.start().unwrap();
+        rig.backend.stop().unwrap();
+        rig.backend.wait_for_transcriptions();
+        let id = rig.library.latest().unwrap().unwrap().id;
+        assert_eq!(*rig.transcriber.seen.lock().unwrap(), ["narration.wav"], "{label} must run Final");
+        assert_eq!(rig.library.transcript(id).unwrap(), Some(final_transcript.clone()), "{label}");
+    }
+
+    // Provably lossless single-track full-coverage Final match reuses directly.
+    let mut rig = rig(
+        Script { recorded: vec![AudioSource::Microphone], narration: true, preview_summary: Some(base_summary), ..Script::default() },
+        TranscriptOutcome::Completed(final_transcript),
+    );
+    rig.backend.start().unwrap();
+    rig.backend.stop().unwrap();
+    rig.backend.wait_for_transcriptions();
+    let id = rig.library.latest().unwrap().unwrap().id;
+    assert!(rig.transcriber.seen.lock().unwrap().is_empty(), "provably lossless match skips redundant Final");
+    assert_eq!(rig.library.transcript(id).unwrap(), Some(preview_transcript));
+}
+
+fn setup_session_server_dir(model_cfg: &str) -> (tempfile::TempDir, recorder_transcribe::WhisperConfig) {
+    use recorder_transcribe::{SERVER_FILE_NAME, WhisperConfig};
+    let dir = tempfile::tempdir().unwrap();
+    let cli = write_session_fake_cli(dir.path());
+    std::fs::copy(compiled_session_fake_server(), dir.path().join(SERVER_FILE_NAME)).unwrap();
+    let model = dir.path().join("ggml-tiny-q5_1.bin");
+    std::fs::write(&model, model_cfg).unwrap();
+    let mut cfg = WhisperConfig::new(cli, model);
+    cfg.timeout = Duration::from_secs(5);
+    (dir, cfg)
+}
+
+fn assert_server_halted(dir: &Path) {
+    let alive = dir.join("server-alive.log");
+    let len_after = std::fs::metadata(&alive).unwrap().len();
+    std::thread::sleep(Duration::from_millis(250));
+    assert_eq!(
+        std::fs::metadata(&alive).unwrap().len(),
+        len_after,
+        "whisper-server kept running after cleanup"
+    );
+}
+
+#[test]
+fn dropping_backend_while_recording_or_transcribing_joins_threads_and_reaps_server() {
+    // 1. Drop while actively recording with a live preview warm server.
+    {
+        let (dir, cfg) = setup_session_server_dir("mode=heartbeat\n");
+        let library = Library::open(dir.path().join("library")).unwrap();
+        let transcriber = Arc::new(WhisperTranscriber::with_config(cfg));
+        let mut backend = LibraryBackend::new(library, LivePreviewMedia::default(), Arc::clone(&transcriber) as _);
+        backend.select_source_for_setup(window(), true).unwrap();
+        backend.start().unwrap();
+        wait_until("live preview warm", || backend.live_caption().is_some());
+        assert!(transcriber.has_active_engine());
+
+        drop(backend);
+
+        assert_eq!(transcriber.active_leases(), 0, "Drop while recording must release all leases");
+        assert!(!transcriber.has_active_engine(), "Drop while recording must clear engine");
+        assert_server_halted(dir.path());
+    }
+
+    // 2. Drop while a gated background Final transcription is actively in flight.
+    {
+        let (dir, cfg) = setup_session_server_dir("mode=heartbeat\ngate_req=2\n");
+        let library = Library::open(dir.path().join("library")).unwrap();
+        let transcriber = Arc::new(WhisperTranscriber::with_config(cfg));
+        let mut backend = LibraryBackend::new(library.clone(), LivePreviewMedia::default(), Arc::clone(&transcriber) as _);
+        backend.select_source_for_setup(window(), true).unwrap();
+        backend.start().unwrap();
+        wait_until("live preview warm", || backend.live_caption().is_some());
+        backend.stop().unwrap();
+        let id = library.latest().unwrap().unwrap().id;
+        wait_until("final pass entered gate", || dir.path().join("gate-entered.flag").exists());
+
+        // Release the gate from another thread while `drop(backend)` is blocked joining.
+        let release_path = dir.path().join("gate-release.flag");
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            std::fs::write(release_path, b"1").unwrap();
+        });
+        let drop_start = std::time::Instant::now();
+        drop(backend);
+        let drop_elapsed = drop_start.elapsed();
+        releaser.join().unwrap();
+
+        assert!(
+            drop_elapsed >= Duration::from_millis(100),
+            "Drop must join in-flight transcription thread instead of detaching (elapsed={drop_elapsed:?})"
+        );
+        assert_eq!(library.transcript(id).unwrap().unwrap().segments[0].text, "server req 2");
+        assert_eq!(transcriber.active_leases(), 0);
+        assert!(!transcriber.has_active_engine());
+        assert_server_halted(dir.path());
+    }
+}
+
+#[test]
+fn early_exit_paths_release_engine_lease_and_reap_server() {
+    // 1. media.start() failure cleans up the acquired lease immediately.
+    {
+        let (dir, cfg) = setup_session_server_dir("mode=heartbeat\n");
+        let library = Library::open(dir.path().join("library")).unwrap();
+        let transcriber = Arc::new(WhisperTranscriber::with_config(cfg));
+        let mut backend = LibraryBackend::new(
+            library,
+            LivePreviewMedia { fail_start: true, ..LivePreviewMedia::default() },
+            Arc::clone(&transcriber) as _,
+        );
+        backend.select_source_for_setup(window(), true).unwrap();
+        assert!(backend.start().is_err());
+        assert_eq!(transcriber.active_leases(), 0);
+        assert!(!transcriber.has_active_engine());
+    }
+
+    // 2. stop()/finalize failure after live preview warmed the server reaps it cleanly.
+    {
+        let (dir, cfg) = setup_session_server_dir("mode=heartbeat\n");
+        let library = Library::open(dir.path().join("library")).unwrap();
+        let transcriber = Arc::new(WhisperTranscriber::with_config(cfg));
+        let mut backend = LibraryBackend::new(
+            library,
+            LivePreviewMedia { fail_stop: true, ..LivePreviewMedia::default() },
+            Arc::clone(&transcriber) as _,
+        );
+        backend.select_source_for_setup(window(), true).unwrap();
+        backend.start().unwrap();
+        wait_until("live preview warm", || backend.live_caption().is_some());
+        backend.stop().unwrap();
+        backend.wait_for_transcriptions();
+        assert_eq!(transcriber.active_leases(), 0);
+        assert!(!transcriber.has_active_engine());
+        assert_server_halted(dir.path());
+    }
+
+    // 3. SkippedNoAudio (no audio source opened) releases the lease immediately.
+    {
+        let (dir, cfg) = setup_session_server_dir("mode=heartbeat\n");
+        let library = Library::open(dir.path().join("library")).unwrap();
+        let transcriber = Arc::new(WhisperTranscriber::with_config(cfg));
+        let mut backend = LibraryBackend::new(
+            library,
+            LivePreviewMedia { recorded_empty: true, ..LivePreviewMedia::default() },
+            Arc::clone(&transcriber) as _,
+        );
+        backend.select_source_for_setup(window(), true).unwrap();
+        backend.start().unwrap();
+        assert_eq!(transcriber.active_leases(), 0);
+        assert!(!transcriber.has_active_engine());
+        backend.stop().unwrap();
+        backend.wait_for_transcriptions();
+        assert_eq!(transcriber.active_leases(), 0);
+        assert!(!transcriber.has_active_engine());
+    }
+}
+
+#[test]
+fn stopping_second_recording_does_not_block_ui_behind_overlapping_final_pass() {
+    let (dir, cfg) = setup_session_server_dir("mode=heartbeat\ngate_req=2\n");
+    let library = Library::open(dir.path().join("library")).unwrap();
+    let transcriber = Arc::new(WhisperTranscriber::with_config(cfg));
+    let mut backend = LibraryBackend::new(library.clone(), LivePreviewMedia::default(), Arc::clone(&transcriber) as _);
+
+    // Recording 1 warms the server with preview req 1, stops, and blocks in Final pass (req 2).
+    backend.select_source_for_setup(window(), true).unwrap();
+    backend.start().unwrap();
+    wait_until("rec 1 preview", || backend.live_caption().is_some());
+    backend.stop().unwrap();
+    let rec1_id = library.latest().unwrap().unwrap().id;
+    wait_until("rec 1 final entered gate", || dir.path().join("gate-entered.flag").exists());
+
+    // Recording 2 starts with live preview ON and queues a 4 s window whose worker
+    // blocks on the shared WhisperEngine's mutex behind Recording 1's Final pass.
+    backend.select_source_for_setup(window(), true).unwrap();
+    backend.start().unwrap();
+    // Give Recording 2's preview worker a moment to pick up the window and block on engine.state.
+    std::thread::sleep(Duration::from_millis(120));
+
+    // Stopping Recording 2 on the UI thread MUST return promptly WITHOUT blocking
+    // behind Recording 1's gated Final pass!
+    let stop_start = std::time::Instant::now();
+    backend.stop().unwrap();
+    let stop_elapsed = stop_start.elapsed();
+    assert!(
+        stop_elapsed < Duration::from_millis(500),
+        "Recording 2 stop() blocked UI thread behind Recording 1's Final pass ({stop_elapsed:?})"
+    );
+    let rec2_id = library.latest().unwrap().unwrap().id;
+    assert_ne!(rec1_id, rec2_id);
+
+    // Release Recording 1's gate; both recordings finish cleanly and reap the server.
+    std::fs::write(dir.path().join("gate-release.flag"), b"1").unwrap();
+    backend.wait_for_transcriptions();
+    assert!(library.transcript(rec1_id).unwrap().is_some());
+    assert!(library.transcript(rec2_id).unwrap().is_some());
+    assert_eq!(transcriber.active_leases(), 0);
+    assert!(!transcriber.has_active_engine());
+    assert_server_halted(dir.path());
 }
