@@ -35,9 +35,11 @@ Windows tray shell (`video-prompting.exe`) wired to the real pipeline:
   recording is `<root>/<id>/{metadata.json, video.mp4, narration.wav,
   transcript.json, screenshots/}`; it becomes visible when stop finalizes it.
 - Whisper: `VIDEO_PROMPTING_WHISPER_CLI` / `VIDEO_PROMPTING_WHISPER_MODEL`
-  (see `crates/recorder-transcribe`). Transcription runs in the background
-  after the video is finalized; if unavailable or failing, the recording is
-  kept and a tray notice says why.
+  (see `crates/recorder-transcribe`). After Stop, transcription runs in the
+  background once the recording is finalized. A desktop overlay shows the
+  current step and the outcome without taking focus or appearing in captures.
+  If Whisper is unavailable or fails, the recording is kept and a tray notice
+  says why.
 
 ## AI control channel (MCP)
 

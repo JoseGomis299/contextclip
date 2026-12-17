@@ -8,6 +8,7 @@ mod camera;
 pub mod control;
 mod hooks;
 mod layered;
+mod processing;
 mod setup;
 mod tray;
 
@@ -50,6 +51,7 @@ use crate::desktop;
 use crate::input_hud::{InputHudState, KeyToken, MouseButton, render_input_hud};
 use crate::mapping::SourceMapping;
 use crate::picker::{PickerEvent, PickerSession, PickerStep};
+use crate::session::ProcessingUpdate;
 use crate::sources::{AudioOnlyMode, ScreenRect, Source, SourceKind};
 use crate::toolbar::{ToolbarItem, ToolbarSnapshot, ToolbarState, render_toolbar};
 use crate::pixels::{compose_picker_window, premultiplied_bgra};
@@ -58,6 +60,7 @@ use camera::{CameraCapture, CameraDevice, list_cameras};
 use control::{AppDecider, Answer, ControlPipe, RemoteStart};
 use hooks::{InputHooks, RawInput};
 use layered::{Kind, Overlay};
+use processing::ProcessingOverlay;
 use tray::Tray;
 
 const SHELL_CLASS: PCWSTR = w!("VideoPromptingShell");
@@ -197,6 +200,8 @@ struct App {
     restore_camera_after_stop: Option<bool>,
     /// Recording requests from the control pipe (MCP server).
     remote: Option<mpsc::Receiver<RemoteStart>>,
+    processing: mpsc::Receiver<ProcessingUpdate>,
+    processing_overlay: ProcessingOverlay,
 }
 
 thread_local! {
@@ -205,7 +210,11 @@ thread_local! {
 
 /// Runs the shell until Quit. Blocks on the Win32 message loop. With
 /// `control`, AI assistants (the MCP server) can ask for confirmations.
-pub fn run(backend: Box<dyn RecorderBackend>, control: Option<ControlPipe>) -> Result<()> {
+pub fn run(
+    backend: Box<dyn RecorderBackend>,
+    control: Option<ControlPipe>,
+    processing: mpsc::Receiver<ProcessingUpdate>,
+) -> Result<()> {
     // SAFETY: plain Win32 calls with valid static arguments; the window
     // procedure is a `extern "system"` fn with the required signature.
     let hwnd = unsafe {
@@ -290,6 +299,8 @@ pub fn run(backend: Box<dyn RecorderBackend>, control: Option<ControlPipe>) -> R
         restore_source_after_stop: None,
         restore_camera_after_stop: None,
         remote,
+        processing,
+        processing_overlay: ProcessingOverlay::default(),
     };
     APP.with(|cell| *cell.borrow_mut() = Some(app));
 
@@ -440,6 +451,11 @@ impl App {
     }
 
     fn poll_notices(&mut self) {
+        let now = Instant::now();
+        for update in self.processing.try_iter() {
+            self.processing_overlay.update(update, now);
+        }
+        self.processing_overlay.sync(self.hwnd, now);
         for notice in self.controller.backend_mut().take_notices() {
             self.warn(&notice);
         }

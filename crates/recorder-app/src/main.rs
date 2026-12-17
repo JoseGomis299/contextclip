@@ -36,8 +36,9 @@ fn main() {
         }
     };
     win::log(&format!("library: {}", root.display()));
-    let backend = LibraryBackend::new(library, WindowsMedia, Arc::new(WhisperTranscriber::from_env()));
-    if let Err(error) = win::run(Box::new(backend), control) {
+    let mut backend = LibraryBackend::new(library, WindowsMedia, Arc::new(WhisperTranscriber::from_env()));
+    let processing = backend.subscribe_to_processing();
+    if let Err(error) = win::run(Box::new(backend), control, processing) {
         win::log(&format!("shell failed: {error}"));
         std::process::exit(1);
     }
