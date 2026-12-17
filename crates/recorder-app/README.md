@@ -13,7 +13,18 @@ workspace.
   while recording.
 - Shortcuts (configurable): Ctrl+Alt+R start/stop, Ctrl+Alt+P pause/resume,
   Ctrl+Alt+S region screenshot (disabled while paused), Ctrl+Alt+D freeze
-  canvas, Ctrl+Alt+T cursor trail.
+  canvas, Ctrl+Alt+T cursor trail, Ctrl+Alt+K toggle click & keystroke overlay.
+- Floating recording toolbar: appears while recording, docked centered at the
+  top edge by default; drag the left handle to move freely or snap/dock to any
+  of the four screen edges (switches horizontal/vertical automatically). Uses
+  `WS_EX_NOACTIVATE` so clicking never steals focus, and `WDA_EXCLUDEFROMCAPTURE`
+  so it never appears in the recording.
+- Click ripples & keystroke HUD: enabled by default while recording, composited
+  into the video (cyan = left click, orange = right click, violet = middle click;
+  bottom-center keycap chips for all pressed keys and shortcut chords). Toggle
+  off anytime via the toolbar button or `Ctrl+Alt+K` (unhooks global input hooks
+  immediately and clears the overlay, e.g. before typing passwords; raw keys are
+  never written to disk or logs).
 - Library root: `VIDEO_PROMPTING_LIBRARY`, else
   `%USERPROFILE%\Videos\VideoPrompting` (same as the MCP server). Each
   recording is `<root>/<id>/{metadata.json, video.mp4, narration.wav,
@@ -57,7 +68,7 @@ decider); the pipe and dialogs in `src/win/control.rs`.
   confirmation is already open in the app"`.
 - Control characters and bidirectional overrides in client-supplied text are
   neutralised before display. Text longer than the limits (client 200,
-  title 500, description/detail 1000 characters) is refused, not truncated,
+  title 512, description/detail 1000 characters) is refused, not truncated,
   so the dialog always shows the whole request.
 
 Known limits: a client that connects and never sends a newline keeps one

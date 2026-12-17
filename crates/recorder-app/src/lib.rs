@@ -12,6 +12,7 @@ pub mod controller;
 #[cfg(windows)]
 pub mod desktop;
 pub mod hotkey;
+pub mod input_hud;
 pub mod mapping;
 #[cfg(windows)]
 pub mod media;
@@ -19,6 +20,7 @@ pub mod picker;
 pub mod pixels;
 pub mod session;
 pub mod sources;
+pub mod toolbar;
 pub mod transcription;
 #[cfg(windows)]
 pub mod win;

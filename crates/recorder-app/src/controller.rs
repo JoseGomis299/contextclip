@@ -21,6 +21,7 @@ pub struct ShellState {
     pub phase: Phase,
     pub frozen: bool,
     pub trail: bool,
+    pub input_overlay: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,6 +31,7 @@ pub enum Request {
     Screenshot,
     ToggleFreeze,
     ToggleTrail,
+    ToggleInputOverlay,
 }
 
 /// What happened, for the shell to show.
@@ -47,6 +49,8 @@ pub enum Outcome {
     PickRegion(Frame),
     TrailOn,
     TrailOff,
+    InputOverlayOn,
+    InputOverlayOff,
 }
 
 #[derive(Debug)]
@@ -83,13 +87,14 @@ pub struct Controller<B> {
     state: ShellState,
     marks: Option<RgbaLayer>,
     trail: Option<RgbaLayer>,
+    input_hud: Option<RgbaLayer>,
 }
 
 impl<B: RecorderBackend> Controller<B> {
     /// `screen` sizes the blank frame used when the backend has none.
     pub fn new(backend: B, screen: Size) -> Self {
-        let state = ShellState { phase: Phase::Idle, frozen: false, trail: false };
-        Self { backend, screen, state, marks: None, trail: None }
+        let state = ShellState { phase: Phase::Idle, frozen: false, trail: false, input_overlay: true };
+        Self { backend, screen, state, marks: None, trail: None, input_hud: None }
     }
 
     pub fn state(&self) -> ShellState {
@@ -116,6 +121,7 @@ impl<B: RecorderBackend> Controller<B> {
                 if self.state.frozen {
                     self.unfreeze()?;
                 }
+                self.input_hud = None;
                 self.backend.stop()?;
                 self.state.phase = Phase::Idle;
                 Ok(Outcome::Stopped)
@@ -129,8 +135,18 @@ impl<B: RecorderBackend> Controller<B> {
                     Ok(Outcome::TrailOff)
                 }
             }
+            Request::ToggleInputOverlay => {
+                self.state.input_overlay = !self.state.input_overlay;
+                if self.state.input_overlay {
+                    Ok(Outcome::InputOverlayOn)
+                } else {
+                    self.update_input_hud(None);
+                    Ok(Outcome::InputOverlayOff)
+                }
+            }
             _ if phase == Phase::Idle => Err(Refusal::NotRecording),
             Request::TogglePause if phase == Phase::Recording => {
+                self.update_input_hud(None);
                 self.backend.pause()?;
                 self.state.phase = Phase::Paused;
                 Ok(Outcome::Paused)
@@ -186,6 +202,12 @@ impl<B: RecorderBackend> Controller<B> {
         self.push_overlay();
     }
 
+    /// Replaces the click-ripple & keystroke HUD layer sent to the video.
+    pub fn update_input_hud(&mut self, input_hud: Option<RgbaLayer>) {
+        self.input_hud = input_hud;
+        self.push_overlay();
+    }
+
     /// Tray tooltip, carrying the recording indicator.
     pub fn tooltip(&self) -> String {
         let mut text = String::from("Video Prompting: ");
@@ -223,11 +245,13 @@ impl<B: RecorderBackend> Controller<B> {
         if self.state.phase == Phase::Idle {
             return;
         }
-        let overlay = match (&self.marks, &self.trail) {
-            (Some(marks), Some(trail)) => Some(blend_over(marks, trail)),
-            (layer @ Some(_), None) | (None, layer @ Some(_)) => layer.clone(),
-            (None, None) => None,
-        };
-        self.backend.set_overlay(overlay);
+        let mut combined: Option<RgbaLayer> = None;
+        for layer in [&self.trail, &self.input_hud, &self.marks].into_iter().flatten() {
+            combined = Some(match combined {
+                Some(bottom) => blend_over(&bottom, layer),
+                None => layer.clone(),
+            });
+        }
+        self.backend.set_overlay(combined);
     }
 }

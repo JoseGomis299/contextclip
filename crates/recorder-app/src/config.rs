@@ -37,11 +37,18 @@ pub enum Action {
     Screenshot,
     FreezeCanvas,
     CursorTrail,
+    InputOverlay,
 }
 
 impl Action {
-    pub const ALL: [Action; 5] =
-        [Action::StartStop, Action::PauseResume, Action::Screenshot, Action::FreezeCanvas, Action::CursorTrail];
+    pub const ALL: [Action; 6] = [
+        Action::StartStop,
+        Action::PauseResume,
+        Action::Screenshot,
+        Action::FreezeCanvas,
+        Action::CursorTrail,
+        Action::InputOverlay,
+    ];
 
     /// The config key.
     pub fn key(self) -> &'static str {
@@ -51,6 +58,7 @@ impl Action {
             Action::Screenshot => "screenshot",
             Action::FreezeCanvas => "freeze_canvas",
             Action::CursorTrail => "cursor_trail",
+            Action::InputOverlay => "input_overlay",
         }
     }
 
@@ -61,6 +69,7 @@ impl Action {
             Action::Screenshot => "Ctrl+Alt+S",
             Action::FreezeCanvas => "Ctrl+Alt+D",
             Action::CursorTrail => "Ctrl+Alt+T",
+            Action::InputOverlay => "Ctrl+Alt+K",
         }
     }
 
@@ -71,7 +80,7 @@ impl Action {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
-    shortcuts: [Chord; 5],
+    shortcuts: [Chord; 6],
     audio: AudioSettings,
 }
 
@@ -111,7 +120,7 @@ impl fmt::Display for ConfigError {
             Self::RepeatedSetting { line, name } => write!(f, "config line {line}: {name} is set twice"),
             Self::UnknownAction { line, name } => write!(
                 f,
-                "config line {line}: unknown action `{name}` (expected start_stop, pause_resume, screenshot, freeze_canvas or cursor_trail)"
+                "config line {line}: unknown action `{name}` (expected start_stop, pause_resume, screenshot, freeze_canvas, cursor_trail or input_overlay)"
             ),
             Self::Repeated { line, action } => write!(f, "config line {line}: {} is set twice", action.key()),
             Self::InvalidChord { line, action, error } => {
@@ -155,7 +164,7 @@ impl Config {
 
     pub fn parse(text: &str) -> Result<Self, ConfigError> {
         let mut config = Self::default();
-        let mut set = [false; 5];
+        let mut set = [false; 6];
         let mut audio_set = [false; 3];
         let mut section = Section::None;
         for (index, raw) in text.lines().enumerate() {
