@@ -85,6 +85,7 @@ pub struct ToolbarSnapshot {
     pub frozen: bool,
     pub trail: bool,
     pub input_overlay: bool,
+    pub audio_only: bool,
     pub hovered: Option<ToolbarItem>,
 }
 
@@ -294,14 +295,19 @@ pub fn render_toolbar(orientation: Orientation, state: ToolbarSnapshot) -> RgbaL
     let muted = Color { r: 120, g: 120, b: 130 };
 
     for (item, rect) in items_for(orientation) {
-        let active = match item {
-            ToolbarItem::FreezeCanvas => state.frozen,
-            ToolbarItem::CursorTrail => state.trail,
-            ToolbarItem::InputOverlay => state.input_overlay,
+        let disabled = match item {
+            ToolbarItem::Screenshot => state.audio_only || state.phase == Phase::Paused,
+            ToolbarItem::FreezeCanvas | ToolbarItem::CursorTrail | ToolbarItem::InputOverlay => state.audio_only,
             _ => false,
         };
+        let active = !disabled
+            && match item {
+                ToolbarItem::FreezeCanvas => state.frozen,
+                ToolbarItem::CursorTrail => state.trail,
+                ToolbarItem::InputOverlay => state.input_overlay,
+                _ => false,
+            };
         let hovered = state.hovered == Some(item);
-        let disabled = item == ToolbarItem::Screenshot && state.phase == Phase::Paused;
 
         if item != ToolbarItem::Handle {
             let fill = if item == ToolbarItem::Stop {
@@ -371,22 +377,30 @@ pub fn render_toolbar(orientation: Orientation, state: ToolbarSnapshot) -> RgbaL
             }
             ToolbarItem::FreezeCanvas => {
                 // Stylus / pen stroke.
+                let c = if disabled { muted } else { white };
                 marks.push(Mark::Pen {
-                    color: white,
+                    color: c,
                     width: 3,
                     points: vec![at(cx - 8, cy + 7), at(cx - 2, cy - 4), at(cx + 2, cy + 4), at(cx + 8, cy - 7)],
                 });
             }
             ToolbarItem::CursorTrail => {
                 // Fading comet trail dots + arrow tip.
-                let yellow = Color { r: 253, g: 224, b: 71 };
+                let yellow = if disabled { muted } else { Color { r: 253, g: 224, b: 71 } };
+                let tip = if disabled { muted } else { white };
                 marks.push(Mark::Pen { color: yellow, width: 3, points: vec![at(cx - 8, cy + 6)] });
                 marks.push(Mark::Pen { color: yellow, width: 4, points: vec![at(cx - 3, cy + 2)] });
-                marks.push(Mark::Pen { color: white, width: 6, points: vec![at(cx + 4, cy - 4)] });
+                marks.push(Mark::Pen { color: tip, width: 6, points: vec![at(cx + 4, cy - 4)] });
             }
             ToolbarItem::InputOverlay => {
                 // Mini keycap frame + click dot.
-                let color = if active { white } else { Color { r: 200, g: 200, b: 210 } };
+                let color = if disabled {
+                    muted
+                } else if active {
+                    white
+                } else {
+                    Color { r: 200, g: 200, b: 210 }
+                };
                 marks.push(Mark::Pen {
                     color,
                     width: 2,

@@ -113,10 +113,11 @@ fn toolbar_renders_non_empty_pixels_for_both_orientations_and_states() {
         frozen: true,
         trail: true,
         input_overlay: true,
+        audio_only: false,
         hovered: Some(ToolbarItem::PauseResume),
     };
     let h = render_toolbar(Orientation::Horizontal, snapshot);
-    let v = render_toolbar(Orientation::Vertical, ToolbarSnapshot { phase: Phase::Paused, ..snapshot });
+    let v = render_toolbar(Orientation::Vertical, ToolbarSnapshot { phase: Phase::Paused, audio_only: true, ..snapshot });
     assert!(h.size().width() > h.size().height());
     assert!(v.size().height() > v.size().width());
     assert!(h.pixels().chunks_exact(4).any(|px| px[3] > 200));

@@ -27,14 +27,14 @@ pub const LEGACY_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26",
 const VERSION_META: &str = "io.modelcontextprotocol/protocolVersion";
 const CLIENT_INFO_META: &str = "io.modelcontextprotocol/clientInfo";
 const INSTRUCTIONS: &str = "\
-Local screen recordings made with the Video Prompting app.\n\
+Local screen and audio-only recordings made with the Video Prompting app.\n\
 - Metadata and search (`list_recordings`, `get_latest_recording`, `get_recording`, `search_recordings`) are free. \
-Content tools (`get_transcript`, `get_events`, `get_screenshot`, `get_frames`, `get_video`) and `start_recording` require \
+Content tools (`get_transcript`, `get_events`, `get_screenshot`, `get_frames`, `get_video`, `get_audio`) and `start_recording` require \
 explicit user approval in the app on every call; request the smallest range that answers the question and never retry a declined call.\n\
 - Media time excludes pauses (e.g. 12 s recorded + 10 s paused + 3 s more = 00:15). Never convert timestamps to wall clock.\n\
-- Cheapest evidence order: read metadata first, then page `get_transcript` (microphone = user narration, application/system = recorded content) \
+- Cheapest evidence order: read metadata first (note `media`: `\"video\"` or `\"audio\"`), then page `get_transcript` (microphone = user narration, application/system = recorded content) \
 and `get_events` (structured clicks & keystrokes on media time when available), then `get_screenshot` (user-selected regions at invocation time), \
-then `get_frames` (up to 8 PNGs around key cues), and `get_video` only when still frames cannot answer.\n\
+then `get_frames` (up to 8 PNGs around key cues); use `get_video` or `get_audio` (for audio-only or raw WAV tracks) only when transcript/frames cannot answer.\n\
 - Visual cues in frames: static base with growing marks = frozen-canvas explanation; fading yellow line = cursor trail; \
 expanding rings = clicks (cyan = left, orange = right, violet = middle); bottom-center dark chips = pressed keys and cyan-bordered shortcuts \
 (users can toggle capture off anytime with `Ctrl+Alt+K` or the toolbar for passwords, so missing chips/events do not mean no keys were pressed); \
@@ -251,8 +251,14 @@ fn prompts_get(params: &Value) -> Result<Value, RpcError> {
             }
             match map.get("id") {
                 None | Some(Value::Null) => None,
-                Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_owned()),
-                Some(_) => return Err(RpcError::new(-32602, "Prompt argument `id` must be a non-empty string")),
+                Some(Value::String(s)) => {
+                    let parsed: recorder_library::RecordingId = s
+                        .trim()
+                        .parse()
+                        .map_err(|_| RpcError::new(-32602, "Prompt argument `id` must be 32 lowercase hex characters"))?;
+                    Some(parsed.to_string())
+                }
+                Some(_) => return Err(RpcError::new(-32602, "Prompt argument `id` must be 32 lowercase hex characters")),
             }
         }
         Some(_) => return Err(RpcError::new(-32602, "`arguments` must be an object")),
@@ -263,9 +269,9 @@ fn prompts_get(params: &Value) -> Result<Value, RpcError> {
     };
     let text = format!(
         "Review {target} following these steps:\n\
-         1. Inspect metadata first (duration, title, target, audio sources, screenshots, transcript status, events status, review count).\n\
-         2. Request the cheapest approved evidence needed: page `get_transcript` and (when available) `get_events` to pinpoint exact spoken cues, clicks, and shortcuts on the pause-excluded media timeline.\n\
-         3. Fetch relevant `get_screenshot` images (user-chosen emphasis at invocation time) and targeted `get_frames` (up to 8 PNGs per call) around key moments; use `get_video` only if still frames cannot answer. Never retry a declined approval.\n\
+         1. Inspect metadata first (media type `video` or `audio`, duration, title, target, audio sources/files, screenshots, transcript status, events status, review count).\n\
+         2. Request the cheapest approved evidence needed: page `get_transcript` and (for screen recordings when available) `get_events` to pinpoint exact spoken cues, clicks, and shortcuts on the pause-excluded media timeline.\n\
+         3. For video recordings, fetch relevant `get_screenshot` images and targeted `get_frames` (up to 8 PNGs per call) around key moments; use `get_video` or `get_audio` (for audio-only or raw WAV tracks) only if transcript/frames cannot answer. Never retry a declined approval.\n\
          4. Correlate narration, structured click/key events, screenshots, and on-frame cues (cyan=left click, orange=right, violet=middle, bottom keychips, frozen-canvas marks). Note that missing key events can mean the user toggled `Ctrl+Alt+K` off for privacy.\n\
          5. Answer clearly with `mm:ss` timestamps and inspected evidence, then call `save_review` once with a concise 1-3 sentence summary and `key_moments`."
     );

@@ -148,7 +148,11 @@ pub struct RecordingMetadata {
 pub struct RecordingDetails {
     pub metadata: RecordingMetadata,
     pub video: PathBuf,
+    #[serde(default)]
+    pub has_video: bool,
     pub narration: Option<PathBuf>,
+    #[serde(default)]
+    pub system_audio: Option<PathBuf>,
     pub transcript_available: bool,
     #[serde(default)]
     pub events_available: bool,

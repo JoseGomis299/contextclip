@@ -27,6 +27,7 @@ pub enum ShareContent {
     Screenshot,
     Frames,
     Video,
+    Audio,
 }
 
 /// A question for the user, asked locally by the app.

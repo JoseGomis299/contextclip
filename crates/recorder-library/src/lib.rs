@@ -111,6 +111,10 @@ impl RecordingPackage {
         self.directory.join("narration.wav")
     }
 
+    pub fn system_audio(&self) -> PathBuf {
+        self.directory.join("system.wav")
+    }
+
     pub fn metadata(&self) -> PathBuf {
         self.directory.join("metadata.json")
     }

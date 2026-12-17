@@ -51,6 +51,7 @@ Default shortcuts (configurable in `%APPDATA%\video-prompting\config.toml`):
 | `Ctrl+Alt+D` | `freeze_canvas` | Toggle frozen annotation canvas (`P` pen, `A` arrow, `E` eraser, `1`–`6` colors, `Ctrl+Z` undo; closing discards marks) |
 | `Ctrl+Alt+T` | `cursor_trail` | Toggle cursor trail |
 | `Ctrl+Alt+K` | `input_overlay` | Toggle visual click ripples & pressed-key HUD (on by default while recording; off unhooks global input hooks immediately for privacy) |
+| `Ctrl+Alt+A` | `audio_only` | Audio-only mode: choose Microphone, Microphone + System, or System audio only (no video captured); stops when already recording |
 
 - **Floating dockable toolbar:** appears while recording, docked centered at the top edge by default; drag the handle to move freely or dock to top, bottom, left, or right (flips horizontal/vertical automatically). Never steals focus (`WS_EX_NOACTIVATE`) and is hidden from capture (`WDA_EXCLUDEFROMCAPTURE`).
 - **Audio policy:** microphone on by default (`narration.wav` + MP4 track); window targets record only that process tree's application audio (never silently falling back to the global mix); monitor targets keep system audio muted unless enabled under `[audio]` in `config.toml`.
@@ -73,7 +74,7 @@ Point your MCP client to `target\release\video-prompting-mcp.exe` (stdio transpo
 }
 ```
 
-- Every disclosure tool (`get_transcript`, `get_events`, `get_screenshot`, `get_frames`, `get_video`) and `start_recording` requires explicit local approval in `video-prompting.exe` (Allow/Deny dialog defaulting to Deny, cancellable with `Esc`, auto-declined after 120 s, over a current-user-only local named pipe).
+- Every disclosure tool (`get_transcript`, `get_events`, `get_screenshot`, `get_frames`, `get_video`, `get_audio`) and `start_recording` requires explicit local approval in `video-prompting.exe` (Allow/Deny dialog defaulting to Deny, cancellable with `Esc`, auto-declined after 120 s, over a current-user-only local named pipe).
 - The MCP server is self-contained: it sends the full interpretation guide in `instructions` and exposes the `review_recording` MCP prompt (`prompts/list`, `prompts/get`). For direct disk inspection (without MCP) or clients that ignore MCP `instructions`, use [skills/interpret-recordings/SKILL.md](skills/interpret-recordings/SKILL.md).
 
 The feature specification and verification log are in [odd/tasks/windows-recorder.md](odd/tasks/windows-recorder.md).

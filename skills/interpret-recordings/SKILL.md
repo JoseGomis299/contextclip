@@ -14,7 +14,7 @@ Use when inspecting Video Prompting recording folders directly on disk (without 
 ## Hard Rules
 
 - Metadata first: `get_latest_recording` or `get_recording` before any content call. "Latest" means the last finalized recording.
-- Each content call (`get_transcript`, `get_events`, `get_screenshot`, `get_frames`, `get_video`) asks the user in the app. Request the smallest range that answers the question; never loop on a declined call.
+- Each content call (`get_transcript`, `get_events`, `get_screenshot`, `get_frames`, `get_video`, `get_audio`) asks the user in the app. Request the smallest range that answers the question; never loop on a declined call.
 - Timestamps are media time: paused intervals are removed. Never convert them to wall-clock time.
 - Screenshots and canvas marks are deliberate user emphasis. Weigh them above incidental frames.
 - Structured `events.json` (`get_events`) gives exact click coordinates and pressed keys/shortcuts on media time in compact JSON; check it alongside the transcript before requesting `get_frames`.
@@ -31,7 +31,7 @@ Use when inspecting Video Prompting recording folders directly on disk (without 
 | A visual bug or UI detail | `get_screenshot` (exact region the user chose) + `get_events` around clicks, then `get_frames` around `media_time_ms` |
 | Find an older recording | `search_recordings`, then `get_recording` |
 | No transcript (status unavailable) | `get_events` (if available) + frames spread over the recording; say narration was not transcribed |
-| Client accepts video files | `get_video` link only when frames cannot answer |
+| Client accepts video/audio files | `get_video` or `get_audio` (for audio-only or raw WAV tracks) link only when transcript/frames cannot answer |
 
 ## Execution Steps
 

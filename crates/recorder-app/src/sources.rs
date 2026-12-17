@@ -22,11 +22,41 @@ impl ScreenRect {
     }
 }
 
+/// Which audio sources to record in audio-only mode (no screen capture).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioOnlyMode {
+    Microphone,
+    MicrophoneAndSystem,
+    System,
+}
+
+impl AudioOnlyMode {
+    pub const ALL: [Self; 3] = [Self::Microphone, Self::MicrophoneAndSystem, Self::System];
+
+    fn handle(self) -> isize {
+        match self {
+            Self::Microphone => -1,
+            Self::MicrophoneAndSystem => -2,
+            Self::System => -3,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Microphone => "Audio only (microphone)",
+            Self::MicrophoneAndSystem => "Audio only (microphone + system)",
+            Self::System => "Audio only (system)",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SourceKind {
     Monitor { primary: bool },
     /// `process_id` owns the window; its process tree is the application audio.
     Window { process_id: u32, process_name: Option<String> },
+    /// Audio-only capture without any screen/video track.
+    AudioOnly { mode: AudioOnlyMode },
 }
 
 /// A recordable window or monitor.
@@ -42,6 +72,20 @@ pub struct Source {
 }
 
 impl Source {
+    /// Constructs a selectable audio-only recording source.
+    pub fn audio_only(mode: AudioOnlyMode) -> Self {
+        Self {
+            handle: mode.handle(),
+            name: mode.name().to_owned(),
+            kind: SourceKind::AudioOnly { mode },
+            bounds: ScreenRect { x: 0, y: 0, width: 0, height: 0 },
+        }
+    }
+
+    pub fn is_audio_only(&self) -> bool {
+        matches!(self.kind, SourceKind::AudioOnly { .. })
+    }
+
     /// The recording title.
     pub fn title(&self) -> String {
         self.name.clone()
@@ -56,6 +100,7 @@ impl Source {
                 let size = format!("{}x{}", self.bounds.width, self.bounds.height);
                 if *primary { format!("{} ({size}, primary)", self.name) } else { format!("{} ({size})", self.name) }
             }
+            SourceKind::AudioOnly { .. } => self.name.clone(),
         }
     }
 
@@ -69,6 +114,11 @@ impl Source {
             SourceKind::Monitor { .. } => {
                 format!("monitor \"{}\" ({}x{})", self.name, self.bounds.width, self.bounds.height)
             }
+            SourceKind::AudioOnly { mode } => match mode {
+                AudioOnlyMode::Microphone => "audio only (microphone)".into(),
+                AudioOnlyMode::MicrophoneAndSystem => "audio only (microphone + system)".into(),
+                AudioOnlyMode::System => "audio only (system)".into(),
+            },
         }
     }
 }
@@ -91,6 +141,13 @@ impl Default for AudioSettings {
 
 /// The audio sources to capture for `source`.
 pub fn audio_plan(source: &Source, settings: &AudioSettings) -> Vec<CaptureSource> {
+    if let SourceKind::AudioOnly { mode } = source.kind {
+        return match mode {
+            AudioOnlyMode::Microphone => vec![CaptureSource::Microphone],
+            AudioOnlyMode::MicrophoneAndSystem => vec![CaptureSource::Microphone, CaptureSource::SystemMix],
+            AudioOnlyMode::System => vec![CaptureSource::SystemMix],
+        };
+    }
     let mut plan = Vec::new();
     if settings.microphone {
         plan.push(CaptureSource::Microphone);

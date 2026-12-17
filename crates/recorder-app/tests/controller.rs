@@ -218,3 +218,33 @@ fn input_overlay_defaults_on_and_clears_immediately_when_toggled_off() {
     assert!(matches!(app.handle(Request::ToggleInputOverlay), Ok(Outcome::InputOverlayOn)));
     assert!(app.state().input_overlay);
 }
+
+#[test]
+fn audio_only_mode_refuses_visual_actions_and_updates_tooltip() {
+    use recorder_app::sources::{AudioOnlyMode, Source};
+
+    struct AudioOnlyFake(Source);
+    impl RecorderBackend for AudioOnlyFake {
+        fn start(&mut self) -> Result<(), BackendError> { Ok(()) }
+        fn stop(&mut self) -> Result<(), BackendError> { Ok(()) }
+        fn pause(&mut self) -> Result<(), BackendError> { Ok(()) }
+        fn resume(&mut self) -> Result<(), BackendError> { Ok(()) }
+        fn screenshot(&mut self, _: RegionCapture<Vec<u8>>) -> Result<(), BackendError> { Ok(()) }
+        fn freeze(&mut self) -> Result<(), BackendError> { Ok(()) }
+        fn unfreeze(&mut self) -> Result<(), BackendError> { Ok(()) }
+        fn set_overlay(&mut self, _: Option<RgbaLayer>) {}
+        fn latest_composed_frame(&mut self) -> Option<Frame> { None }
+        fn selected_source(&self) -> Option<&Source> { Some(&self.0) }
+    }
+
+    let mut app = Controller::new(AudioOnlyFake(Source::audio_only(AudioOnlyMode::Microphone)), size());
+    app.handle(Request::ToggleRecording).unwrap();
+    assert!(app.state().audio_only);
+    assert_eq!(app.tooltip(), "Video Prompting: ● REC (audio)");
+    assert!(matches!(app.handle(Request::Screenshot), Err(Refusal::AudioOnly)));
+    assert!(matches!(app.handle(Request::ToggleFreeze), Err(Refusal::AudioOnly)));
+    app.handle(Request::TogglePause).unwrap();
+    assert_eq!(app.tooltip(), "Video Prompting: ❚❚ paused (audio)");
+    app.handle(Request::ToggleRecording).unwrap();
+    assert!(!app.state().audio_only);
+}

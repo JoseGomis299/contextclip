@@ -227,18 +227,17 @@ impl<M: Media> RecorderBackend for LibraryBackend<M> {
     /// finalize is reported as a notice, and the shell returns to idle.
     fn stop(&mut self) -> Result<(), BackendError> {
         let Active { package, session, events } = self.active.take().ok_or_else(|| err("not recording"))?;
-        let finalized = session
-            .stop()
+        let stopped = session.stop();
+        if stopped.is_ok()
+            && !events.is_empty()
+            && let Err(error) = self.library.write_events(package.id(), &InputLog { events })
+        {
+            self.notify(format!("Input events not saved: {error}"));
+        }
+        let finalized = stopped
             .and_then(|report| self.library.finalize(package.id(), report).map_err(|error| error.to_string()));
         match finalized {
-            Ok(_) => {
-                if !events.is_empty()
-                    && let Err(error) = self.library.write_events(package.id(), &InputLog { events })
-                {
-                    self.notify(format!("Input events not saved: {error}"));
-                }
-                self.transcribe_in_background(&package);
-            }
+            Ok(_) => self.transcribe_in_background(&package),
             Err(error) => self.notify(format!("Recording could not be finalized: {error}")),
         }
         Ok(())

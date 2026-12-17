@@ -35,6 +35,7 @@ pub enum ShareContent {
     Screenshot,
     Frames,
     Video,
+    Audio,
 }
 
 impl ShareContent {
@@ -45,6 +46,7 @@ impl ShareContent {
             Self::Screenshot => "a screenshot",
             Self::Frames => "video frames",
             Self::Video => "the video file",
+            Self::Audio => "the audio file",
         }
     }
 }
@@ -222,7 +224,7 @@ fn parse(request: &Map<String, Value>) -> Result<Question, String> {
     let content = request
         .get("content")
         .and_then(|content| ShareContent::deserialize(content).ok())
-        .ok_or("`content` must be transcript, events, screenshot, frames or video")?;
+        .ok_or("`content` must be transcript, events, screenshot, frames, video or audio")?;
     let detail = required("detail", MAX_TEXT_CHARS)?;
     Ok(Question::Share(ShareRequest { client, recording_id, recording_title, content, detail }))
 }

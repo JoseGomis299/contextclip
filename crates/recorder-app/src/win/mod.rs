@@ -45,7 +45,7 @@ use crate::desktop;
 use crate::input_hud::{InputHudState, KeyToken, MouseButton, render_input_hud};
 use crate::mapping::SourceMapping;
 use crate::picker::{PickerEvent, PickerSession, PickerStep};
-use crate::sources::{ScreenRect, Source};
+use crate::sources::{AudioOnlyMode, ScreenRect, Source};
 use crate::toolbar::{ToolbarItem, ToolbarSnapshot, ToolbarState, render_toolbar};
 use crate::pixels::{compose_canvas_window, compose_picker_window, premultiplied_bgra};
 use control::{AppDecider, Answer, ControlPipe, RemoteStart};
@@ -104,14 +104,15 @@ pub fn confirm_recording_request(prompt: &str, timeout: Duration) -> Answer {
     control::ask("Video Prompting: start recording?", prompt, None, timeout)
 }
 
-fn request_for(action: Action) -> Request {
+fn request_for(action: Action) -> Option<Request> {
     match action {
-        Action::StartStop => Request::ToggleRecording,
-        Action::PauseResume => Request::TogglePause,
-        Action::Screenshot => Request::Screenshot,
-        Action::FreezeCanvas => Request::ToggleFreeze,
-        Action::CursorTrail => Request::ToggleTrail,
-        Action::InputOverlay => Request::ToggleInputOverlay,
+        Action::StartStop => Some(Request::ToggleRecording),
+        Action::PauseResume => Some(Request::TogglePause),
+        Action::Screenshot => Some(Request::Screenshot),
+        Action::FreezeCanvas => Some(Request::ToggleFreeze),
+        Action::CursorTrail => Some(Request::ToggleTrail),
+        Action::InputOverlay => Some(Request::ToggleInputOverlay),
+        Action::AudioOnly => None,
     }
 }
 
@@ -283,8 +284,11 @@ impl App {
         if hwnd == self.hwnd {
             match msg {
                 WM_HOTKEY => {
-                    let action = Action::ALL.get(wparam.0.wrapping_sub(1))?;
-                    self.request(request_for(*action));
+                    let action = *Action::ALL.get(wparam.0.wrapping_sub(1))?;
+                    match request_for(action) {
+                        Some(req) => self.request(req),
+                        None => self.trigger_audio_only(),
+                    }
                 }
                 WM_TRAY if matches!(lparam.0 as u32 & 0xFFFF, WM_RBUTTONUP | WM_LBUTTONUP | WM_CONTEXTMENU) => self.menu(),
                 WM_TIMER if wparam.0 == TRAIL_TIMER => self.tick_trail(),
@@ -403,16 +407,23 @@ impl App {
         self.poll_notices();
     }
 
-    /// The "Source" submenu: monitors, then windows; fixed while recording.
+    /// The "Source" submenu: monitors, windows, then audio-only modes; fixed while recording.
     fn source_menu(&mut self, active: bool) -> Option<windows::Win32::UI::WindowsAndMessaging::HMENU> {
         self.sources = desktop::monitor_sources();
         self.sources.extend(desktop::window_sources());
+        let audio_start = self.sources.len();
+        for mode in AudioOnlyMode::ALL {
+            self.sources.push(Source::audio_only(mode));
+        }
         let selected = self.controller.backend().selected_source().map(|source| source.handle);
         // SAFETY: the submenu is owned by the parent menu once appended and
         // destroyed with it; labels are copied by `AppendMenuW`.
         unsafe {
             let menu = CreatePopupMenu().ok()?;
             for (index, source) in self.sources.iter().enumerate() {
+                if index == audio_start && audio_start > 0 {
+                    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+                }
                 let mut flags: MENU_ITEM_FLAGS = MF_STRING;
                 if active {
                     flags |= MF_GRAYED;
@@ -425,6 +436,38 @@ impl App {
             }
             Some(menu)
         }
+    }
+
+    /// Shortcut `Ctrl+Alt+A`: when idle, lets the user pick which audio-only
+    /// mode to record (microphone, microphone + system, or system only) and
+    /// starts immediately; when recording, stops.
+    fn trigger_audio_only(&mut self) {
+        if self.controller.state().phase != Phase::Idle {
+            self.request(Request::ToggleRecording);
+            return;
+        }
+        // SAFETY: modal popup menu created and destroyed here on the UI thread.
+        let chosen = unsafe {
+            let Ok(menu) = CreatePopupMenu() else { return };
+            for (index, mode) in AudioOnlyMode::ALL.into_iter().enumerate() {
+                let text = wide(mode.name());
+                let _ = AppendMenuW(menu, MF_STRING, index + 1, PCWSTR(text.as_ptr()));
+            }
+            let mut at = POINT::default();
+            let _ = GetCursorPos(&mut at);
+            let _ = SetForegroundWindow(self.hwnd);
+            let chosen = TrackPopupMenu(menu, TPM_RETURNCMD, at.x, at.y, Some(0), self.hwnd, None).0;
+            let _ = DestroyMenu(menu);
+            chosen
+        };
+        let Some(&mode) = (chosen > 0).then(|| AudioOnlyMode::ALL.get((chosen - 1) as usize)).flatten() else {
+            return;
+        };
+        if let Err(error) = self.controller.backend_mut().select_source(Source::audio_only(mode)) {
+            self.warn(&format!("cannot select {}: {error}", mode.name()));
+            return;
+        }
+        self.request(Request::ToggleRecording);
     }
 
     fn choose_source(&mut self, index: usize) {
@@ -442,11 +485,12 @@ impl App {
         let label = |text: &str, action| format!("{text}\t{}", self.config.shortcut(action));
         let items = [
             (1, label(if active { "Stop recording" } else { "Start recording" }, Action::StartStop), true, false),
+            (7, label("Record audio only…", Action::AudioOnly), !active, false),
             (2, label(if state.phase == Phase::Paused { "Resume" } else { "Pause" }, Action::PauseResume), active, false),
-            (3, label("Screenshot", Action::Screenshot), state.phase == Phase::Recording, false),
-            (4, label("Freeze canvas", Action::FreezeCanvas), active, state.frozen),
-            (5, label("Cursor trail", Action::CursorTrail), true, state.trail),
-            (6, label("Clicks & keys", Action::InputOverlay), true, state.input_overlay),
+            (3, label("Screenshot", Action::Screenshot), state.phase == Phase::Recording && !state.audio_only, false),
+            (4, label("Freeze canvas", Action::FreezeCanvas), active && !state.audio_only, state.frozen),
+            (5, label("Cursor trail", Action::CursorTrail), !state.audio_only, state.trail),
+            (6, label("Clicks & keys", Action::InputOverlay), !state.audio_only, state.input_overlay),
         ];
         let sources = self.source_menu(active);
         // SAFETY: the menu is created, shown modally and destroyed here; the
@@ -484,6 +528,7 @@ impl App {
             4 => self.request(Request::ToggleFreeze),
             5 => self.request(Request::ToggleTrail),
             6 => self.request(Request::ToggleInputOverlay),
+            7 => self.trigger_audio_only(),
             id if id >= SOURCE_MENU_BASE as i32 => self.choose_source(id as usize - SOURCE_MENU_BASE),
             9 => {
                 if active {
@@ -585,6 +630,7 @@ impl App {
             frozen: state.frozen,
             trail: state.trail,
             input_overlay: state.input_overlay,
+            audio_only: state.audio_only,
             hovered: toolbar.hovered,
         };
         let layer = render_toolbar(toolbar.state.orientation(), snapshot);
@@ -612,12 +658,12 @@ impl App {
                         unsafe { SetCapture(hwnd) };
                     }
                     Some(ToolbarItem::PauseResume) => self.request(Request::TogglePause),
-                    Some(ToolbarItem::Screenshot) => self.request(Request::Screenshot),
-                    Some(ToolbarItem::FreezeCanvas) => self.request(Request::ToggleFreeze),
-                    Some(ToolbarItem::CursorTrail) => self.request(Request::ToggleTrail),
-                    Some(ToolbarItem::InputOverlay) => self.request(Request::ToggleInputOverlay),
+                    Some(ToolbarItem::Screenshot) if !self.controller.state().audio_only => self.request(Request::Screenshot),
+                    Some(ToolbarItem::FreezeCanvas) if !self.controller.state().audio_only => self.request(Request::ToggleFreeze),
+                    Some(ToolbarItem::CursorTrail) if !self.controller.state().audio_only => self.request(Request::ToggleTrail),
+                    Some(ToolbarItem::InputOverlay) if !self.controller.state().audio_only => self.request(Request::ToggleInputOverlay),
                     Some(ToolbarItem::Stop) => self.request(Request::ToggleRecording),
-                    None => {}
+                    _ => {}
                 }
                 Some(LRESULT(0))
             }
@@ -707,7 +753,7 @@ impl App {
 
     fn sync_input_hud(&mut self) {
         let state = self.controller.state();
-        let active = state.phase == Phase::Recording && state.input_overlay;
+        let active = state.phase == Phase::Recording && state.input_overlay && !state.audio_only;
         if !active {
             if self.input_hud.take().is_some() {
                 // SAFETY: timer was set on our own window.

@@ -153,10 +153,14 @@ impl Library {
             screenshots.push(screenshot(&dir, read_json::<ScreenshotRecord>(&path)?));
         }
         let narration = package.narration();
+        let system_audio = package.system_audio();
+        let video = package.video();
         Ok(RecordingDetails {
             metadata,
-            video: package.video(),
+            has_video: video.is_file(),
+            video,
             narration: narration.is_file().then_some(narration),
+            system_audio: system_audio.is_file().then_some(system_audio),
             transcript_available: package.transcript().is_file(),
             events_available: package.events().is_file(),
             screenshots,

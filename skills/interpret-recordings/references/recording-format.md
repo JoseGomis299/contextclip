@@ -5,8 +5,9 @@ Library root: `VIDEO_PROMPTING_LIBRARY`, default `%USERPROFILE%\Videos\VideoProm
 | File | Content |
 |---|---|
 | `metadata.json` | title, source (window or monitor), audio sources, state (`recording` or `finalized`), finalization (duration, encoder, frames written/dropped). Only `finalized` recordings are listed. |
-| `video.mp4` | H.264 video, 30 fps, plus AAC tracks per audio source (microphone, application or system). |
-| `narration.wav` | Microphone only; source of the transcript. |
+| `video.mp4` | H.264 video, 30 fps, plus AAC tracks per audio source (microphone, application or system). Absent in audio-only recordings (`media: "audio"`). |
+| `narration.wav` | Microphone only (pause-excluded media time); source of the Whisper transcript. |
+| `system.wav` | System loopback audio written in audio-only mode when system audio is selected. |
 | `transcript.json` | `{ language, segments: [{ start_ms, end_ms, source, text }] }`, local Whisper. May be absent while processing or if Whisper is not installed. `[BLANK_AUDIO]` segments carry no speech. |
 | `events.json` | `{ events: [{ at_ms, type: "click", button, x, y } | { at_ms, type: "key", label, is_chord }] }` on pause-excluded media time. Recorded only while the input overlay (`Ctrl+Alt+K`) is enabled; absent when off or no input occurred. |
 | `screenshots/<n>.png` + `<n>.json` | Region the user selected; sidecar `{ number, media_time_ms, region { x, y, width, height } }` in source-frame pixels. |

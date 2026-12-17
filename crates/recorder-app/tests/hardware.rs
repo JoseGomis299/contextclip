@@ -91,3 +91,41 @@ fn records_pauses_takes_a_screenshot_and_finalizes_into_the_library() {
     drop(library);
     dir.close().unwrap();
 }
+
+#[test]
+#[ignore = "records real microphone + system loopback without video"]
+fn records_audio_only_with_pause_and_no_video_file() {
+    use recorder_app::sources::{AudioOnlyMode, Source};
+
+    let dir = tempfile::tempdir().unwrap();
+    let library = Library::open(dir.path()).unwrap();
+    let mut backend = LibraryBackend::new(library.clone(), WindowsMedia, Arc::new(WhisperTranscriber::from_env()));
+    backend.select_source(Source::audio_only(AudioOnlyMode::MicrophoneAndSystem)).unwrap();
+    let mut app = Controller::new(backend, Size::new(1, 1).unwrap());
+
+    let started = Instant::now();
+    assert!(matches!(app.handle(Request::ToggleRecording), Ok(Outcome::Started)));
+    assert!(app.state().audio_only);
+    sleep(Duration::from_millis(800));
+    assert!(matches!(app.handle(Request::TogglePause), Ok(Outcome::Paused)));
+    sleep(Duration::from_millis(800));
+    assert!(matches!(app.handle(Request::TogglePause), Ok(Outcome::Resumed)));
+    sleep(Duration::from_millis(700));
+    assert!(matches!(app.handle(Request::ToggleRecording), Ok(Outcome::Stopped)));
+    let wall = started.elapsed();
+    app.backend_mut().wait_for_transcriptions();
+
+    let latest = library.latest().unwrap().expect("audio-only recording finalized");
+    let details = library.get(latest.id).unwrap();
+    let duration = Duration::from_millis(latest.duration_ms.unwrap());
+    assert!(!details.has_video, "audio-only recording must have no video.mp4");
+    assert!(!details.video.exists());
+    assert_eq!(latest.frames_written, Some(0));
+    assert!(duration >= Duration::from_millis(1_100) && duration + Duration::from_millis(500) <= wall, "{duration:?} of {wall:?}");
+    let narration = details.narration.expect("narration.wav exists");
+    assert!(std::fs::metadata(narration).unwrap().len() > 44);
+    let system_wav = details.system_audio.expect("system.wav exists");
+    assert!(std::fs::metadata(system_wav).unwrap().len() > 44);
+    drop(library);
+    dir.close().unwrap();
+}

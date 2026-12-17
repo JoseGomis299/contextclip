@@ -23,6 +23,7 @@ pub struct ShellState {
     pub frozen: bool,
     pub trail: bool,
     pub input_overlay: bool,
+    pub audio_only: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,6 +60,8 @@ pub enum Refusal {
     NotRecording,
     /// Screenshots need a live recording (S6/S7).
     Paused,
+    /// Visual-only action requested while recording audio only.
+    AudioOnly,
     AlreadyRecording,
     Declined,
     Backend(BackendError),
@@ -69,6 +72,7 @@ impl fmt::Display for Refusal {
         match self {
             Self::NotRecording => f.write_str("not recording"),
             Self::Paused => f.write_str("recording is paused"),
+            Self::AudioOnly => f.write_str("not available in audio-only mode"),
             Self::AlreadyRecording => f.write_str("already recording"),
             Self::Declined => f.write_str("recording request declined"),
             Self::Backend(error) => write!(f, "recorder error: {error}"),
@@ -94,7 +98,7 @@ pub struct Controller<B> {
 impl<B: RecorderBackend> Controller<B> {
     /// `screen` sizes the blank frame used when the backend has none.
     pub fn new(backend: B, screen: Size) -> Self {
-        let state = ShellState { phase: Phase::Idle, frozen: false, trail: false, input_overlay: true };
+        let state = ShellState { phase: Phase::Idle, frozen: false, trail: false, input_overlay: true, audio_only: false };
         Self { backend, screen, state, marks: None, trail: None, input_hud: None }
     }
 
@@ -116,6 +120,7 @@ impl<B: RecorderBackend> Controller<B> {
             Request::ToggleRecording if phase == Phase::Idle => {
                 self.backend.start()?;
                 self.state.phase = Phase::Recording;
+                self.state.audio_only = self.backend.is_audio_only();
                 Ok(Outcome::Started)
             }
             Request::ToggleRecording => {
@@ -125,6 +130,7 @@ impl<B: RecorderBackend> Controller<B> {
                 self.input_hud = None;
                 self.backend.stop()?;
                 self.state.phase = Phase::Idle;
+                self.state.audio_only = false;
                 Ok(Outcome::Stopped)
             }
             Request::ToggleTrail => {
@@ -157,8 +163,10 @@ impl<B: RecorderBackend> Controller<B> {
                 self.state.phase = Phase::Recording;
                 Ok(Outcome::Resumed)
             }
+            Request::Screenshot if self.state.audio_only => Err(Refusal::AudioOnly),
             Request::Screenshot if phase == Phase::Paused => Err(Refusal::Paused),
             Request::Screenshot => Ok(Outcome::PickRegion(self.frame_now())),
+            Request::ToggleFreeze if self.state.audio_only => Err(Refusal::AudioOnly),
             Request::ToggleFreeze if self.state.frozen => {
                 self.unfreeze()?;
                 Ok(Outcome::Unfrozen)
@@ -210,9 +218,9 @@ impl<B: RecorderBackend> Controller<B> {
     }
 
     /// Records a structured click/keystroke event only while actively recording
-    /// with the input overlay enabled.
+    /// video with the input overlay enabled.
     pub fn record_input_event(&mut self, event: InputEventKind) {
-        if self.state.phase == Phase::Recording && self.state.input_overlay {
+        if self.state.phase == Phase::Recording && self.state.input_overlay && !self.state.audio_only {
             self.backend.record_input_event(event);
         }
     }
@@ -220,10 +228,12 @@ impl<B: RecorderBackend> Controller<B> {
     /// Tray tooltip, carrying the recording indicator.
     pub fn tooltip(&self) -> String {
         let mut text = String::from("Video Prompting: ");
-        text.push_str(match self.state.phase {
-            Phase::Idle => "idle",
-            Phase::Recording => "● REC",
-            Phase::Paused => "❚❚ paused",
+        text.push_str(match (self.state.phase, self.state.audio_only) {
+            (Phase::Idle, _) => "idle",
+            (Phase::Recording, true) => "● REC (audio)",
+            (Phase::Recording, false) => "● REC",
+            (Phase::Paused, true) => "❚❚ paused (audio)",
+            (Phase::Paused, false) => "❚❚ paused",
         });
         if self.state.frozen {
             text.push_str(", canvas frozen");

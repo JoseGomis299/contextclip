@@ -161,8 +161,8 @@ fn tools_list_names_every_tool_with_an_object_schema() {
     let mut names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     names.sort();
     assert_eq!(names, vec![
-        "get_events", "get_frames", "get_latest_recording", "get_recording", "get_screenshot",
-        "get_transcript", "get_video", "list_recordings", "save_review",
+        "get_audio", "get_events", "get_frames", "get_latest_recording", "get_recording",
+        "get_screenshot", "get_transcript", "get_video", "list_recordings", "save_review",
         "search_recordings", "start_recording",
     ]);
     for tool in tools {
@@ -764,6 +764,66 @@ fn transcript_tail_past_duration_never_dead_ends_and_save_review_rejects_extra_m
     );
     assert_eq!(bad_review["isError"], true);
     assert!(text_of(&bad_review).contains("unknown field `extra`"));
+}
+
+#[test]
+fn audio_only_recording_reports_audio_media_serves_get_audio_and_refuses_video_tools() {
+    let root = TempRoot::new();
+    let library = Library::open(root.path()).unwrap();
+    let pkg = library
+        .create_recording(NewRecording {
+            title: "Voice note".into(),
+            source: "audio only (microphone + system)".into(),
+            audio: vec![AudioSource::Microphone, AudioSource::System],
+        })
+        .unwrap();
+    std::fs::write(pkg.narration(), b"RIFF....WAVE").unwrap();
+    std::fs::write(pkg.system_audio(), b"RIFF....WAVE").unwrap();
+    library
+        .finalize(
+            pkg.id(),
+            Finalization {
+                duration: Duration::from_secs(12),
+                encoder: "audio-only (wav)".into(),
+                frames_written: 0,
+                frames_dropped: 0,
+            },
+        )
+        .unwrap();
+    let id = pkg.id().to_string();
+
+    let meta = call(root.path(), &FakeApp::answering(Ok(false)), "get_recording", json!({"id": id}));
+    assert_eq!(meta["structuredContent"]["recording"]["media"], "audio");
+    assert_eq!(meta["structuredContent"]["recording"]["audio_files"], json!(["narration.wav", "system.wav"]));
+
+    // Video tools fail before asking approval on audio-only recordings.
+    let declined = FakeApp::answering(Ok(false));
+    let no_vid = call(root.path(), &declined, "get_video", json!({"id": id}));
+    assert_eq!(no_vid["isError"], true);
+    assert!(text_of(&no_vid).contains("audio-only"));
+    let no_frames = call(root.path(), &declined, "get_frames", json!({"id": id, "from_ms": 0, "to_ms": 5000}));
+    assert_eq!(no_frames["isError"], true);
+    assert!(text_of(&no_frames).contains("audio-only"));
+    assert!(declined.requests.borrow().is_empty(), "video tools must fail before approval");
+
+    // get_audio requires approval and returns resource_link for narration.wav / system.wav.
+    let refused = call(root.path(), &declined, "get_audio", json!({"id": id}));
+    assert_eq!(refused["isError"], true);
+    assert!(matches!(
+        &declined.requests.borrow()[0],
+        ControlRequest::AuthorizeShare { content: recorder_mcp::ShareContent::Audio, .. }
+    ));
+
+    let approved = FakeApp::answering(Ok(true));
+    let mic = call(root.path(), &approved, "get_audio", json!({"id": id}));
+    let link = mic["content"].as_array().unwrap().iter().find(|c| c["type"] == "resource_link").unwrap();
+    assert_eq!(link["name"], "narration.wav");
+    assert_eq!(link["mimeType"], "audio/wav");
+
+    let sys = call(root.path(), &approved, "get_audio", json!({"id": id, "track": "system"}));
+    let sys_link = sys["content"].as_array().unwrap().iter().find(|c| c["type"] == "resource_link").unwrap();
+    assert_eq!(sys_link["name"], "system.wav");
+    assert_eq!(sys_link["mimeType"], "audio/wav");
 }
 
 #[test]

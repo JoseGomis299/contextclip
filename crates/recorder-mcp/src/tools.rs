@@ -75,7 +75,8 @@ pub(crate) fn definitions() -> Value {
         tool("get_events", "Structured mouse clicks (button, x, y in source pixels) and pressed keys/shortcuts recorded during [from_ms, to_ms) on the pause-excluded media timeline (only recorded while input overlay is enabled; may omit intervals hidden for privacy). Needs the user's approval in the app for each call; page with next_from_ms.", json!({"id": id, "from_ms": ms("Start, default 0"), "to_ms": ms("End (exclusive), default end of recording")}), &["id"]),
         tool("get_screenshot", "One saved screenshot as a PNG image. Needs the user's approval in the app.", json!({"id": id, "number": {"type": "integer", "minimum": 1}}), &["id", "number"]),
         tool("get_frames", "Up to 8 still frames evenly spread over [from_ms, to_ms) of the video, as PNG images (max 1280 px wide). Visual cues in frames: cyan/orange/violet rings = left/right/middle clicks, bottom chips = pressed keys/shortcuts, yellow line = cursor trail, static base + marks = frozen canvas. Needs the user's approval in the app.", json!({"id": id, "from_ms": ms("Start"), "to_ms": ms("End (exclusive)"), "count": {"type": "integer", "minimum": 1, "maximum": 8, "description": "Default 4"}}), &["id", "from_ms", "to_ms"]),
-        tool("get_video", "A file link to the recording's video.mp4 (never inline). Needs the user's approval in the app.", json!({"id": id}), &["id"]),
+        tool("get_video", "A file link to the recording's video.mp4 (never inline; unavailable for audio-only recordings). Needs the user's approval in the app.", json!({"id": id}), &["id"]),
+        tool("get_audio", "A file link to a recording's WAV audio track (narration.wav for microphone or system.wav for audio-only system capture; never inline). Needs the user's approval in the app.", json!({"id": id, "track": {"type": "string", "enum": ["microphone", "system"], "description": "Optional track to open; defaults to microphone (narration.wav) if present, else system (system.wav)"}}), &["id"]),
         tool("start_recording", "Ask the user, in the app, to start a new recording. Returns whether they accepted; capture never starts without their confirmation.", json!({"description": {"type": "string", "description": "What to record and why, shown to the user"}}), &["description"]),
         tool("save_review", "Append your completed review of a recording: a short summary and key moments. Call once per review; this is the only way a review is saved.", json!({"id": id, "summary": {"type": "string"}, "key_moments": {"type": "array", "items": {"type": "object", "properties": {"at_ms": ms("Media time"), "note": {"type": "string"}}, "required": ["at_ms", "note"], "additionalProperties": false}}}), &["id", "summary"]),
     ])
@@ -106,6 +107,7 @@ pub(crate) fn call<C: AppControl>(cx: &Context<C>, params: &Value) -> Result<Val
         "get_screenshot" => get_screenshot(cx, args),
         "get_frames" => get_frames(cx, args),
         "get_video" => get_video(cx, args),
+        "get_audio" => get_audio(cx, args),
         "start_recording" => start_recording(cx, args),
         "save_review" => save_review(cx, args),
         _ => return Err(RpcError::new(-32602, format!("Unknown tool: {name}"))),
@@ -218,11 +220,20 @@ fn describe(library: &Library, id: RecordingId) -> Result<Value, String> {
         .iter()
         .map(|s| json!({"number": s.number, "media_time_ms": s.media_time_ms, "region": s.region}))
         .collect();
+    let mut audio_files = Vec::new();
+    if details.narration.is_some() {
+        audio_files.push("narration.wav");
+    }
+    if details.system_audio.is_some() {
+        audio_files.push("system.wav");
+    }
     Ok(json!({
         "id": m.id.to_string(),
         "title": m.title,
+        "media": if details.has_video { "video" } else { "audio" },
         "target": m.source,
         "audio": m.audio,
+        "audio_files": audio_files,
         "created_at_ms": m.created_at_ms,
         "finalized_at_ms": m.finalized_at_ms,
         "duration_ms": m.duration_ms,
@@ -560,11 +571,11 @@ fn get_frames<C: AppControl>(cx: &Context<C>, args: &Value) -> Outcome {
         Some(count) => count.as_u64().ok_or("`count` must be an integer from 1 to 8")?,
     };
     let (_, details) = details(cx, id)?;
+    if !details.has_video {
+        return Err(format!("Recording {id} is audio-only and has no video file."));
+    }
     let duration = details.metadata.duration_ms.unwrap_or(0);
     let times = plan_frames(from, to, count, duration)?;
-    if !details.video.is_file() {
-        return Err(format!("Recording {id} has no video file."));
-    }
     let scope = format!("{} frame(s) between {} and {}", times.len(), clock(from), clock(to));
     authorize(cx, &details, ShareContent::Frames, format!("{scope} of \"{}\"", details.metadata.title))?;
     let pngs = extract_frames(&details.video, &times).map_err(|e| {
@@ -582,6 +593,9 @@ fn get_frames<C: AppControl>(cx: &Context<C>, args: &Value) -> Outcome {
 fn get_video<C: AppControl>(cx: &Context<C>, args: &Value) -> Outcome {
     let id = recording_id(args)?;
     let (_, details) = details(cx, id)?;
+    if !details.has_video {
+        return Err(format!("Recording {id} is audio-only and has no video file."));
+    }
     let size = fs::metadata(&details.video)
         .ok()
         .filter(|m| m.is_file())
@@ -600,6 +614,56 @@ fn get_video<C: AppControl>(cx: &Context<C>, args: &Value) -> Outcome {
             "title": title,
             "description": format!("Screen recording {id}, {duration}"),
             "mimeType": "video/mp4",
+            "size": size,
+        }),
+    ]))
+}
+
+fn get_audio<C: AppControl>(cx: &Context<C>, args: &Value) -> Outcome {
+    let id = recording_id(args)?;
+    let track = match args.get("track") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if s == "microphone" => Some("microphone"),
+        Some(Value::String(s)) if s == "system" => Some("system"),
+        Some(_) => return Err("`track` must be \"microphone\" or \"system\"".into()),
+    };
+    let (_, details) = details(cx, id)?;
+    let (label, name, path) = match track {
+        Some("microphone") => (
+            "microphone",
+            "narration.wav",
+            details.narration.as_ref().ok_or_else(|| format!("Recording {id} has no microphone audio file."))?,
+        ),
+        Some("system") => (
+            "system",
+            "system.wav",
+            details.system_audio.as_ref().ok_or_else(|| format!("Recording {id} has no system audio file."))?,
+        ),
+        None => match (&details.narration, &details.system_audio) {
+            (Some(path), _) => ("microphone", "narration.wav", path),
+            (None, Some(path)) => ("system", "system.wav", path),
+            (None, None) => return Err(format!("Recording {id} has no standalone audio file.")),
+        },
+        _ => unreachable!(),
+    };
+    let size = fs::metadata(path)
+        .ok()
+        .filter(|m| m.is_file())
+        .ok_or_else(|| format!("Recording {id} has no {label} audio file."))?
+        .len();
+    let title = &details.metadata.title;
+    authorize(cx, &details, ShareContent::Audio, format!("{label} audio file of \"{title}\""))?;
+    let uri = file_uri(path);
+    let duration = clock(details.metadata.duration_ms.unwrap_or(0));
+    Ok(content_result(vec![
+        text(format!("Audio ({label}) of \"{title}\" ({duration}, {size} bytes): {uri}")),
+        json!({
+            "type": "resource_link",
+            "uri": uri,
+            "name": name,
+            "title": title,
+            "description": format!("Audio ({label}) of recording {id}, {duration}"),
+            "mimeType": "audio/wav",
             "size": size,
         }),
     ]))

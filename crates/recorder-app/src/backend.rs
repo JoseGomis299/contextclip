@@ -50,6 +50,10 @@ pub trait RecorderBackend {
     fn selected_source(&self) -> Option<&Source> {
         None
     }
+    /// True when the currently selected source is audio-only (no screen capture).
+    fn is_audio_only(&self) -> bool {
+        self.selected_source().is_some_and(Source::is_audio_only)
+    }
     fn set_audio_settings(&mut self, _settings: AudioSettings) {}
     /// Size of the recorded frames while recording; overlays use it.
     fn frame_size(&self) -> Option<Size> {
@@ -100,6 +104,9 @@ impl<B: RecorderBackend + ?Sized> RecorderBackend for Box<B> {
     }
     fn selected_source(&self) -> Option<&Source> {
         (**self).selected_source()
+    }
+    fn is_audio_only(&self) -> bool {
+        (**self).is_audio_only()
     }
     fn set_audio_settings(&mut self, settings: AudioSettings) {
         (**self).set_audio_settings(settings)

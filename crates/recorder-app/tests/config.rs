@@ -34,7 +34,7 @@ fn chords_reject_malformed_text() {
 fn defaults_are_the_documented_shortcuts() {
     let config = Config::default();
     let shown: Vec<_> = Action::ALL.iter().map(|&action| config.shortcut(action).to_string()).collect();
-    assert_eq!(shown, ["Ctrl+Alt+R", "Ctrl+Alt+P", "Ctrl+Alt+S", "Ctrl+Alt+D", "Ctrl+Alt+T", "Ctrl+Alt+K"]);
+    assert_eq!(shown, ["Ctrl+Alt+R", "Ctrl+Alt+P", "Ctrl+Alt+S", "Ctrl+Alt+D", "Ctrl+Alt+T", "Ctrl+Alt+K", "Ctrl+Alt+A"]);
 }
 
 #[test]
@@ -53,7 +53,7 @@ fn config_errors_name_the_line_and_problem() {
     assert_eq!(error, ConfigError::UnknownAction { line: 2, name: "zoom".into() });
     assert_eq!(
         error.to_string(),
-        "config line 2: unknown action `zoom` (expected start_stop, pause_resume, screenshot, freeze_canvas, cursor_trail or input_overlay)"
+        "config line 2: unknown action `zoom` (expected start_stop, pause_resume, screenshot, freeze_canvas, cursor_trail, input_overlay or audio_only)"
     );
 
     let error = Config::parse("[shortcuts]\npause_resume = \"Ctrl+Alt\"\n").unwrap_err();

@@ -98,3 +98,24 @@ fn audio_sources_map_to_the_library_labels() {
     assert_eq!(library_source(AudioSource::Application), recorder_library::AudioSource::Application);
     assert_eq!(library_source(AudioSource::System), recorder_library::AudioSource::System);
 }
+
+#[test]
+fn audio_only_sources_plan_exact_chosen_tracks_and_ignore_screen_settings() {
+    use recorder_app::sources::AudioOnlyMode;
+    use recorder_audio::CaptureSource;
+
+    let muted_settings = AudioSettings { microphone: false, application: false, system: false };
+    let mic = Source::audio_only(AudioOnlyMode::Microphone);
+    let both = Source::audio_only(AudioOnlyMode::MicrophoneAndSystem);
+    let sys = Source::audio_only(AudioOnlyMode::System);
+
+    assert!(mic.is_audio_only() && both.is_audio_only() && sys.is_audio_only());
+    assert_ne!(mic.handle, both.handle);
+    assert_ne!(both.handle, sys.handle);
+    assert_eq!(audio_plan(&mic, &muted_settings), vec![CaptureSource::Microphone]);
+    assert_eq!(audio_plan(&both, &muted_settings), vec![CaptureSource::Microphone, CaptureSource::SystemMix]);
+    assert_eq!(audio_plan(&sys, &muted_settings), vec![CaptureSource::SystemMix]);
+    assert_eq!(mic.description(), "audio only (microphone)");
+    assert_eq!(both.description(), "audio only (microphone + system)");
+    assert_eq!(sys.description(), "audio only (system)");
+}
