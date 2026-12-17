@@ -96,7 +96,14 @@ impl Writer {
             let input = video_type(&MFVideoFormat_RGB32, size, fps)?;
             // Positive stride: rows are top-down, as captured.
             input.SetUINT32(&MF_MT_DEFAULT_STRIDE, size.width * 4)?;
-            sink.SetInputMediaType(video, &input, None)?;
+            // A key frame every second: frame extraction seeks to the key
+            // frame before a time and decodes forward from there, and
+            // encoders default to several seconds between key frames.
+            let mut encoding = None;
+            MFCreateAttributes(&mut encoding, 1)?;
+            let encoding = encoding.ok_or_else(|| windows::core::Error::from(E_POINTER))?;
+            encoding.SetUINT32(&CODECAPI_AVEncMPVGOPSize, fps)?;
+            sink.SetInputMediaType(video, &input, &encoding)?;
 
             let mut audio = Vec::with_capacity(tracks.len());
             for format in tracks {
@@ -396,6 +403,149 @@ mod tests {
             buffer.Lock(&mut data, None, Some(&mut len)).unwrap();
             assert_eq!(std::slice::from_raw_parts(data, len as usize), &[1, 2, 3, 4]);
             buffer.Unlock().unwrap();
+        }
+    }
+
+    /// Writes `frames` frames of a changing 320x240 picture at 30 fps and
+    /// returns the timestamps (100 ns) of the key frames in the file.
+    fn key_frames_of_a_written_clip(frames: u32) -> Vec<i64> {
+        use crate::media::FramePacer;
+        let path = std::env::temp_dir().join(format!("recorder-capture-gop-{}.mp4", std::process::id()));
+        let (size, fps) = (FrameSize::new(320, 240), 30);
+        let _apartment = Apartment::new(RO_INIT_MULTITHREADED).unwrap();
+        let _mf = MediaFoundation::startup().unwrap();
+        let writer = Writer::create(&path, size, fps, 1_000_000, &[]).unwrap();
+        let mut pacer = FramePacer::new(fps);
+        for frame in 0..frames {
+            let due = pacer.poll(Duration::from_millis(u64::from(frame) * 1000 / 30 + 1)).unwrap();
+            writer
+                .write_video(due.pts, pacer.frame_duration(), |sample| {
+                    let bytes: Vec<u8> = (0..sample.len()).map(|i| (i as u32 / 4 + frame * 9) as u8).collect();
+                    init_bytes(sample, &bytes);
+                })
+                .unwrap();
+        }
+        writer.finalize().unwrap();
+        // SAFETY: plain source reader calls on this thread.
+        let keys = unsafe {
+            let video = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+            let reader = MFCreateSourceReaderFromURL(&HSTRING::from(path.as_os_str()), None).unwrap();
+            let mut keys = Vec::new();
+            loop {
+                let (mut flags, mut timestamp, mut sample) = (0u32, 0i64, None);
+                reader.ReadSample(video, 0, None, Some(&mut flags), Some(&mut timestamp), Some(&mut sample)).unwrap();
+                if sample.is_some_and(|s| s.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) != 0) {
+                    keys.push(timestamp);
+                }
+                if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+                    break keys;
+                }
+            }
+        };
+        let _ = std::fs::remove_file(&path);
+        keys
+    }
+
+    #[test]
+    fn recordings_have_a_key_frame_at_least_every_second() {
+        let keys = key_frames_of_a_written_clip(150);
+        assert_eq!(keys.first(), Some(&0));
+        let gaps: Vec<i64> = keys.windows(2).map(|pair| pair[1] - pair[0]).collect();
+        assert!(keys.len() >= 5 && gaps.iter().all(|&gap| gap <= 10_000_000), "key frames at {keys:?}");
+    }
+
+    /// Benchmark input, not a check: a deterministic screen-like 1080p30 clip
+    /// written through the recorder's own `Writer` (same settings, bitrate
+    /// heuristic and constant-frame-rate timestamps as a recording). Frame `i`
+    /// shows `i` as 16 black/white 48 px blocks at the top left (bit 0 first)
+    /// so frame extraction can be checked against the frame on screen.
+    /// `RECORDER_BENCH_CLIP` (default: a file in the temp dir, kept and
+    /// printed) and `RECORDER_BENCH_SECONDS` (default 90).
+    #[test]
+    #[ignore = "writes a large synthetic benchmark MP4; run with --release"]
+    fn write_synthetic_benchmark_clip() {
+        use crate::media::{default_bitrate, FramePacer};
+        let seconds: u32 = std::env::var("RECORDER_BENCH_SECONDS").ok().and_then(|s| s.parse().ok()).unwrap_or(90);
+        let path = std::env::var_os("RECORDER_BENCH_CLIP").map(std::path::PathBuf::from).unwrap_or_else(|| {
+            std::env::temp_dir().join(format!("recorder-bench-{}.mp4", std::process::id()))
+        });
+        let (size, fps) = (FrameSize::new(1920, 1080), 30u32);
+        let _apartment = Apartment::new(RO_INIT_MULTITHREADED).unwrap();
+        let _mf = MediaFoundation::startup().unwrap();
+        let writer = Writer::create(&path, size, fps, default_bitrate(size.width, size.height, fps), &[]).unwrap();
+        let encoder = writer.encoder.clone();
+        let background = synthetic_background(size);
+        let mut pacer = FramePacer::new(fps);
+        let started = std::time::Instant::now();
+        for frame in 0..seconds * fps {
+            // The recorder's pacer polled at each slot start, never late.
+            let slot = Duration::from_nanos(u64::from(frame) * 1_000_000_000 / u64::from(fps) + 1);
+            let due = pacer.poll(slot).expect("one due frame per slot");
+            assert_eq!(due.skipped, 0);
+            writer
+                .write_video(due.pts, pacer.frame_duration(), |sample| {
+                    draw_synthetic_frame(init_bytes(sample, &background), &background, size, frame);
+                })
+                .unwrap();
+        }
+        writer.finalize().unwrap();
+        let bytes = std::fs::metadata(&path).unwrap().len();
+        eprintln!(
+            "synthetic clip: {} ({} frames, {seconds} s, {bytes} bytes, {encoder}, written in {:.1} s)",
+            path.display(),
+            seconds * fps,
+            started.elapsed().as_secs_f64()
+        );
+    }
+
+    /// Light background with dark "text" runs, like an editor or browser.
+    fn synthetic_background(size: FrameSize) -> Vec<u8> {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut bgra = vec![0xf0u8; size.byte_len()];
+        let (cell_w, cell_h) = (9usize, 18usize);
+        for row in 0..size.height as usize / cell_h {
+            for col in 0..size.width as usize / cell_w {
+                if next() % 3 == 0 {
+                    continue;
+                }
+                let shade = (next() % 96) as u8;
+                for y in row * cell_h + 4..row * cell_h + 14 {
+                    let start = (y * size.width as usize + col * cell_w + 1) * 4;
+                    bgra[start..start + 7 * 4].chunks_exact_mut(4).for_each(|p| p.copy_from_slice(&[shade, shade, shade, 255]));
+                }
+            }
+        }
+        bgra
+    }
+
+    /// A scrolling panel, a bouncing square and the frame-number marker.
+    fn draw_synthetic_frame(out: &mut [u8], background: &[u8], size: FrameSize, frame: u32) {
+        let width = size.width as usize;
+        let (left, right, top, bottom) = (1000usize, 1800usize, 200usize, 900usize);
+        for y in top..bottom {
+            let source = top + (y - top + frame as usize * 3) % (bottom - top);
+            let (dst, src) = ((y * width + left) * 4, (source * width + left) * 4);
+            out[dst..dst + (right - left) * 4].copy_from_slice(&background[src..src + (right - left) * 4]);
+        }
+        let travel = frame as usize * 7 % 1400;
+        let x0 = 100 + if travel < 700 { travel } else { 1400 - travel };
+        let color = [(frame * 5 % 256) as u8, 80, (255 - frame * 3 % 256) as u8, 255];
+        fill(out, width, (x0, 600, 160, 160), color);
+        for bit in 0..16 {
+            let on = frame >> bit & 1 == 1;
+            fill(out, width, (16 + bit * 56, 16, 48, 48), if on { [255; 4] } else { [0, 0, 0, 255] });
+        }
+    }
+
+    fn fill(out: &mut [u8], width: usize, (x, y, w, h): (usize, usize, usize, usize), color: [u8; 4]) {
+        for row in y..y + h {
+            out[(row * width + x) * 4..(row * width + x + w) * 4].chunks_exact_mut(4).for_each(|p| p.copy_from_slice(&color));
         }
     }
 

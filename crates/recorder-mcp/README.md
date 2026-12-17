@@ -172,4 +172,9 @@ cargo test --manifest-path crates/recorder-mcp/Cargo.toml
 # Real Media Foundation frame extraction:
 VIDEO_PROMPTING_SAMPLE_MP4='C:\path\to\clip.mp4' \
   cargo test --manifest-path crates/recorder-mcp/Cargo.toml -- --ignored
+# Synthetic 1080p30 frame-extraction benchmark (generate clip via recorder-capture):
+RECORDER_BENCH_CLIP='C:\path\to\bench.mp4' \
+  cargo test --release -p recorder-capture --lib writer::tests::write_synthetic_benchmark_clip -- --ignored --nocapture
+RECORDER_BENCH_CLIP='C:\path\to\bench.mp4' \
+  cargo test --release -p recorder-mcp --test frames benchmark_frame_extraction -- --ignored --nocapture
 ```
