@@ -13,6 +13,15 @@ use crate::{
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 const STDERR_TAIL_BYTES: usize = 4096;
 
+/// Observed milestones of one local Whisper attempt (not percentage estimates).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TranscriptionStep {
+    CheckingInstallation,
+    NormalizingAudio,
+    RunningWhisper,
+    ReadingOutput,
+}
+
 /// Transcribes `request.wav` with `config`, or with the environment when `None`.
 ///
 /// A missing executable or model is `Ok(TranscriptionStatus::Unavailable)`.
@@ -21,6 +30,16 @@ pub fn transcribe(
     config: Option<&WhisperConfig>,
     request: &TranscriptionRequest,
 ) -> Result<TranscriptionStatus, TranscribeError> {
+    transcribe_with_steps(config, request, |_| {})
+}
+
+/// Like [`transcribe`], reporting milestones synchronously on the calling thread.
+pub fn transcribe_with_steps(
+    config: Option<&WhisperConfig>,
+    request: &TranscriptionRequest,
+    mut step: impl FnMut(TranscriptionStep),
+) -> Result<TranscriptionStatus, TranscribeError> {
+    step(TranscriptionStep::CheckingInstallation);
     let resolved = match config {
         Some(config) => config.check().map(|()| config.clone()),
         None => WhisperConfig::from_env(),
@@ -30,6 +49,7 @@ pub fn transcribe(
         Err(reason) => return Ok(TranscriptionStatus::Unavailable(reason)),
     };
 
+    step(TranscriptionStep::NormalizingAudio);
     let scratch = tempfile::Builder::new().prefix("recorder-transcribe-").tempdir()?;
     let wav = scratch.path().join("input-16k.wav");
     normalize_wav(&request.wav, &wav)?;
@@ -60,6 +80,7 @@ pub fn transcribe(
         .spawn()
         .map_err(|error| TranscribeError::Spawn { cli: config.cli.clone(), error })?;
 
+    step(TranscriptionStep::RunningWhisper);
     let deadline = Instant::now() + config.timeout;
     let status = loop {
         if let Some(status) = child.try_wait()? {
@@ -82,10 +103,12 @@ pub fn transcribe(
         });
     }
 
-    let mut json_path = prefix.into_os_string();
-    json_path.push(".json");
-    let json_path = std::path::PathBuf::from(json_path);
-    let json = std::fs::read(&json_path).map_err(|_| TranscribeError::MissingOutput(json_path))?;
+    step(TranscriptionStep::ReadingOutput);
+    let json_path = prefix.with_extension("json");
+    let json = std::fs::read(&json_path).map_err(|_| TranscribeError::MissingOutput {
+        path: json_path,
+        stderr_tail: stderr_tail(&stderr_path),
+    })?;
     let transcript = parse_whisper_json(&json, request.source, request.media_origin)?;
     // The transcript is valid even if best-effort temp cleanup fails.
     let _ = scratch.close();

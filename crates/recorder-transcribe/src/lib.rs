@@ -17,7 +17,7 @@ use std::time::Duration;
 pub use recorder_library::{AudioSource, Transcript, TranscriptSegment};
 
 pub use audio::{WHISPER_SAMPLE_RATE, downmix_resample, normalize_wav};
-pub use runner::transcribe;
+pub use runner::{TranscriptionStep, transcribe, transcribe_with_steps};
 pub use whisper_json::parse_whisper_json;
 
 /// Environment variable naming the `whisper-cli` executable.
@@ -79,8 +79,8 @@ pub enum TranscribeError {
     TimedOut { after: Duration, stderr_tail: String },
     #[error("whisper exited with {code:?}; stderr: {stderr_tail}")]
     Failed { code: Option<i32>, stderr_tail: String },
-    #[error("whisper produced no JSON output at {0:?}")]
-    MissingOutput(PathBuf),
+    #[error("whisper produced no JSON output at {path:?}; stderr: {stderr_tail}")]
+    MissingOutput { path: PathBuf, stderr_tail: String },
     #[error("cannot parse whisper JSON: {0}")]
     ParseOutput(#[from] serde_json::Error),
 }

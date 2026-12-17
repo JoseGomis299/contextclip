@@ -5,12 +5,14 @@
 use std::cell::RefCell;
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use recorder_app::backend::{BackendError, Frame, RecorderBackend};
 use recorder_app::session::{
-    LibraryBackend, library_root, Media, MediaSession, StartRequest, Started, TranscriptOutcome, Transcriber,
+    LibraryBackend, library_root, Media, MediaSession, ProcessingStage, StartRequest, Started, TranscriptOutcome,
+    Transcriber, TranscriptionStep,
 };
 use recorder_app::sources::{AudioSettings, ScreenRect, Source, SourceKind};
 use recorder_audio::CaptureSource;
@@ -29,6 +31,7 @@ struct Script {
     fail_start: bool,
     fail_stop: bool,
     narration: bool,
+    loopback_wav: Option<recorder_audio::AudioSource>,
     /// Raised by the running session, e.g. a device unplugged mid-recording.
     runtime_notice: Option<String>,
 }
@@ -42,6 +45,7 @@ struct FakeMedia {
 struct FakeSession {
     calls: Calls,
     package: RecordingPackage,
+    audio_only: bool,
     script: Script,
 }
 
@@ -59,7 +63,9 @@ impl Media for FakeMedia {
             return Err("no capture device".into());
         }
         let package = create(&self.script.recorded)?;
-        let session = FakeSession { calls: self.calls.clone(), package, script: self.script.clone() };
+        let session = FakeSession {
+            calls: self.calls.clone(), package, audio_only: request.source.is_audio_only(), script: self.script.clone(),
+        };
         Ok(Started { session, notices: self.script.notices.clone() })
     }
 
@@ -104,9 +110,26 @@ impl MediaSession for FakeSession {
         if self.script.fail_stop {
             return Err("sink writer failed".into());
         }
-        std::fs::write(self.package.video(), b"mp4").unwrap();
+        if !self.audio_only {
+            std::fs::write(self.package.video(), b"mp4").unwrap();
+        }
         if self.script.narration {
             std::fs::write(self.package.narration(), b"wav").unwrap();
+        }
+        if let Some(source) = self.script.loopback_wav {
+            let path = if self.audio_only {
+                self.package.system_audio()
+            } else {
+                self.package.directory().join("loopback.wav")
+            };
+            let mut wav = recorder_audio::WavWriter::create(
+                path, 16_000, 1, recorder_audio::WavSampleFormat::Pcm16,
+            ).unwrap();
+            wav.write_chunk(&recorder_audio::AudioChunk {
+                source, sample_rate: 16_000, channels: 1,
+                samples: vec![0.1; 16_000], media_time: Duration::ZERO,
+            }).unwrap();
+            wav.finalize().unwrap();
         }
         Ok(Finalization {
             duration: Duration::from_millis(15_000),
@@ -126,12 +149,16 @@ fn frame() -> Frame {
 struct FakeTranscriber {
     outcome: TranscriptOutcome,
     seen: Mutex<Vec<String>>,
+    gate: Mutex<Option<Receiver<()>>>,
 }
 
 impl Transcriber for FakeTranscriber {
     fn transcribe(&self, narration: &Path) -> TranscriptOutcome {
         let name = narration.file_name().unwrap().to_string_lossy().into_owned();
         self.seen.lock().unwrap().push(name);
+        if let Some(gate) = self.gate.lock().unwrap().take() {
+            gate.recv_timeout(Duration::from_secs(3)).expect("Stop waited for Whisper");
+        }
         self.outcome.clone()
     }
 }
@@ -172,7 +199,7 @@ fn rig(script: Script, outcome: TranscriptOutcome) -> Rig {
     let calls = Calls::default();
     let requests = Rc::default();
     let media = FakeMedia { calls: calls.clone(), script, requests: Rc::clone(&requests) };
-    let transcriber = Arc::new(FakeTranscriber { outcome, seen: Mutex::default() });
+    let transcriber = Arc::new(FakeTranscriber { outcome, seen: Mutex::default(), gate: Mutex::default() });
     let mut backend = LibraryBackend::new(library.clone(), media, transcriber.clone());
     backend.select_source(window()).unwrap();
     Rig { _dir: dir, library, calls, requests, transcriber, backend }
@@ -220,7 +247,11 @@ fn start_needs_a_source_and_the_source_is_fixed_while_recording() {
     let dir = tempfile::tempdir().unwrap();
     let library = Library::open(dir.path()).unwrap();
     let media = FakeMedia { calls: Calls::default(), script: recorded_mic(), requests: Rc::default() };
-    let transcriber = Arc::new(FakeTranscriber { outcome: TranscriptOutcome::Failed("x".into()), seen: Mutex::default() });
+    let transcriber = Arc::new(FakeTranscriber {
+        outcome: TranscriptOutcome::Failed("x".into()),
+        seen: Mutex::default(),
+        gate: Mutex::default(),
+    });
     let mut backend = LibraryBackend::new(library, media, transcriber);
     assert_eq!(backend.start(), Err(BackendError("no recording source selected".into())));
 
@@ -310,11 +341,27 @@ fn screenshot_of_a_frame_without_pixels_is_refused() {
 
 #[test]
 fn completed_transcription_is_stored_after_the_video_is_already_visible() {
-    let mut rig = rig(recorded_mic(), TranscriptOutcome::Completed(transcript()));
+    let mut rig = rig(Script {
+        recorded: vec![AudioSource::Microphone, AudioSource::Application],
+        loopback_wav: Some(recorder_audio::AudioSource::Application),
+        ..recorded_mic()
+    }, TranscriptOutcome::Completed(transcript()));
+    let (release, gate) = mpsc::channel();
+    *rig.transcriber.gate.lock().unwrap() = Some(gate);
+    let updates = rig.backend.subscribe_to_processing();
     rig.backend.start().unwrap();
-    rig.backend.stop().unwrap();
+    assert_eq!(rig.backend.stop(), Ok(()));
     let id = rig.library.latest().unwrap().expect("visible before transcription").id;
+    assert_eq!(rig.library.transcript(id).unwrap(), None);
+    assert_eq!(updates.try_recv().unwrap().stage, ProcessingStage::Finalized);
+    assert!(updates.try_recv().is_err());
+
+    release.send(()).unwrap();
     rig.backend.wait_for_transcriptions();
+    assert_eq!(
+        updates.try_iter().map(|event| event.stage).collect::<Vec<_>>(),
+        [ProcessingStage::SavingTranscript, ProcessingStage::Completed { has_segments: true }],
+    );
     assert_eq!(*rig.transcriber.seen.lock().unwrap(), ["narration.wav"]);
     assert_eq!(rig.library.transcript(id).unwrap(), Some(transcript()));
     assert!(rig.backend.take_notices().is_empty());
@@ -326,14 +373,27 @@ fn unavailable_or_failed_transcription_keeps_the_recording_and_tells_the_user() 
         (TranscriptOutcome::Unavailable("whisper-cli not configured".into()), "Transcription unavailable: whisper-cli not configured"),
         (TranscriptOutcome::Failed("whisper exited with 3".into()), "Transcription failed: whisper exited with 3"),
     ] {
+        let terminal = match &outcome {
+            TranscriptOutcome::Unavailable(_) => ProcessingStage::Unavailable(notice.into()),
+            _ => ProcessingStage::Failed(notice.into()),
+        };
         let mut rig = rig(recorded_mic(), outcome);
+        let updates = rig.backend.subscribe_to_processing();
         rig.backend.start().unwrap();
-        rig.backend.stop().unwrap();
+        assert_eq!(rig.backend.stop(), Ok(()));
         rig.backend.wait_for_transcriptions();
         let latest = rig.library.latest().unwrap().unwrap();
         assert_eq!(latest.state, RecordingState::Finalized);
+        assert_eq!(rig.library.list().unwrap().recordings.len(), 1);
         assert_eq!(rig.library.transcript(latest.id).unwrap(), None);
+        let files = rig.library.get(latest.id).unwrap();
+        assert_eq!(std::fs::read(files.narration.unwrap()).unwrap(), b"wav");
+        assert_eq!(std::fs::read(files.video).unwrap(), b"mp4");
         assert_eq!(rig.backend.take_notices(), [notice]);
+        assert_eq!(
+            updates.try_iter().map(|event| (event.id, event.stage)).collect::<Vec<_>>(),
+            [(latest.id, ProcessingStage::Finalized), (latest.id, terminal)],
+        );
     }
 }
 
@@ -341,11 +401,140 @@ fn unavailable_or_failed_transcription_keeps_the_recording_and_tells_the_user() 
 fn without_narration_there_is_nothing_to_transcribe() {
     let script = Script { narration: false, recorded: vec![], ..Script::default() };
     let mut rig = rig(script, TranscriptOutcome::Completed(transcript()));
+    let updates = rig.backend.subscribe_to_processing();
     rig.backend.start().unwrap();
     rig.backend.stop().unwrap();
     rig.backend.wait_for_transcriptions();
     assert!(rig.transcriber.seen.lock().unwrap().is_empty());
-    assert!(rig.library.latest().unwrap().is_some());
+    let latest = rig.library.latest().unwrap().unwrap();
+    assert_eq!(rig.library.transcript(latest.id).unwrap(), None);
+    assert!(rig.backend.take_notices().is_empty());
+    assert_eq!(
+        updates.try_iter().map(|event| event.stage).collect::<Vec<_>>(),
+        [ProcessingStage::Finalized, ProcessingStage::SkippedNoAudio],
+    );
+}
+
+#[test]
+fn stopping_system_audio_launches_local_whisper_and_publishes_system_segments() {
+    use recorder_app::sources::AudioOnlyMode;
+    use recorder_app::transcription::WhisperTranscriber;
+    use recorder_transcribe::WhisperConfig;
+
+    let dir = tempfile::tempdir().unwrap();
+    let model = dir.path().join("model.bin");
+    std::fs::write(&model, b"fixture").unwrap();
+    let json = r#"{"result":{"language":"es"},"transcription":[{"offsets":{"from":100,"to":500},"text":" audio del sistema "}]}"#;
+    let cli = if cfg!(windows) {
+        let path = dir.path().join("whisper.cmd");
+        std::fs::write(&path, format!(
+            "@echo off\r\nif not exist \"%~2\" exit /b 2\r\nif not exist \"%~4\" exit /b 3\r\n> \"%~7.json\" echo {json}\r\n"
+        )).unwrap();
+        path
+    } else {
+        let path = dir.path().join("whisper-cli");
+        std::fs::write(&path, format!(
+            "#!/bin/sh\n[ -f \"$2\" ] && [ -f \"$4\" ] && printf '%s' '{json}' > \"$7.json\"\n"
+        )).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        path
+    };
+    let library = Library::open(dir.path().join("library")).unwrap();
+    let mut backend = LibraryBackend::new(
+        library.clone(),
+        FakeMedia {
+            calls: Calls::default(),
+            requests: Rc::default(),
+            script: Script {
+                recorded: vec![AudioSource::System],
+                loopback_wav: Some(recorder_audio::AudioSource::System),
+                ..Script::default()
+            },
+        },
+        Arc::new(WhisperTranscriber::with_config(WhisperConfig::new(cli, model))),
+    );
+    backend.select_source(Source::audio_only(AudioOnlyMode::System)).unwrap();
+    let updates = backend.subscribe_to_processing();
+    backend.start().unwrap();
+    assert_eq!(backend.stop(), Ok(()));
+    let latest = library.latest().unwrap().unwrap();
+    assert_eq!(latest.state, RecordingState::Finalized);
+    assert_eq!(latest.audio, [AudioSource::System]);
+    let details = library.get(latest.id).unwrap();
+    let wav = details.system_audio.unwrap();
+    let raw = std::fs::read(&wav).unwrap();
+    assert!(details.narration.is_none());
+    assert!(!details.has_video);
+
+    backend.wait_for_transcriptions();
+    use ProcessingStage::*;
+    use TranscriptionStep::*;
+    let system = |step| Transcribing { source: AudioSource::System, step };
+    assert_eq!(
+        updates.try_iter().map(|event| (event.id, event.stage)).collect::<Vec<_>>(),
+        [
+            Finalized, system(CheckingInstallation), system(NormalizingAudio), system(RunningWhisper),
+            system(ReadingOutput), SavingTranscript, Completed { has_segments: true },
+        ].map(|stage| (latest.id, stage)),
+    );
+    assert_eq!(backend.take_notices(), Vec::<String>::new());
+    assert_eq!(std::fs::read(wav).unwrap(), raw);
+    assert_eq!(library.transcript(latest.id).unwrap(), Some(Transcript {
+        language: Some("es".into()),
+        segments: vec![TranscriptSegment {
+            start_ms: 100,
+            end_ms: 500,
+            source: AudioSource::System,
+            text: "audio del sistema".into(),
+        }],
+    }));
+}
+
+#[test]
+fn window_loopback_without_a_narration_file_is_application_audio_not_system_audio() {
+    let mut rig = rig(Script {
+        recorded: vec![AudioSource::Microphone, AudioSource::Application],
+        loopback_wav: Some(recorder_audio::AudioSource::Application),
+        ..Script::default()
+    }, TranscriptOutcome::Completed(transcript()));
+    rig.backend.start().unwrap();
+    assert_eq!(rig.backend.stop(), Ok(()));
+    rig.backend.wait_for_transcriptions();
+    let latest = rig.library.latest().unwrap().unwrap();
+    let files = rig.library.get(latest.id).unwrap();
+    assert!(files.has_video);
+    assert!(files.narration.is_none() && files.system_audio.is_none());
+    assert_eq!(*rig.transcriber.seen.lock().unwrap(), ["loopback.wav"]);
+    let mut expected = transcript();
+    expected.segments[0].source = AudioSource::Application;
+    assert_eq!(rig.library.transcript(latest.id).unwrap(), Some(expected));
+    assert!(rig.backend.take_notices().is_empty());
+}
+
+#[test]
+fn empty_narration_tries_loopback_and_an_empty_result_is_not_reported_as_speech() {
+    let empty = Transcript { language: Some("es".into()), segments: Vec::new() };
+    let mut rig = rig(Script {
+        recorded: vec![AudioSource::Microphone, AudioSource::Application],
+        loopback_wav: Some(recorder_audio::AudioSource::Application),
+        ..recorded_mic()
+    }, TranscriptOutcome::Completed(empty.clone()));
+    let updates = rig.backend.subscribe_to_processing();
+    rig.backend.start().unwrap();
+    assert_eq!(rig.backend.stop(), Ok(()));
+    rig.backend.wait_for_transcriptions();
+    let latest = rig.library.latest().unwrap().unwrap();
+    assert_eq!(*rig.transcriber.seen.lock().unwrap(), ["narration.wav", "loopback.wav"]);
+    assert_eq!(rig.library.transcript(latest.id).unwrap(), Some(empty));
+    assert!(rig.backend.take_notices().is_empty());
+    assert_eq!(
+        updates.try_iter().last().unwrap().stage,
+        ProcessingStage::Completed { has_segments: false },
+    );
 }
 
 #[test]

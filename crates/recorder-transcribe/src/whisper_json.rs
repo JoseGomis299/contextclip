@@ -16,7 +16,6 @@ struct Output {
     params: Option<Language>,
     #[serde(default)]
     result: Option<Language>,
-    #[serde(default)]
     transcription: Vec<Segment>,
 }
 

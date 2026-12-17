@@ -5,8 +5,9 @@
 //!
 //! Every planned audio source gets its own 48 kHz stereo AAC track in
 //! `video.mp4`; microphone chunks are also written in their native format to
-//! `narration.wav` (gaps filled with silence, so file time = media time),
-//! which is what gets transcribed.
+//! `narration.wav`. Captured loopback goes to `loopback.wav` for video or
+//! `system.wav` for audio-only capture. WAV gaps are filled with silence,
+//! so file time = media time for local transcription.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -24,7 +25,7 @@ use windows::Storage::Streams::{DataReader, InMemoryRandomAccessStream};
 
 use crate::audio_mix::{StereoConverter, TRACK_FORMAT, aligned_clock};
 use crate::backend::Frame;
-use crate::session::{Media, MediaSession, StartRequest, Started};
+use crate::session::{Media, MediaSession, StartRequest, Started, video_loopback_wav};
 use crate::sources::{SourceKind, library_source, plan_after_audio_error};
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -103,7 +104,7 @@ impl Media for WindowsMedia {
             let recorder = Arc::new(Recorder::start(target, options).map_err(|error| error.to_string())?);
             let size = recorder.source_size();
             let frame_size = Size::new(size.width, size.height).ok_or("the source has no pixels")?;
-            sink.attach_video(Arc::clone(&recorder), tracks, package.narration());
+            sink.attach_video(Arc::clone(&recorder), tracks, package.narration(), video_loopback_wav(&package));
             *lock(&clock) = aligned_clock(recorder.position(), Instant::now());
             let session = LiveSession { recorder: Some(recorder), audio, clock, sink, frame_size, next_id: 0 };
             Ok(Started { session, notices })
@@ -246,16 +247,17 @@ impl MediaSession for LiveSession {
         if let Some(audio) = audio {
             audio.stop();
         }
-        let (narration, system_wav) = sink.detach();
+        let (narration, loopback) = sink.detach();
         if let Some(narration) = narration
             && let Err(error) = narration.finalize()
         {
             eprintln!("narration.wav not finalized: {error}");
         }
-        if let Some(system_wav) = system_wav
-            && let Err(error) = system_wav.finalize()
+        if let Some(loopback) = loopback
+            && let Err(error) = loopback.finalize()
         {
-            eprintln!("system.wav not finalized: {error}");
+            let name = if recorder.is_some() { "loopback.wav" } else { "system.wav" };
+            eprintln!("{name} not finalized: {error}");
         }
         match recorder {
             Some(recorder) => {
@@ -296,14 +298,13 @@ struct SinkState {
     narration_path: Option<PathBuf>,
     narration: Option<WavWriter>,
     narration_failed: bool,
-    system_path: Option<PathBuf>,
-    system: Option<WavWriter>,
-    system_failed: bool,
+    loopback_path: Option<PathBuf>,
+    loopback: Option<WavWriter>,
+    loopback_failed: bool,
 }
 
-/// Receives audio on the capture threads: microphone to `narration.wav`,
-/// system audio in audio-only mode to `system.wav`, and every source to its
-/// MP4 track when recording video.
+/// Receives audio on the capture threads: microphone and loopback to
+/// separate WAVs and, when recording video, to their respective MP4 tracks.
 #[derive(Default)]
 struct AudioSink {
     state: Mutex<SinkState>,
@@ -315,12 +316,15 @@ impl AudioSink {
         lock(&self.notices).push(message);
     }
 
-    fn attach_video(&self, recorder: Arc<Recorder>, tracks: Vec<Track>, narration: PathBuf) {
+    fn attach_video(
+        &self, recorder: Arc<Recorder>, tracks: Vec<Track>, narration: PathBuf, loopback: PathBuf,
+    ) {
         let mut state = lock(&self.state);
         state.active = true;
         state.recorder = Some(recorder);
         state.tracks = tracks;
         state.narration_path = Some(narration);
+        state.loopback_path = Some(loopback);
     }
 
     fn attach_audio_only(&self, narration: PathBuf, system: PathBuf) {
@@ -329,7 +333,7 @@ impl AudioSink {
         state.recorder = None;
         state.tracks.clear();
         state.narration_path = Some(narration);
-        state.system_path = Some(system);
+        state.loopback_path = Some(system);
     }
 
     /// Releases the recorder and hands back any open WAV writers.
@@ -337,7 +341,7 @@ impl AudioSink {
         let mut state = lock(&self.state);
         state.active = false;
         state.recorder = None;
-        (state.narration.take(), state.system.take())
+        (state.narration.take(), state.loopback.take())
     }
 
     fn on_event(&self, event: AudioEvent) {
@@ -359,14 +363,11 @@ impl AudioSink {
                     self.notice(format!("Narration not saved: {error}"));
                 }
             }
-        }
-        if state.recorder.is_none() && chunk.source == AudioKind::System {
-            if let Err(error) = write_wav_slot(&mut state.system, &state.system_path, &mut state.system_failed, chunk) {
-                if !std::mem::replace(&mut state.system_failed, true) {
-                    self.notice(format!("System audio not saved: {error}"));
-                }
-            }
-            return;
+        } else if let Err(error) = write_wav_slot(
+            &mut state.loopback, &state.loopback_path, &mut state.loopback_failed, chunk,
+        ) && !std::mem::replace(&mut state.loopback_failed, true)
+        {
+            self.notice(format!("{} not saved: {error}", kind_name(chunk.source)));
         }
         let Some(recorder) = state.recorder.clone() else { return };
         let Some(track) = state.tracks.iter_mut().find(|track| track.source == chunk.source) else { return };

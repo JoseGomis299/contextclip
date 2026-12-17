@@ -4,11 +4,11 @@ use std::path::Path;
 use std::time::Duration;
 
 use recorder_library::AudioSource;
-use recorder_transcribe::{TranscriptionRequest, TranscriptionStatus, Unavailable, WhisperConfig, transcribe};
+use recorder_transcribe::{TranscriptionRequest, TranscriptionStatus, Unavailable, WhisperConfig, transcribe_with_steps};
 
-use crate::session::{TranscriptOutcome, Transcriber};
+use crate::session::{TranscriptOutcome, Transcriber, TranscriptionStep};
 
-/// Transcribes the narration (microphone) with whisper.cpp, configured by
+/// Transcribes a captured WAV with whisper.cpp, configured by
 /// `VIDEO_PROMPTING_WHISPER_CLI` / `VIDEO_PROMPTING_WHISPER_MODEL` unless a
 /// config is given.
 #[derive(Default)]
@@ -29,13 +29,18 @@ impl WhisperTranscriber {
 
 impl Transcriber for WhisperTranscriber {
     fn transcribe(&self, narration: &Path) -> TranscriptOutcome {
-        // The narration WAV starts at media time zero (gaps are silence).
-        let request = TranscriptionRequest {
-            wav: narration.to_path_buf(),
-            source: AudioSource::Microphone,
-            media_origin: Duration::ZERO,
-        };
-        match transcribe(self.config.as_ref(), &request) {
+        self.transcribe_audio(narration, AudioSource::Microphone, &mut |_| {})
+    }
+
+    fn transcribe_audio(
+        &self,
+        wav: &Path,
+        source: AudioSource,
+        step: &mut dyn FnMut(TranscriptionStep),
+    ) -> TranscriptOutcome {
+        // Captured WAVs start at media time zero (gaps are silence).
+        let request = TranscriptionRequest { wav: wav.to_path_buf(), source, media_origin: Duration::ZERO };
+        match transcribe_with_steps(self.config.as_ref(), &request, step) {
             Ok(TranscriptionStatus::Completed(transcript)) => TranscriptOutcome::Completed(transcript),
             Ok(TranscriptionStatus::Unavailable(why)) => TranscriptOutcome::Unavailable(unavailable_reason(&why)),
             Err(error) => TranscriptOutcome::Failed(error.to_string()),

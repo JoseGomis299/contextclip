@@ -255,6 +255,24 @@ fn non_zero_exit_is_an_error_carrying_stderr() {
 }
 
 #[test]
+fn zero_exit_without_output_still_reports_whisper_stderr() {
+    let (_dir, config, request) = fake_setup(
+        "echo failed to process audio 1>&2\nexit /b 0",
+        "echo 'failed to process audio' >&2\nexit 0",
+    );
+    let error = transcribe(Some(&config), &request).unwrap_err().to_string();
+    assert!(error.starts_with("whisper produced no JSON output"));
+    assert!(error.ends_with("; stderr: failed to process audio"), "{error}");
+}
+
+#[test]
+fn incomplete_json_is_not_an_empty_transcript() {
+    let bogus = br#"{"result":{"language":"es"}}"#;
+    let error = parse_whisper_json(bogus, AudioSource::System, Duration::ZERO).unwrap_err();
+    assert!(error.to_string().contains("missing field `transcription`"), "{error}");
+}
+
+#[test]
 fn hung_process_is_killed_after_timeout() {
     let (_dir, mut config, request) = fake_setup(
         "echo loading model 1>&2\n:spin\ngoto spin",

@@ -2,13 +2,14 @@
 //!
 //! [`LibraryBackend`] owns the order of things — create the package, record
 //! into it, finalize with the encoder's report so the video is visible
-//! immediately, then transcribe `narration.wav` on a background thread — and
-//! delegates capture to a [`Media`] implementation (`crate::media` on
-//! Windows) and Whisper to a [`Transcriber`]. Transcription never affects the
-//! finalized recording: its problems only become notices.
+//! immediately, then transcribe the captured audio on a background thread —
+//! and delegates capture to a [`Media`] implementation (`crate::media` on
+//! Windows) and Whisper to a [`Transcriber`]. Transcription never affects
+//! whether a recording can be finalized.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -17,8 +18,9 @@ use recorder_audio::CaptureSource;
 use recorder_interaction::{RegionCapture, RgbaLayer, Size};
 use recorder_library::{
     AudioSource, Finalization, InputEvent, InputEventKind, InputLog, Library, NewRecording, PixelRegion,
-    RecordingPackage, Transcript,
+    RecordingId, RecordingPackage, Transcript,
 };
+pub use recorder_transcribe::TranscriptionStep;
 
 /// Upper bound on structured input events stored per recording in `events.json`.
 const MAX_RECORDED_EVENTS: usize = 50_000;
@@ -106,6 +108,47 @@ pub enum TranscriptOutcome {
 pub trait Transcriber: Send + Sync + 'static {
     /// Transcribes the narration WAV; media time zero is its first sample.
     fn transcribe(&self, narration: &Path) -> TranscriptOutcome;
+
+    /// Transcribes one source without conflating loopback with narration.
+    fn transcribe_audio(
+        &self,
+        wav: &Path,
+        source: AudioSource,
+        _step: &mut dyn FnMut(TranscriptionStep),
+    ) -> TranscriptOutcome {
+        let mut outcome = self.transcribe(wav);
+        if let TranscriptOutcome::Completed(transcript) = &mut outcome {
+            for segment in &mut transcript.segments {
+                segment.source = source;
+            }
+        }
+        outcome
+    }
+}
+
+/// Processing milestones after Stop. `Completed`, `SkippedNoAudio`,
+/// `Unavailable`, and `Failed` are terminal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProcessingStage {
+    Finalized,
+    Transcribing { source: AudioSource, step: TranscriptionStep },
+    SavingTranscript,
+    Completed { has_segments: bool },
+    SkippedNoAudio,
+    Unavailable(String),
+    Failed(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProcessingUpdate {
+    pub id: RecordingId,
+    pub stage: ProcessingStage,
+}
+
+/// Local transcription input for video loopback. `system.wav` remains the
+/// audio-only export; this sidecar is not exposed as audio by the MCP API.
+pub(crate) fn video_loopback_wav(package: &RecordingPackage) -> PathBuf {
+    package.directory().join("loopback.wav")
 }
 
 struct Active<S> {
@@ -122,6 +165,7 @@ pub struct LibraryBackend<M: Media> {
     source: Option<Source>,
     active: Option<Active<M::Session>>,
     notices: Arc<Mutex<Vec<String>>>,
+    processing: Option<Sender<ProcessingUpdate>>,
     transcriptions: Vec<JoinHandle<()>>,
 }
 
@@ -135,12 +179,21 @@ impl<M: Media> LibraryBackend<M> {
             source: None,
             active: None,
             notices: Arc::default(),
+            processing: None,
             transcriptions: Vec::new(),
         }
     }
 
     pub fn library(&self) -> &Library {
         &self.library
+    }
+
+    /// Subscribes the desktop shell before recording starts. Drain with
+    /// `try_iter` on the UI timer; keep display state keyed by recording id.
+    pub fn subscribe_to_processing(&mut self) -> Receiver<ProcessingUpdate> {
+        let (sender, receiver) = mpsc::channel();
+        self.processing = Some(sender);
+        receiver
     }
 
     /// Waits for every background transcription started so far.
@@ -158,28 +211,84 @@ impl<M: Media> LibraryBackend<M> {
         self.active.as_mut().map(|active| &mut active.session).ok_or_else(|| BackendError("not recording".into()))
     }
 
-    fn transcribe_in_background(&mut self, package: &RecordingPackage) {
-        let narration = package.narration();
-        if !narration.is_file() {
+    fn transcribe_in_background(&mut self, package: RecordingPackage, audio: Vec<AudioSource>) {
+        let id = package.id();
+        let sender = self.processing.clone();
+        let report = move |stage| {
+            if let Some(sender) = &sender {
+                let _ = sender.send(ProcessingUpdate { id, stage });
+            }
+        };
+        report(ProcessingStage::Finalized);
+        if audio.is_empty() {
+            report(ProcessingStage::SkippedNoAudio);
             return;
         }
-        let (library, id) = (self.library.clone(), package.id());
+        let library = self.library.clone();
         let (transcriber, notices) = (Arc::clone(&self.transcriber), Arc::clone(&self.notices));
+        let report_worker = report.clone();
         let spawned = std::thread::Builder::new().name("transcription".into()).spawn(move || {
-            match transcriber.transcribe(&narration) {
+            let terminal = match transcribe_recording(transcriber.as_ref(), &package, &audio, &report_worker) {
                 TranscriptOutcome::Completed(transcript) => {
-                    if let Err(error) = library.write_transcript(id, &transcript) {
-                        push(&notices, format!("Transcript not saved: {error}"));
+                    report_worker(ProcessingStage::SavingTranscript);
+                    match library.write_transcript(id, &transcript) {
+                        Ok(()) => ProcessingStage::Completed { has_segments: !transcript.segments.is_empty() },
+                        Err(error) => ProcessingStage::Failed(format!("Transcript not saved: {error}")),
                     }
                 }
-                TranscriptOutcome::Unavailable(why) => push(&notices, format!("Transcription unavailable: {why}")),
-                TranscriptOutcome::Failed(why) => push(&notices, format!("Transcription failed: {why}")),
+                TranscriptOutcome::Unavailable(why) => {
+                    ProcessingStage::Unavailable(format!("Transcription unavailable: {why}"))
+                }
+                TranscriptOutcome::Failed(why) => ProcessingStage::Failed(format!("Transcription failed: {why}")),
+            };
+            if let ProcessingStage::Unavailable(message) | ProcessingStage::Failed(message) = &terminal {
+                push(&notices, message.clone());
             }
+            report_worker(terminal);
         });
         match spawned {
             Ok(handle) => self.transcriptions.push(handle),
-            Err(error) => self.notify(format!("Transcription failed: {error}")),
+            Err(error) => {
+                let message = format!("Transcription failed: {error}");
+                self.notify(message.clone());
+                report(ProcessingStage::Failed(message));
+            }
         }
+    }
+}
+
+fn transcribe_recording(
+    transcriber: &dyn Transcriber,
+    package: &RecordingPackage,
+    audio: &[AudioSource],
+    report: &impl Fn(ProcessingStage),
+) -> TranscriptOutcome {
+    let run = |wav: &Path, source| {
+        transcriber.transcribe_audio(wav, source, &mut |step| {
+            report(ProcessingStage::Transcribing { source, step });
+        })
+    };
+    // Keep narration as the primary transcript (it is also used for dictation).
+    // Try loopback if narration is absent or Whisper returned no segments.
+    let narration = package.narration();
+    let mut empty_narration = None;
+    if audio.contains(&AudioSource::Microphone) && narration.is_file() {
+        match run(&narration, AudioSource::Microphone) {
+            TranscriptOutcome::Completed(transcript) if transcript.segments.is_empty() => {
+                empty_narration = Some(transcript);
+            }
+            outcome => return outcome,
+        }
+    }
+    if let Some(&source) = audio.iter().find(|&&source| source != AudioSource::Microphone) {
+        let wav = if package.video().is_file() { video_loopback_wav(package) } else { package.system_audio() };
+        if wav.is_file() {
+            return run(&wav, source);
+        }
+    }
+    match empty_narration {
+        Some(transcript) => TranscriptOutcome::Completed(transcript),
+        None => TranscriptOutcome::Unavailable("no recorded WAV is available".into()),
     }
 }
 
@@ -237,7 +346,7 @@ impl<M: Media> RecorderBackend for LibraryBackend<M> {
         let finalized = stopped
             .and_then(|report| self.library.finalize(package.id(), report).map_err(|error| error.to_string()));
         match finalized {
-            Ok(_) => self.transcribe_in_background(&package),
+            Ok(metadata) => self.transcribe_in_background(package, metadata.audio),
             Err(error) => self.notify(format!("Recording could not be finalized: {error}")),
         }
         Ok(())
