@@ -19,20 +19,15 @@ use recorder_audio::{
 };
 use recorder_capture::{AudioFormat, CaptureTarget, FrameSize, Recorder, RecorderError, RecordingOptions, TrackId};
 use recorder_interaction::{ComposedFrame, RgbaLayer, Size};
-use recorder_library::{AudioSource, Finalization, RecordingPackage};
+use recorder_library::{AudioSource, Finalization};
 use windows::Graphics::Imaging::{BitmapAlphaMode, BitmapEncoder, BitmapPixelFormat};
 use windows::Storage::Streams::{DataReader, InMemoryRandomAccessStream};
 
 use crate::audio_mix::{StereoConverter, TRACK_FORMAT, aligned_clock};
 use crate::backend::Frame;
-use crate::session::{Media, MediaSession, StartRequest, Started, StoppedSession, video_loopback_wav};
+use crate::session::{Media, MediaSession, StartRequest, Started, StartedPackage, video_loopback_wav};
 use crate::sources::{SourceKind, library_source, plan_after_audio_error};
-use crate::transcription::{PreviewSummary, live_caption_text, preview_source, unavailable_reason};
-use recorder_transcribe::{EngineProfile, LiveUpdate, LiveWhisper};
-
-/// A caption older than this (about two preview windows without speech) is
-/// cleared instead of being shown as if it were current.
-const CAPTION_STALE_AFTER: Duration = Duration::from_secs(9);
+use crate::transcription::LiveAudioTap;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -55,7 +50,7 @@ impl Media for WindowsMedia {
     fn start(
         &mut self,
         request: StartRequest<'_>,
-        create: &mut dyn FnMut(&[AudioSource]) -> Result<RecordingPackage, String>,
+        create: &mut dyn FnMut(&[AudioSource]) -> Result<StartedPackage, String>,
     ) -> Result<Started<LiveSession>, String> {
         let source = request.source;
         let audio_only = source.is_audio_only();
@@ -97,28 +92,8 @@ impl Media for WindowsMedia {
             return Err("no requested audio source could be opened for audio-only recording".into());
         }
         let recorded: Vec<AudioSource> = plan.iter().map(|s| library_source(s.audio_source())).collect();
-        let package = create(&recorded)?;
-        // Local preview of one already captured source; it never opens a device.
-        // Reuses the shared WhisperEngine when supplied so the post-Stop final
-        // pass inherits the warm whisper-server with zero model reload.
-        let live = request.live_transcription.then(|| preview_source(&recorded)).flatten().and_then(|source| {
-            let started = match request.live_engine.clone() {
-                Some(engine) => LiveWhisper::start_with_engine(engine, source),
-                None => LiveWhisper::start(None, source),
-            };
-            match started {
-                Ok(live) => Some((source, Arc::new(live))),
-                Err(error) => {
-                    notices.push(format!("Live transcription unavailable: {error}"));
-                    None
-                }
-            }
-        });
-        let live_source = live.as_ref().map(|(source, _)| *source);
-        sink.set_preview_source(live_source);
-        let _replaced = sink.set_live(live.clone());
-        drop(_replaced);
-        let live = live.map(|(_, live)| live);
+        let StartedPackage { package, live_tap } = create(&recorded)?;
+        sink.set_live_tap(live_tap);
 
         if let Some(target) = target {
             let mut options = RecordingOptions::new(package.video());
@@ -137,8 +112,7 @@ impl Media for WindowsMedia {
             sink.attach_video(Arc::clone(&recorder), tracks, package.narration(), video_loopback_wav(&package));
             *lock(&clock) = aligned_clock(recorder.position(), Instant::now());
             let session = LiveSession {
-                recorder: Some(recorder), audio, clock, sink, frame_size, next_id: 0, live,
-                deferred_live: Vec::new(), live_source, preview_windows: 0, caption: None,
+                recorder: Some(recorder), audio, clock, sink, frame_size, next_id: 0,
             };
             Ok(Started { session, notices })
         } else {
@@ -146,8 +120,7 @@ impl Media for WindowsMedia {
             *lock(&clock) = aligned_clock(Duration::ZERO, Instant::now());
             let frame_size = Size::new(1, 1).expect("non-zero");
             let session = LiveSession {
-                recorder: None, audio, clock, sink, frame_size, next_id: 0, live,
-                deferred_live: Vec::new(), live_source, preview_windows: 0, caption: None,
+                recorder: None, audio, clock, sink, frame_size, next_id: 0,
             };
             Ok(Started { session, notices })
         }
@@ -181,61 +154,9 @@ pub struct LiveSession {
     sink: Arc<AudioSink>,
     frame_size: Size,
     next_id: u64,
-    /// Local Whisper preview of one recorded source, when enabled in setup.
-    live: Option<Arc<LiveWhisper>>,
-    /// Cancelled preview handles deferred so neither the capture thread nor
-    /// the UI thread blocks joining a worker queued behind an overlapping pass.
-    deferred_live: Vec<Arc<LiveWhisper>>,
-    /// The source that live preview was started for, if any.
-    live_source: Option<AudioSource>,
-    /// Number of preview windows received during this recording.
-    preview_windows: usize,
-    /// Latest caption and when it arrived.
-    caption: Option<(String, Instant)>,
 }
 
 impl LiveSession {
-    /// Cancels and detaches the preview without dropping the last
-    /// `Arc<LiveWhisper>` on the capture or UI thread; deferred handles are
-    /// handed off on Stop (or dropped after `audio.stop()` on abnormal Drop).
-    fn stop_live(&mut self) {
-        // 1. Cancel via borrow while `self.live` keeps refcount >= 2.
-        if let Some(live) = &self.live {
-            live.cancel();
-        }
-        // 2. Detach from `AudioSink` outside its mutex BEFORE touching `self.live`,
-        //    so a WASAPI capture thread can never drop the last `Arc<LiveWhisper>`.
-        if let Some((_, sink_live)) = self.sink.set_live(None) {
-            self.deferred_live.push(sink_live);
-        }
-        self.deferred_live.extend(self.sink.take_retired_live());
-        // 3. Move `self.live` into `deferred_live` instead of blocking the UI
-        //    thread in `LiveWhisper::drop`.
-        if let Some(live) = self.live.take() {
-            self.deferred_live.push(live);
-        }
-        self.caption = None;
-    }
-
-    fn build_preview_summary(&self) -> Option<PreviewSummary> {
-        let source = self.live_source?;
-        let state = lock(&self.sink.state);
-        Some(PreviewSummary {
-            // `LiveWhisper` always runs `EngineProfile::Preview` over 4-second
-            // windows, so the lossless reuse gate always runs `EngineProfile::Final`
-            // on the finalized WAV while reusing the warm `whisper-server`.
-            profile: EngineProfile::Preview,
-            source,
-            window_count: self.preview_windows,
-            decoded_frames: 0,
-            total_frames: state.preview_total_frames,
-            dropped_packets: state.preview_dropped_packets,
-            discontinuities: state.preview_discontinuities,
-            interrupted: state.preview_interrupted,
-            transcript: None,
-        })
-    }
-
     /// Application and system audio go silent while the canvas is frozen;
     /// the microphone keeps narrating.
     fn mute_sources(&self, muted: bool) {
@@ -248,23 +169,14 @@ impl LiveSession {
 
 impl Drop for LiveSession {
     fn drop(&mut self) {
-        // Cancel first, detach from sink outside its lock, stop WASAPI capture
-        // threads, then drop any remaining `LiveWhisper` handles.
-        self.stop_live();
         if let Some(audio) = self.audio.take() {
             audio.stop();
         }
-        self.deferred_live.clear();
     }
 }
 
 impl MediaSession for LiveSession {
     fn pause(&mut self) -> Result<(), String> {
-        // Media time excludes the pause, so the preview must not join across it.
-        if let Some(live) = &self.live {
-            live.mark_discontinuity();
-            lock(&self.sink.state).preview_discontinuities += 1;
-        }
         // Audio first, so no chunk is stamped after the video stops.
         if let Some(audio) = &self.audio {
             audio.pause();
@@ -343,37 +255,6 @@ impl MediaSession for LiveSession {
         std::mem::take(&mut *lock(&self.sink.notices))
     }
 
-    fn live_caption(&mut self) -> Option<String> {
-        let live = self.live.as_ref()?;
-        match live.try_update() {
-            Some(LiveUpdate::Transcript(transcript)) => {
-                self.preview_windows += 1;
-                if let Some(caption) = live_caption_text(&transcript) {
-                    self.caption = Some((caption, Instant::now()));
-                }
-            }
-            Some(LiveUpdate::Unavailable(why)) => {
-                lock(&self.sink.state).preview_interrupted = true;
-                self.sink.notice(format!("Live transcription unavailable: {}", unavailable_reason(&why)));
-                self.stop_live();
-            }
-            Some(LiveUpdate::Failed(error)) => {
-                lock(&self.sink.state).preview_interrupted = true;
-                self.sink.notice(format!("Live transcription stopped: {error}"));
-                self.stop_live();
-            }
-            None => {}
-        }
-        if self.caption.as_ref().is_some_and(|(_, at)| at.elapsed() >= CAPTION_STALE_AFTER) {
-            self.caption = None;
-        }
-        if lock(&self.sink.state).live.is_none() && self.live.is_some() {
-            // The sink stopped the preview to protect the recording.
-            self.stop_live();
-        }
-        self.caption.as_ref().map(|(caption, _)| caption.clone())
-    }
-
     fn closing_notices(&mut self) -> Vec<String> {
         let dropped = lock(&self.sink.state).mux_dropped;
         if dropped.is_zero() {
@@ -382,35 +263,13 @@ impl MediaSession for LiveSession {
         vec![format!("video.mp4 is missing {:.1} s of audio because the encoder fell behind.", dropped.as_secs_f64())]
     }
 
-    fn preview_summary(&mut self) -> Option<PreviewSummary> {
-        self.build_preview_summary()
-    }
-
-    fn take_cleanup(&mut self) -> Option<Box<dyn Send>> {
-        self.stop_live();
-        let cleanup = std::mem::take(&mut self.deferred_live);
-        (!cleanup.is_empty()).then(|| Box::new(cleanup) as Box<dyn Send>)
-    }
-
-    fn stop(self) -> Result<Finalization, String> {
-        let StoppedSession { finalization, cleanup, .. } = self.stop_with_handoff();
-        drop(cleanup);
-        finalization
-    }
-
-    fn stop_with_handoff(mut self) -> StoppedSession {
-        // 1 & 2. Cancel preview and detach from `AudioSink` without dropping any
-        // `Arc<LiveWhisper>` on the UI or capture thread.
-        let cleanup = self.take_cleanup();
+    fn stop(mut self) -> Result<Finalization, String> {
         let recorder = self.recorder.take();
         let audio = self.audio.take();
-        // 3. Audio first: its threads are joined BEFORE joining LiveWhisper, so
-        // no chunk is in flight and all frames are accounted for.
+        // Audio first so all WASAPI capture threads exit before finalizing WAVs.
         if let Some(audio) = audio {
             audio.stop();
         }
-        // 4. Sample preview telemetry strictly after audio capture has stopped.
-        let preview_summary = self.build_preview_summary();
         let (narration, loopback) = self.sink.detach();
         if let Some(narration) = narration
             && let Err(error) = narration.finalize()
@@ -423,7 +282,7 @@ impl MediaSession for LiveSession {
             let name = if recorder.is_some() { "loopback.wav" } else { "system.wav" };
             eprintln!("{name} not finalized: {error}");
         }
-        let finalization = match recorder {
+        match recorder {
             Some(recorder) => {
                 match Arc::try_unwrap(recorder).map_err(|_| "the recorder is still in use".to_string()) {
                     Ok(recorder) => recorder.stop().map_err(|error| error.to_string()).map(|report| Finalization {
@@ -444,8 +303,7 @@ impl MediaSession for LiveSession {
                     frames_dropped: 0,
                 })
             }
-        };
-        StoppedSession { finalization, preview_summary, cleanup }
+        }
     }
 }
 
@@ -471,19 +329,8 @@ struct SinkState {
     mux_overrun_reported: bool,
     /// Total audio the overloaded encoder rejected from video.mp4.
     mux_dropped: Duration,
-    /// The previewed source and its worker; packets are offered, never awaited.
-    live: Option<(AudioSource, Arc<LiveWhisper>)>,
-    /// Preview workers retired on capture-thread overrun; held here so a WASAPI
-    /// capture thread never drops an `Arc<LiveWhisper>` (inside or outside the lock).
-    retired_live: Vec<Arc<LiveWhisper>>,
-    /// The audio source preview was attached to (preserved even after cancel so
-    /// `preview_total_frames` keeps counting every frame written until Stop).
-    preview_source: Option<AudioSource>,
-    /// Telemetry for the lossless preview-reuse gate at Stop.
-    preview_total_frames: u64,
-    preview_dropped_packets: u64,
-    preview_discontinuities: u64,
-    preview_interrupted: bool,
+    /// Non-blocking live-caption audio tap; packets are offered, never awaited.
+    live_tap: Option<LiveAudioTap>,
 }
 
 /// Receives audio on the capture threads: microphone and loopback to
@@ -499,23 +346,8 @@ impl AudioSink {
         lock(&self.notices).push(message);
     }
 
-    fn set_preview_source(&self, source: Option<AudioSource>) {
-        lock(&self.state).preview_source = source;
-    }
-
-    /// Replaces the live preview handle and returns the previous one so it is
-    /// never dropped while `self.state` is locked.
-    fn set_live(
-        &self,
-        live: Option<(AudioSource, Arc<LiveWhisper>)>,
-    ) -> Option<(AudioSource, Arc<LiveWhisper>)> {
-        std::mem::replace(&mut lock(&self.state).live, live)
-    }
-
-    /// Takes any preview handles retired on overrun so they are dropped outside
-    /// `self.state` and off the WASAPI capture thread.
-    fn take_retired_live(&self) -> Vec<Arc<LiveWhisper>> {
-        std::mem::take(&mut lock(&self.state).retired_live)
+    fn set_live_tap(&self, live_tap: Option<LiveAudioTap>) {
+        lock(&self.state).live_tap = live_tap;
     }
 
     fn attach_video(
@@ -543,6 +375,7 @@ impl AudioSink {
         let mut state = lock(&self.state);
         state.active = false;
         state.recorder = None;
+        state.live_tap = None;
         (state.narration.take(), state.loopback.take())
     }
 
@@ -559,16 +392,10 @@ impl AudioSink {
         if !state.active {
             return;
         }
-        if state.preview_source == Some(library_source(chunk.source)) {
-            state.preview_total_frames = state.preview_total_frames.saturating_add(chunk.frames() as u64);
-        }
-        if let Some((source, live)) = &state.live
-            && *source == library_source(chunk.source)
+        if let Some(tap) = &state.live_tap
+            && tap.source() == library_source(chunk.source)
         {
-            // Non-blocking; a busy preview simply skips this packet.
-            if !live.try_push(&chunk.samples, chunk.sample_rate, chunk.channels, chunk.media_time) {
-                state.preview_dropped_packets = state.preview_dropped_packets.saturating_add(1);
-            }
+            tap.push(chunk.sample_rate, chunk.channels, chunk.media_time, &chunk.samples);
         }
         if chunk.source == AudioKind::Microphone {
             if let Err(error) = write_wav_slot(&mut state.narration, &state.narration_path, &mut state.narration_failed, chunk) {
@@ -597,12 +424,9 @@ impl AudioSink {
                     let frames = chunk.frames() as f64;
                     state.mux_dropped += Duration::from_secs_f64(frames / f64::from(chunk.sample_rate.max(1)));
                     // The preview competes for CPU; give it up so the recording keeps up.
-                    if let Some((_, live)) = state.live.take() {
-                        state.preview_interrupted = true;
-                        live.cancel();
-                        // Never drop `Arc<LiveWhisper>` inside `self.state` or on the
-                        // WASAPI capture thread; `LiveSession` reaps it on Stop/Drop.
-                        state.retired_live.push(live);
+                    if let Some(tap) = state.live_tap.take()
+                        && tap.cancel()
+                    {
                         self.notice("Live transcription stopped so the recording can keep up; \
                             the full transcript is still made after Stop.".into());
                     }

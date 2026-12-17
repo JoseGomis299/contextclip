@@ -13,11 +13,11 @@ use recorder_app::backend::{BackendError, Frame, RecorderBackend};
 use recorder_app::config::{Config, VideoSettings};
 use recorder_app::control::{Decision, PruneResult};
 use recorder_app::session::{
-    LibraryBackend, library_root, Media, MediaSession, ProcessingStage, StartRequest, Started, TranscriptOutcome,
-    Transcriber, TranscriptionStep,
+    LibraryBackend, library_root, Media, MediaSession, ProcessingStage, StartRequest, Started, StartedPackage,
+    TranscriptOutcome, Transcriber, TranscriptionStep,
 };
 use recorder_app::sources::{AudioSettings, ScreenRect, Source, SourceKind};
-use recorder_app::transcription::{PreviewSummary, WhisperTranscriber};
+use recorder_app::transcription::{LiveAudioTap, LivePreview, WhisperTranscriber};
 use recorder_audio::CaptureSource;
 use recorder_interaction::{ComposedFrame, PixelRect, RegionCapture, RgbaLayer, Size};
 use recorder_library::{
@@ -40,9 +40,7 @@ struct Script {
     /// A summary the session reports only when the recording ends.
     closing_notice: Option<String>,
     /// Overrides the live preview's caption while it runs (shared with the test).
-    caption: Rc<RefCell<Option<String>>>,
-    /// Optional preview summary returned by `FakeSession::preview_summary`.
-    preview_summary: Option<PreviewSummary>,
+    caption: Arc<Mutex<Option<String>>>,
 }
 
 struct FakeMedia {
@@ -58,7 +56,6 @@ struct FakeSession {
     package: RecordingPackage,
     audio_only: bool,
     script: Script,
-    live_transcription: bool,
     overlay_ptrs: Rc<RefCell<Vec<Option<usize>>>>,
 }
 
@@ -68,21 +65,24 @@ impl Media for FakeMedia {
     fn start(
         &mut self,
         request: StartRequest<'_>,
-        create: &mut dyn FnMut(&[AudioSource]) -> Result<RecordingPackage, String>,
+        create: &mut dyn FnMut(&[AudioSource]) -> Result<StartedPackage, String>,
     ) -> Result<Started<FakeSession>, String> {
         self.requests.borrow_mut().push(request.audio.clone());
         self.video_requests.borrow_mut().push(request.video);
         self.calls.borrow_mut().push(format!("start {}", request.source.name));
-        if request.live_transcription {
-            self.calls.borrow_mut().push("preview requested".into());
-        }
         if std::mem::take(&mut self.script.fail_start) {
             return Err("no capture device".into());
         }
-        let package = create(&self.script.recorded)?;
+        let StartedPackage { package, live_tap } = create(&self.script.recorded)?;
+        if live_tap.is_some() {
+            self.calls.borrow_mut().push("preview requested".into());
+        }
         let session = FakeSession {
-            calls: self.calls.clone(), package, audio_only: request.source.is_audio_only(), script: self.script.clone(),
-            live_transcription: request.live_transcription, overlay_ptrs: Rc::clone(&self.overlay_ptrs),
+            calls: self.calls.clone(),
+            package,
+            audio_only: request.source.is_audio_only(),
+            script: self.script.clone(),
+            overlay_ptrs: Rc::clone(&self.overlay_ptrs),
         };
         Ok(Started { session, notices: self.script.notices.clone() })
     }
@@ -124,15 +124,8 @@ impl MediaSession for FakeSession {
     fn take_notices(&mut self) -> Vec<String> {
         self.script.runtime_notice.take().into_iter().collect()
     }
-    fn live_caption(&mut self) -> Option<String> {
-        let caption = self.script.caption.borrow().clone();
-        self.live_transcription.then(|| caption.unwrap_or_else(|| "local provisional text".into()))
-    }
     fn closing_notices(&mut self) -> Vec<String> {
         self.script.closing_notice.take().into_iter().collect()
-    }
-    fn preview_summary(&mut self) -> Option<PreviewSummary> {
-        self.script.preview_summary.take()
     }
     fn stop(self) -> Result<Finalization, String> {
         self.calls.borrow_mut().push("stop".into());
@@ -175,10 +168,37 @@ fn frame() -> Frame {
     ComposedFrame { id: 1, media_time: Duration::from_millis(15_000), size: Size::new(4, 2).unwrap(), image }
 }
 
+struct FakeLivePreview {
+    caption: Arc<Mutex<Option<String>>>,
+}
+
+impl LivePreview for FakeLivePreview {
+    fn try_push(&self, _samples: &[f32], _sample_rate: u32, _channels: u16, _media_time: Duration) -> bool {
+        true
+    }
+    fn mark_discontinuity(&self) {}
+    fn cancel(&self) {}
+    fn try_update(&self) -> Option<recorder_transcribe::LiveUpdate> {
+        let raw = self.caption.lock().unwrap().clone();
+        let text = raw.unwrap_or_else(|| "local provisional text".into());
+        let text = text.strip_prefix("Live: ").unwrap_or(&text).to_owned();
+        Some(recorder_transcribe::LiveUpdate::Transcript(Transcript {
+            language: None,
+            segments: vec![TranscriptSegment {
+                start_ms: 0,
+                end_ms: 1_000,
+                source: AudioSource::Microphone,
+                text,
+            }],
+        }))
+    }
+}
+
 struct FakeTranscriber {
     outcome: TranscriptOutcome,
     seen: Mutex<Vec<String>>,
     gate: Mutex<Option<Receiver<()>>>,
+    caption: Arc<Mutex<Option<String>>>,
 }
 
 impl Transcriber for FakeTranscriber {
@@ -189,6 +209,14 @@ impl Transcriber for FakeTranscriber {
             gate.recv_timeout(Duration::from_secs(3)).expect("Stop waited for Whisper");
         }
         self.outcome.clone()
+    }
+
+    fn start_live(
+        &self,
+        _source: AudioSource,
+        _engine: Option<Arc<recorder_transcribe::WhisperEngine>>,
+    ) -> Result<Box<dyn LivePreview>, String> {
+        Ok(Box::new(FakeLivePreview { caption: Arc::clone(&self.caption) }))
     }
 }
 
@@ -222,7 +250,7 @@ struct Rig {
     overlay_ptrs: Rc<RefCell<Vec<Option<usize>>>>,
     transcriber: Arc<FakeTranscriber>,
     backend: LibraryBackend<FakeMedia>,
-    script_caption: Rc<RefCell<Option<String>>>,
+    script_caption: Arc<Mutex<Option<String>>>,
 }
 
 fn rig(script: Script, outcome: TranscriptOutcome) -> Rig {
@@ -232,7 +260,7 @@ fn rig(script: Script, outcome: TranscriptOutcome) -> Rig {
     let requests = Rc::default();
     let video_requests = Rc::default();
     let overlay_ptrs = Rc::default();
-    let script_caption = Rc::clone(&script.caption);
+    let script_caption = Arc::clone(&script.caption);
     let media = FakeMedia {
         calls: calls.clone(),
         script,
@@ -240,7 +268,12 @@ fn rig(script: Script, outcome: TranscriptOutcome) -> Rig {
         video_requests: Rc::clone(&video_requests),
         overlay_ptrs: Rc::clone(&overlay_ptrs),
     };
-    let transcriber = Arc::new(FakeTranscriber { outcome, seen: Mutex::default(), gate: Mutex::default() });
+    let transcriber = Arc::new(FakeTranscriber {
+        outcome,
+        seen: Mutex::default(),
+        gate: Mutex::default(),
+        caption: Arc::clone(&script_caption),
+    });
     let mut backend = LibraryBackend::new(library.clone(), media, transcriber.clone());
     backend.select_source(window()).unwrap();
     Rig { _dir: dir, library, calls, requests, video_requests, overlay_ptrs, transcriber, backend, script_caption }
@@ -365,7 +398,7 @@ fn setup_preview_is_local_and_one_shot_while_both_modes_get_final_transcripts() 
             backend.select_source_for_setup(window(), enabled).unwrap();
         }
         assert_eq!(backend.start(), Ok(()));
-        assert_eq!(backend.live_caption().as_deref(), (setup == Some(true)).then_some("local provisional text"));
+        assert_eq!(backend.live_caption().as_deref(), (setup == Some(true)).then_some("Live: local provisional text"));
         assert!(backend.take_notices().is_empty());
         assert_eq!(backend.select_source_for_setup(window(), true),
             Err(BackendError("the source cannot change while recording".into())));
@@ -388,7 +421,7 @@ fn failed_setup_start_consumes_preview_and_new_source_selection_supersedes_it() 
     let mut rig = rig(script, TranscriptOutcome::Completed(transcript()));
     rig.backend.select_source_for_setup(window(), true).unwrap();
     assert_eq!(rig.backend.start(), Err(BackendError("cannot start recording: no capture device".into())));
-    assert_eq!(*rig.calls.borrow(), ["start Bug report - Firefox", "preview requested"]);
+    assert_eq!(*rig.calls.borrow(), ["start Bug report - Firefox"]);
     assert_eq!(rig.backend.live_caption(), None);
     assert_eq!(rig.backend.stop(), Err(BackendError("not recording".into())));
     assert!(rig.library.list().unwrap().recordings.is_empty());
@@ -406,7 +439,7 @@ fn failed_setup_start_consumes_preview_and_new_source_selection_supersedes_it() 
     rig.backend.wait_for_transcriptions();
     assert_eq!(rig.library.list().unwrap().recordings.len(), 2);
     assert_eq!(*rig.transcriber.seen.lock().unwrap(), ["narration.wav"; 2]);
-    assert_eq!(rig.calls.borrow().iter().filter(|call| *call == "preview requested").count(), 1);
+    assert_eq!(rig.calls.borrow().iter().filter(|call| *call == "preview requested").count(), 0);
 }
 
 #[test]
@@ -457,6 +490,7 @@ fn start_needs_a_source_and_the_source_is_fixed_while_recording() {
         outcome: TranscriptOutcome::Failed("x".into()),
         seen: Mutex::default(),
         gate: Mutex::default(),
+        caption: Arc::default(),
     });
     let mut backend = LibraryBackend::new(library, media, transcriber);
     assert_eq!(backend.start(), Err(BackendError("no recording source selected".into())));
@@ -903,7 +937,7 @@ fn expected_status(id: Option<&str>, state: &str, step: Option<&str>, live_text:
 #[test]
 fn status_file_follows_a_recording_from_idle_through_live_text_to_done() {
     let mut rig = rig(recorded_mic(), TranscriptOutcome::Completed(transcript()));
-    let caption = Rc::clone(&rig.script_caption);
+    let caption = Arc::clone(&rig.script_caption);
     let (release, gate) = mpsc::channel();
     *rig.transcriber.gate.lock().unwrap() = Some(gate);
     assert!(!rig.library.root().join(".status").exists(), "nothing is written before the shell asks");
@@ -917,11 +951,11 @@ fn status_file_follows_a_recording_from_idle_through_live_text_to_done() {
     assert!(id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()), "{id}");
     assert_eq!(started, expected_status(Some(&id), "recording", None, None));
 
-    *caption.borrow_mut() = Some("Live: hola".into());
+    *caption.lock().unwrap() = Some("Live: hola".into());
     assert_eq!(rig.backend.live_caption().as_deref(), Some("Live: hola"));
     assert_eq!(status(&rig.library), expected_status(Some(&id), "recording", None, Some("hola")));
     // A newer caption within the throttle window waits for a later poll.
-    *caption.borrow_mut() = Some("Live: hola mundo".into());
+    *caption.lock().unwrap() = Some("Live: hola mundo".into());
     rig.backend.live_caption();
     assert_eq!(status(&rig.library), expected_status(Some(&id), "recording", None, Some("hola")));
     std::thread::sleep(Duration::from_millis(550));
@@ -982,7 +1016,7 @@ fn a_status_write_failure_is_reported_once_and_never_affects_recording() {
     rig.backend.publish_idle_status();
     rig.backend.select_source_for_setup(window(), true).unwrap();
     rig.backend.start().unwrap();
-    assert_eq!(rig.backend.live_caption().as_deref(), Some("local provisional text"));
+    assert_eq!(rig.backend.live_caption().as_deref(), Some("Live: local provisional text"));
     rig.backend.stop().unwrap();
     rig.backend.wait_for_transcriptions();
     let latest = rig.library.latest().unwrap().unwrap();
@@ -1279,9 +1313,8 @@ fn write_session_fake_cli(dir: &Path) -> std::path::PathBuf {
     cli
 }
 
-/// Media double that wires `request.live_engine` into a real `LiveWhisper`
-/// preview worker, pushes one 4-second PCM window per recording, and writes a
-/// real narration WAV on `stop()`.
+/// Media double that pushes one 4-second PCM window into the `LiveAudioTap`
+/// supplied by `TranscriptionCoordinator`, and writes a real narration WAV on `stop()`.
 #[derive(Default)]
 struct LivePreviewMedia {
     fail_start: bool,
@@ -1291,8 +1324,7 @@ struct LivePreviewMedia {
 
 struct LivePreviewSession {
     package: RecordingPackage,
-    live: Option<recorder_transcribe::LiveWhisper>,
-    caption: Option<String>,
+    _live_tap: Option<LiveAudioTap>,
     fail_stop: bool,
 }
 
@@ -1301,26 +1333,20 @@ impl Media for LivePreviewMedia {
 
     fn start(
         &mut self,
-        request: StartRequest<'_>,
-        create: &mut dyn FnMut(&[AudioSource]) -> Result<RecordingPackage, String>,
+        _request: StartRequest<'_>,
+        create: &mut dyn FnMut(&[AudioSource]) -> Result<StartedPackage, String>,
     ) -> Result<Started<LivePreviewSession>, String> {
         if self.fail_start {
             return Err("simulated start failure".into());
         }
         let recorded: &[AudioSource] = if self.recorded_empty { &[] } else { &[AudioSource::Microphone] };
-        let package = create(recorded)?;
-        let live = if request.live_transcription && !recorded.is_empty() {
-            let engine = request.live_engine.expect("shared persistent engine must be passed to media");
-            let live = recorder_transcribe::LiveWhisper::start_with_engine(engine, AudioSource::Microphone)
-                .map_err(|e| e.to_string())?;
+        let StartedPackage { package, live_tap } = create(recorded)?;
+        if let Some(tap) = &live_tap {
             let pcm = vec![0.25f32; 16_000 * 4];
-            assert!(live.try_push(&pcm, 16_000, 1, Duration::ZERO));
-            Some(live)
-        } else {
-            None
-        };
+            assert!(tap.push(16_000, 1, Duration::ZERO, &pcm));
+        }
         Ok(Started {
-            session: LivePreviewSession { package, live, caption: None, fail_stop: self.fail_stop },
+            session: LivePreviewSession { package, _live_tap: live_tap, fail_stop: self.fail_stop },
             notices: Vec::new(),
         })
     }
@@ -1338,36 +1364,7 @@ impl MediaSession for LivePreviewSession {
     fn set_overlay(&mut self, _overlay: Option<Arc<RgbaLayer>>) {}
     fn latest_frame(&mut self) -> Option<Frame> { None }
     fn frame_size(&self) -> Size { Size::new(4, 2).unwrap() }
-    fn live_caption(&mut self) -> Option<String> {
-        if let Some(live) = &self.live
-            && let Some(recorder_transcribe::LiveUpdate::Transcript(t)) = live.try_update()
-        {
-            self.caption = Some(t.segments.into_iter().map(|s| s.text).collect::<Vec<_>>().join(" "));
-        }
-        self.caption.clone()
-    }
-    fn preview_summary(&mut self) -> Option<PreviewSummary> {
-        self.live.as_ref().map(|_| PreviewSummary {
-            profile: recorder_transcribe::EngineProfile::Preview,
-            source: AudioSource::Microphone,
-            window_count: 1,
-            decoded_frames: 64_000,
-            total_frames: 64_000,
-            dropped_packets: 0,
-            discontinuities: 0,
-            interrupted: false,
-            transcript: Some(transcript()),
-        })
-    }
-    fn take_cleanup(&mut self) -> Option<Box<dyn Send>> {
-        // Mirrors WindowsMedia::LiveSession: cancel immediately on the UI thread
-        // and hand off the LiveWhisper join to the background thread.
-        let live = self.live.take()?;
-        live.cancel();
-        Some(Box::new(live))
-    }
-    fn stop(mut self) -> Result<Finalization, String> {
-        drop(self.live.take());
+    fn stop(self) -> Result<Finalization, String> {
         if self.fail_stop {
             return Err("simulated stop failure".into());
         }
@@ -1429,7 +1426,7 @@ fn live_preview_and_final_pass_share_one_persistent_server_and_reap_on_idle() {
         caption = backend.live_caption();
         caption.is_some()
     });
-    assert_eq!(caption.as_deref(), Some("server req 1"));
+    assert_eq!(caption.as_deref(), Some("Live: server req 1"));
 
     // Stop finalizes the recording and reuses the SAME warm server for Final.
     backend.stop().unwrap();
@@ -1502,7 +1499,7 @@ fn overlapping_recordings_keep_persistent_server_alive_until_both_finish() {
     assert!(transcriber.has_active_engine(), "server must not shut down while Recording 2 is active");
 
     // Recording 2 completes preview req 3 and final req 4 on the SAME server.
-    wait_until("rec 2 preview", || backend.live_caption().as_deref() == Some("server req 3"));
+    wait_until("rec 2 preview", || backend.live_caption().as_deref() == Some("Live: server req 3"));
     backend.stop().unwrap();
     let rec2_id = library.latest().unwrap().unwrap().id;
     backend.wait_for_transcriptions();
@@ -1549,66 +1546,6 @@ fn server_fallback_in_session_surfaces_notice_without_failing_recording() {
     let notices = backend.take_notices();
     assert_eq!(notices.len(), 1, "{notices:?}");
     assert!(notices[0].contains("whisper-server") && notices[0].contains("whisper-cli"), "{notices:?}");
-}
-
-#[test]
-fn session_lossless_reuse_gate_never_skips_final_for_degraded_or_multitrack_and_reuses_only_proven_lossless() {
-    use recorder_transcribe::EngineProfile;
-
-    let preview_transcript = Transcript {
-        language: Some("es".into()),
-        segments: vec![TranscriptSegment {
-            start_ms: 0,
-            end_ms: 1_000,
-            source: AudioSource::Microphone,
-            text: "from preview".into(),
-        }],
-    };
-    let final_transcript = transcript(); // "hola"
-    let base_summary = PreviewSummary {
-        profile: EngineProfile::Final,
-        source: AudioSource::Microphone,
-        window_count: 1,
-        decoded_frames: 48_000,
-        total_frames: 48_000,
-        dropped_packets: 0,
-        discontinuities: 0,
-        interrupted: false,
-        transcript: Some(preview_transcript.clone()),
-    };
-
-    // Non-lossless cases MUST run the final transcriber.
-    let rejected_cases: Vec<(&str, Vec<AudioSource>, PreviewSummary)> = vec![
-        ("degraded preview profile", vec![AudioSource::Microphone], PreviewSummary { profile: EngineProfile::Preview, ..base_summary.clone() }),
-        ("multi-track recording", vec![AudioSource::Microphone, AudioSource::Application], base_summary.clone()),
-        ("paused discontinuity", vec![AudioSource::Microphone], PreviewSummary { discontinuities: 1, ..base_summary.clone() }),
-        ("encoder overrun interruption", vec![AudioSource::Microphone], PreviewSummary { interrupted: true, ..base_summary.clone() }),
-        ("dropped preview packet", vec![AudioSource::Microphone], PreviewSummary { dropped_packets: 1, ..base_summary.clone() }),
-    ];
-    for (label, recorded, summary) in rejected_cases {
-        let mut rig = rig(
-            Script { recorded, narration: true, preview_summary: Some(summary), ..Script::default() },
-            TranscriptOutcome::Completed(final_transcript.clone()),
-        );
-        rig.backend.start().unwrap();
-        rig.backend.stop().unwrap();
-        rig.backend.wait_for_transcriptions();
-        let id = rig.library.latest().unwrap().unwrap().id;
-        assert_eq!(*rig.transcriber.seen.lock().unwrap(), ["narration.wav"], "{label} must run Final");
-        assert_eq!(rig.library.transcript(id).unwrap(), Some(final_transcript.clone()), "{label}");
-    }
-
-    // Provably lossless single-track full-coverage Final match reuses directly.
-    let mut rig = rig(
-        Script { recorded: vec![AudioSource::Microphone], narration: true, preview_summary: Some(base_summary), ..Script::default() },
-        TranscriptOutcome::Completed(final_transcript),
-    );
-    rig.backend.start().unwrap();
-    rig.backend.stop().unwrap();
-    rig.backend.wait_for_transcriptions();
-    let id = rig.library.latest().unwrap().unwrap().id;
-    assert!(rig.transcriber.seen.lock().unwrap().is_empty(), "provably lossless match skips redundant Final");
-    assert_eq!(rig.library.transcript(id).unwrap(), Some(preview_transcript));
 }
 
 fn setup_session_server_dir(model_cfg: &str) -> (tempfile::TempDir, recorder_transcribe::WhisperConfig) {

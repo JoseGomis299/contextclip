@@ -5,14 +5,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use recorder_app::session::{TranscriptOutcome, Transcriber, TranscriptionStep};
-use recorder_app::transcription::{
-    PreviewReuseDecision, PreviewReuseRejection, PreviewSummary, WhisperTranscriber,
-    evaluate_preview_reuse, unavailable_reason,
-};
+use recorder_app::transcription::{WhisperTranscriber, unavailable_reason};
 use recorder_audio::{AudioChunk, AudioSource as CaptureKind, WavSampleFormat, WavWriter};
-use recorder_library::{AudioSource, Transcript, TranscriptSegment};
+use recorder_library::AudioSource;
 use recorder_transcribe::{
-    EngineProfile, LiveUpdate, LiveWhisper, SERVER_FILE_NAME, Unavailable, WhisperConfig,
+    LiveUpdate, LiveWhisper, SERVER_FILE_NAME, Unavailable, WhisperConfig,
 };
 
 const WAIT: Duration = Duration::from_secs(10);
@@ -466,119 +463,6 @@ fn server_fallback_surfaces_notice_once_and_completes_via_cli() {
     assert!(notices[0].contains("whisper-server") && notices[0].contains("whisper-cli"), "{notices:?}");
     assert!(transcriber.take_notices().is_empty(), "notice must be drained once");
     assert_eq!(std::fs::read_to_string(dir.path().join("cli-calls.log")).unwrap().lines().count(), 1);
-}
-
-#[test]
-fn lossless_preview_reuse_rejects_every_non_lossless_condition_and_accepts_only_proven_lossless() {
-    let sample_transcript = Transcript {
-        language: Some("es".into()),
-        segments: vec![TranscriptSegment {
-            start_ms: 0,
-            end_ms: 1_000,
-            source: AudioSource::Microphone,
-            text: "hola".into(),
-        }],
-    };
-    let lossless = PreviewSummary {
-        profile: EngineProfile::Final,
-        source: AudioSource::Microphone,
-        window_count: 1,
-        decoded_frames: 48_000,
-        total_frames: 48_000,
-        dropped_packets: 0,
-        discontinuities: 0,
-        interrupted: false,
-        transcript: Some(sample_transcript.clone()),
-    };
-
-    // Only an exact full-quality single-track contiguous match may reuse preview text.
-    assert_eq!(
-        evaluate_preview_reuse(&lossless, &[AudioSource::Microphone]),
-        PreviewReuseDecision::ReuseTranscript(sample_transcript)
-    );
-
-    // Degraded Preview profile (beam_size=1, audio_ctx=256) NEVER bypasses Final.
-    let mut degraded = lossless.clone();
-    degraded.profile = EngineProfile::Preview;
-    assert_eq!(
-        evaluate_preview_reuse(&degraded, &[AudioSource::Microphone]),
-        PreviewReuseDecision::RunFinalWithWarmEngine(PreviewReuseRejection::DegradedProfile)
-    );
-
-    // Multi-track recording (mic + system/app) NEVER bypasses Final.
-    assert_eq!(
-        evaluate_preview_reuse(&lossless, &[AudioSource::Microphone, AudioSource::Application]),
-        PreviewReuseDecision::RunFinalWithWarmEngine(PreviewReuseRejection::SourceMismatchOrMultiTrack)
-    );
-    assert_eq!(
-        evaluate_preview_reuse(&lossless, &[AudioSource::System]),
-        PreviewReuseDecision::RunFinalWithWarmEngine(PreviewReuseRejection::SourceMismatchOrMultiTrack)
-    );
-
-    // Interrupted (encoder overrun / cancel / error) NEVER bypasses Final.
-    let mut interrupted = lossless.clone();
-    interrupted.interrupted = true;
-    assert_eq!(
-        evaluate_preview_reuse(&interrupted, &[AudioSource::Microphone]),
-        PreviewReuseDecision::RunFinalWithWarmEngine(PreviewReuseRejection::Interrupted)
-    );
-
-    // Discontinuity (pause/resume or format change) NEVER bypasses Final.
-    let mut paused = lossless.clone();
-    paused.discontinuities = 1;
-    assert_eq!(
-        evaluate_preview_reuse(&paused, &[AudioSource::Microphone]),
-        PreviewReuseDecision::RunFinalWithWarmEngine(PreviewReuseRejection::Discontinuity)
-    );
-
-    // Dropped packets NEVER bypass Final.
-    let mut dropped = lossless.clone();
-    dropped.dropped_packets = 1;
-    assert_eq!(
-        evaluate_preview_reuse(&dropped, &[AudioSource::Microphone]),
-        PreviewReuseDecision::RunFinalWithWarmEngine(PreviewReuseRejection::DroppedPackets)
-    );
-
-    // Multi-window stitched preview (hard 4 s splits) or zero windows NEVER bypasses Final.
-    for count in [0, 2] {
-        let mut windowed = lossless.clone();
-        windowed.window_count = count;
-        assert_eq!(
-            evaluate_preview_reuse(&windowed, &[AudioSource::Microphone]),
-            PreviewReuseDecision::RunFinalWithWarmEngine(PreviewReuseRejection::NotSingleWindow)
-        );
-    }
-
-    // Incomplete coverage (undecoded tail) or empty recording NEVER bypasses Final.
-    let mut partial = lossless.clone();
-    partial.decoded_frames = 47_999;
-    assert_eq!(
-        evaluate_preview_reuse(&partial, &[AudioSource::Microphone]),
-        PreviewReuseDecision::RunFinalWithWarmEngine(PreviewReuseRejection::IncompleteCoverage)
-    );
-    let mut empty = lossless.clone();
-    empty.decoded_frames = 0;
-    empty.total_frames = 0;
-    assert_eq!(
-        evaluate_preview_reuse(&empty, &[AudioSource::Microphone]),
-        PreviewReuseDecision::RunFinalWithWarmEngine(PreviewReuseRejection::IncompleteCoverage)
-    );
-
-    // Segment source mismatch inside transcript NEVER bypasses Final.
-    let mut bad_segment = lossless.clone();
-    bad_segment.transcript.as_mut().unwrap().segments[0].source = AudioSource::System;
-    assert_eq!(
-        evaluate_preview_reuse(&bad_segment, &[AudioSource::Microphone]),
-        PreviewReuseDecision::RunFinalWithWarmEngine(PreviewReuseRejection::SourceMismatchOrMultiTrack)
-    );
-
-    // Missing transcript NEVER bypasses Final.
-    let mut no_text = lossless;
-    no_text.transcript = None;
-    assert_eq!(
-        evaluate_preview_reuse(&no_text, &[AudioSource::Microphone]),
-        PreviewReuseDecision::RunFinalWithWarmEngine(PreviewReuseRejection::NoTranscript)
-    );
 }
 
 #[test]
