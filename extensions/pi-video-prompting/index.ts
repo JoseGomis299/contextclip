@@ -5,10 +5,11 @@ import {
 	loadRecording,
 	resolveLibraryRoot,
 	shouldWaitForTranscript,
+	sleep,
 	waitForNewRecording,
-	waitForTranscript,
 	type LoadedRecording,
 } from "./library.ts";
+import { displayText, readAppStatus, waitForProcessing } from "./status.ts";
 import { requestRecording, type ControlReply, type RecordingMode } from "./pipe.ts";
 import {
 	buildStagedRecording,
@@ -22,14 +23,25 @@ import {
 const STATUS_KEY = "video-prompting";
 const WIDGET_KEY = "video-prompting";
 const REC_WIDGET_KEY = "video-prompting-rec";
-const DEFAULT_TRANSCRIPT_WAIT_MS = 12_000;
+const LIVE_WIDGET_KEY = "video-prompting-live";
+const WHISPER_STATUS = "⏳ Waiting for Whisper transcript (/rec ready to skip)…";
+/** Safety timeout used only while the app status file does not describe the recording (older app). */
+const DEFAULT_TRANSCRIPT_WAIT_MS = 60_000;
+const STATUS_POLL_MS = 250;
+const LIVE_TEXT_MAX_CHARS = 160;
+const STEP_MAX_CHARS = 120;
 
 export interface PluginDeps {
 	libraryRoot?: () => string;
 	requestRecording?: typeof requestRecording;
 	waitForNewRecording?: typeof waitForNewRecording;
-	waitForTranscript?: typeof waitForTranscript;
+	/** Safety timeout for the transcript fallback when no status file reports this recording. */
 	transcriptWaitMs?: number;
+}
+
+function processingStatus(step: string | null, canSkip: boolean): string {
+	const label = displayText(step, STEP_MAX_CHARS) ?? "Processing recording";
+	return `⏳ Video Prompting: ${label}${canSkip ? " (/rec ready to skip)" : ""}…`;
 }
 
 function parseModeArg(raw: string): { mode: RecordingMode; description: string } | undefined {
@@ -57,7 +69,6 @@ export function createVideoPromptingExtension(deps: PluginDeps = {}) {
 	const getRoot = deps.libraryRoot ?? (() => resolveLibraryRoot());
 	const reqRec = deps.requestRecording ?? requestRecording;
 	const waitNew = deps.waitForNewRecording ?? waitForNewRecording;
-	const waitTr = deps.waitForTranscript ?? waitForTranscript;
 	const transcriptWaitMs = deps.transcriptWaitMs ?? DEFAULT_TRANSCRIPT_WAIT_MS;
 
 	return function videoPromptingExtension(pi: ExtensionAPI) {
@@ -65,6 +76,46 @@ export function createVideoPromptingExtension(deps: PluginDeps = {}) {
 		let activeWatch: AbortController | undefined;
 		let transcriptSkip: AbortController | undefined;
 		let requesting: AbortController | undefined;
+		let liveText: string | undefined;
+
+		function showLiveText(ctx: ExtensionContext, text: string | undefined) {
+			if (text === liveText) return;
+			liveText = text;
+			ctx.ui.setWidget(
+				LIVE_WIDGET_KEY,
+				text === undefined ? undefined : [`🎙 Live (provisional, not sent): ${text}`],
+				{ placement: "aboveEditor" },
+			);
+		}
+
+		/**
+		 * Follows `<root>/.status/current.json` while a /rec recording runs: shows the
+		 * provisional live text (never in the editor) and the app's processing step.
+		 * Only a recording that was not finalized before /rec started is followed.
+		 */
+		async function followRecordingStatus(
+			ctx: ExtensionContext,
+			root: string,
+			baselineIds: Set<string>,
+			signal: AbortSignal,
+		) {
+			let followedId: string | undefined;
+			let shownStatus: string | undefined;
+			while (!signal.aborted) {
+				const status = readAppStatus(root);
+				const id = status?.recordingId;
+				if (status && id && !baselineIds.has(id) && (followedId ? id === followedId : status.state === "recording")) {
+					followedId = id;
+					showLiveText(ctx, status.state === "recording" ? displayText(status.liveText, LIVE_TEXT_MAX_CHARS) : undefined);
+					const text = status.state === "processing" ? processingStatus(status.step, false) : undefined;
+					if (text && text !== shownStatus) {
+						shownStatus = text;
+						ctx.ui.setStatus(STATUS_KEY, text);
+					}
+				}
+				await sleep(STATUS_POLL_MS, signal);
+			}
+		}
 
 		function clearUi(ctx: ExtensionContext) {
 			if (!ctx.hasUI) return;
@@ -102,6 +153,10 @@ export function createVideoPromptingExtension(deps: PluginDeps = {}) {
 			transcriptSkip = undefined;
 			if (ctx?.hasUI) {
 				ctx.ui.setStatus(STATUS_KEY, undefined);
+				showLiveText(ctx, undefined);
+			} else {
+				// Session ended: the old context is stale, so only forget the widget state.
+				liveText = undefined;
 			}
 		}
 
@@ -193,23 +248,41 @@ export function createVideoPromptingExtension(deps: PluginDeps = {}) {
 			ctx.ui.notify("Recording started — stop it when ready and results will be staged into your chat box.", "info");
 
 			// Watch asynchronously in the background so the user can keep using Pi while recording.
+			const follow = new AbortController();
+			void followRecordingStatus(ctx, root, baselineIds, AbortSignal.any([watchController.signal, follow.signal]))
+				.catch(() => {});
 			void (async () => {
 				try {
 					const finished = await waitNew(root, baselineIds, { signal: watchController.signal });
+					follow.abort();
 					if (!finished || watchController.signal.aborted) return;
+					showLiveText(ctx, undefined);
 
 					let finalRec = finished;
-					if (shouldWaitForTranscript(finished, transcriptWaitMs)) {
-						ctx.ui.setStatus(STATUS_KEY, "⏳ Waiting for Whisper transcript (/rec ready to skip)…");
+					const current = readAppStatus(root);
+					const processing = current?.recordingId === finished.id && current.state === "processing";
+					if (processing || shouldWaitForTranscript(finished, transcriptWaitMs)) {
+						let shownStatus = processing ? processingStatus(current?.step ?? null, true) : WHISPER_STATUS;
+						ctx.ui.setStatus(STATUS_KEY, shownStatus);
 						const skipCtrl = new AbortController();
 						transcriptSkip = skipCtrl;
 						const combined = AbortSignal.any([watchController.signal, skipCtrl.signal]);
-						finalRec = await waitTr(root, finished, transcriptWaitMs, { signal: combined });
+						finalRec = await waitForProcessing(root, finished, transcriptWaitMs, {
+							signal: combined,
+							pollMs: STATUS_POLL_MS,
+							onProcessing: (status) => {
+								const text = processingStatus(status.step, true);
+								if (combined.aborted || text === shownStatus) return;
+								shownStatus = text;
+								ctx.ui.setStatus(STATUS_KEY, text);
+							},
+						});
 						transcriptSkip = undefined;
 					}
 					if (watchController.signal.aborted) return;
 					stageRecording(ctx, finalRec);
 				} finally {
+					follow.abort();
 					if (activeWatch === watchController) {
 						activeWatch = undefined;
 					}

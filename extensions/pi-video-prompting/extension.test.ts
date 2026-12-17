@@ -679,3 +679,190 @@ test("a failed request clears the transient status and releases the next request
 		["Recording request declined.", "warning"],
 	]);
 });
+
+const liveKey = "video-prompting-live";
+const recStatus = "● REC (stop in Video Prompting to attach to chat)";
+const oldId = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+
+function statusFile(root: string): string {
+	return path.join(root, ".status", "current.json");
+}
+
+function writeStatus(root: string, status: Record<string, unknown> | string) {
+	fs.mkdirSync(path.join(root, ".status"), { recursive: true });
+	fs.writeFileSync(statusFile(root), typeof status === "string" ? status : JSON.stringify({
+		version: 1, recording_id: recordingId, step: null, live_text: null, updated_unix_ms: 1, ...status,
+	}));
+}
+
+async function advance(t: TestContext, ms: number, step = 250) {
+	for (let elapsed = 0; elapsed < ms; elapsed += step) {
+		t.mock.timers.tick(Math.min(step, ms - elapsed));
+		await nextTurn();
+	}
+}
+
+function liveLine(text: string): string[] {
+	return [`🎙 Live (provisional, not sent): ${text}`];
+}
+
+test("status file live text shows only while this recording runs, tolerates bad files, and clears when it ends", async (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+	const rec = mountRec(t, { requestRecording: async () => ({ id: "1", approved: true }) });
+	writeRecording(rec.root, oldId);
+	writeStatus(rec.root, { recording_id: oldId, state: "recording", live_text: "Old recording" });
+	writeRecording(rec.root, recordingId, { state: "recording" });
+	await rec.run("audio");
+	await advance(t, 500);
+	assert.equal(rec.widgets.get(liveKey), undefined, "a recording finalized before /rec is ignored");
+
+	writeStatus(rec.root, { state: "recording", live_text: "Hola" });
+	await advance(t, 250);
+	assert.deepEqual(rec.widgets.get(liveKey), liveLine("Hola"));
+	assert.equal(rec.status(), recStatus);
+	assert.equal(rec.editor(), "draft");
+	assert.deepEqual(rec.input(), { action: "continue" });
+
+	writeStatus(rec.root, { state: "recording", live_text: "Hola\n\u001b[31m  mundo " });
+	await advance(t, 250);
+	assert.deepEqual(rec.widgets.get(liveKey), liveLine("Hola [31m mundo"));
+
+	for (const bad of [
+		'{"version":1,"state":"rec',
+		"not json",
+		JSON.stringify({ version: 2, recording_id: recordingId, state: "recording", live_text: "Future", updated_unix_ms: 2 }),
+		JSON.stringify({ version: 1, recording_id: recordingId, state: "bogus", live_text: "Bogus", updated_unix_ms: 2 }),
+		JSON.stringify({ version: 1, recording_id: "../x", state: "recording", live_text: "Bad id", updated_unix_ms: 2 }),
+		"missing",
+	]) {
+		if (bad === "missing") fs.rmSync(statusFile(rec.root));
+		else writeStatus(rec.root, bad);
+		await advance(t, 250);
+		assert.deepEqual(rec.widgets.get(liveKey), liveLine("Hola [31m mundo"), bad);
+		assert.equal(rec.status(), recStatus);
+	}
+
+	const long = `${"a".repeat(300)} fin`;
+	writeStatus(rec.root, { state: "recording", live_text: long });
+	await advance(t, 250);
+	assert.deepEqual(rec.widgets.get(liveKey), liveLine(`…${long.slice(-159)}`));
+
+	writeStatus(rec.root, { recording_id: oldId, state: "recording", live_text: "Another recording" });
+	await advance(t, 250);
+	assert.deepEqual(rec.widgets.get(liveKey), liveLine(`…${long.slice(-159)}`));
+
+	writeStatus(rec.root, { state: "processing", step: "Finishing recording" });
+	await advance(t, 250);
+	assert.equal(rec.widgets.get(liveKey), undefined);
+	assert.equal(rec.status(), "⏳ Video Prompting: Finishing recording…");
+	assert.equal(rec.editor(), "draft");
+	assert.deepEqual(rec.input(), { action: "continue" });
+	await rec.run("clear");
+});
+
+for (const end of ["clear", "session_shutdown"]) {
+	test(`${end} stops following the status file`, async (t) => {
+		t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+		const rec = mountRec(t, { requestRecording: async () => ({ id: "1", approved: true }) });
+		writeRecording(rec.root, recordingId, { state: "recording" });
+		await rec.run("audio");
+		writeStatus(rec.root, { state: "recording", live_text: "Hola" });
+		await advance(t, 250);
+		assert.deepEqual(rec.widgets.get(liveKey), liveLine("Hola"));
+
+		if (end === "clear") await rec.run("clear");
+		else rec.emit("session_shutdown");
+		const statusAfterEnd = rec.status();
+		assert.equal(statusAfterEnd, end === "clear" ? undefined : recStatus);
+		assert.deepEqual(rec.widgets.get(liveKey), end === "clear" ? undefined : liveLine("Hola"));
+
+		writeStatus(rec.root, { state: "recording", live_text: "Later" });
+		await advance(t, 500);
+		writeRecording(rec.root, recordingId, { transcriptText: "Too late" });
+		writeStatus(rec.root, { state: "done" });
+		await advance(t, 1_000);
+		assert.deepEqual(rec.widgets.get(liveKey), end === "clear" ? undefined : liveLine("Hola"));
+		assert.equal(rec.widgets.get("video-prompting"), undefined);
+		assert.equal(rec.status(), statusAfterEnd);
+		assert.equal(rec.editor(), "draft");
+		assert.deepEqual(rec.input(), { action: "continue" });
+	});
+}
+
+for (const exit of ["done", "failed", "ready"]) {
+	test(`after Stop the app step replaces the 12 s wait and ${exit} stages the recording without sending`, async (t) => {
+		t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+		const rec = mountRec(t, { requestRecording: async () => ({ id: "1", approved: true }) });
+		writeRecording(rec.root, recordingId, { state: "recording" });
+		await rec.run("audio");
+		writeStatus(rec.root, { state: "recording", live_text: "Arregla" });
+		await advance(t, 250);
+		assert.deepEqual(rec.widgets.get(liveKey), liveLine("Arregla"));
+
+		writeRecording(rec.root, recordingId);
+		writeStatus(rec.root, { state: "processing", step: "Transcribing 10%" });
+		await advance(t, 500);
+		assert.equal(rec.widgets.get(liveKey), undefined);
+		assert.equal(rec.status(), "⏳ Video Prompting: Transcribing 10% (/rec ready to skip)…");
+
+		// A transcript written mid-processing is not staged until the app reports done.
+		if (exit !== "failed") {
+			fs.writeFileSync(path.join(rec.root, recordingId, "transcript.json"), JSON.stringify({
+				segments: [{ start_ms: 0, end_ms: 1_000, source: "microphone", text: "Arregla el login" }],
+			}));
+		}
+		await advance(t, 70_000);
+		writeStatus(rec.root, "garbage");
+		await advance(t, 500);
+		writeStatus(rec.root, { state: "processing", step: "Transcribing 80%" });
+		await advance(t, 250);
+		assert.equal(rec.status(), "⏳ Video Prompting: Transcribing 80% (/rec ready to skip)…");
+		assert.equal(rec.widgets.get("video-prompting"), undefined);
+		assert.equal(rec.editor(), "draft");
+		assert.deepEqual(rec.input(), { action: "continue" });
+
+		if (exit === "ready") {
+			await rec.run("ready");
+			await nextTurn();
+		} else {
+			writeStatus(rec.root, { state: exit, step: exit === "failed" ? "Transcription failed" : null });
+			await advance(t, 250);
+		}
+		const transcript = exit !== "failed";
+		assert.equal(rec.status(), undefined);
+		assert.equal(rec.editor(), transcript ? "draft Arregla el login" : "draft");
+		assert.deepEqual(rec.notifications.slice(1), [
+			...(exit === "ready" ? [["Attaching recording immediately without waiting longer for Whisper.", "info"]] : []),
+			transcript
+				? ['Attached "Demo" — transcript pasted into chat (not sent).', "info"]
+				: ['Attached "Demo" — press Enter to send or /rec clear to detach.', "info"],
+		]);
+		assert.deepEqual(rec.widgets.get("video-prompting"), [
+			`📎 Video Prompting staged: "Demo" (00:15 · video${transcript ? " · transcript" : ""}) [id: dddddddd…]`,
+			stagedHint,
+		]);
+		const input = rec.input() as { action: string; text: string };
+		assert.equal(input.action, "transform");
+		assert.match(input.text, transcript ? /^draft Arregla el login\n\n<video-prompting-recording / : /^draft\n\n<video-prompting-recording /);
+	});
+}
+
+test("without a status file for this recording, the transcript fallback keeps a generous safety timeout", async (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+	const rec = mountRec(t, {
+		requestRecording: async () => ({ id: "1", approved: true }),
+		waitForNewRecording: async (root) => loadRecording(root, recordingId),
+	});
+	writeRecording(rec.root, recordingId);
+	writeStatus(rec.root, { recording_id: oldId, state: "processing", step: "Other recording" });
+	await rec.run("audio");
+	assert.equal(rec.status(), whisperStatus);
+	await advance(t, 59_750);
+	assert.equal(rec.status(), whisperStatus);
+	assert.equal(rec.widgets.get("video-prompting"), undefined);
+	assert.deepEqual(rec.input(), { action: "continue" });
+	await advance(t, 250);
+	assert.equal(rec.status(), undefined);
+	assert.equal(rec.editor(), "draft");
+	assert.deepEqual(rec.notifications.at(-1), ['Attached "Demo" — press Enter to send or /rec clear to detach.', "info"]);
+});
