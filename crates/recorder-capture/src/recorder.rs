@@ -58,6 +58,9 @@ pub enum RecorderError {
     Unsupported(&'static str),
     NoSourceFrame,
     WorkerFailed,
+    /// The encoder fell behind and its bounded audio queue is full; this
+    /// packet was not muxed (the caller's own WAV copy is unaffected).
+    AudioQueueFull,
 }
 
 impl fmt::Display for RecorderError {
@@ -70,6 +73,7 @@ impl fmt::Display for RecorderError {
             Self::Unsupported(what) => f.write_str(what),
             Self::NoSourceFrame => f.write_str("the capture source delivered no frame"),
             Self::WorkerFailed => f.write_str("the recorder thread stopped unexpectedly"),
+            Self::AudioQueueFull => f.write_str("MP4 audio encoder queue is full"),
         }
     }
 }
@@ -246,10 +250,21 @@ enum Command {
     Stop,
 }
 
+/// Audio packets the encoder may lag behind. WASAPI delivers roughly 10 ms
+/// packets per source, so 64 queued packets is about 0.3 s per track with
+/// three sources: enough to absorb a slow frame, small enough that an
+/// overloaded encoder rejects audio instead of buffering it without bound.
+const AUDIO_QUEUE: usize = 64;
+
+// Shared by Recorder::start and the hardware-free command tests.
+fn command_channel() -> (mpsc::SyncSender<Command>, mpsc::Receiver<Command>) {
+    mpsc::sync_channel(AUDIO_QUEUE)
+}
+
 pub struct Recorder {
     shared: Arc<Shared>,
     tracks: Vec<AudioFormat>,
-    commands: mpsc::Sender<Command>,
+    commands: mpsc::SyncSender<Command>,
     worker: Option<JoinHandle<Result<(), RecorderError>>>,
     encoder: EncoderInfo,
 }
@@ -261,7 +276,7 @@ impl Recorder {
             return Err(RecorderError::Unsupported("frame rate must be 1-120 fps"));
         }
         keep_mta_alive()?;
-        let (commands, inbox) = mpsc::channel();
+        let (commands, inbox) = command_channel();
         let (ready_tx, ready_rx) = mpsc::channel();
         let tracks = options.audio_tracks.clone();
         let worker = thread::spawn(move || run(target, options, inbox, ready_tx));
@@ -348,12 +363,14 @@ impl Recorder {
         }
         let pcm = pcm16(samples);
         let sent = Timeline::submit(&self.shared.clock, |admitted| {
-            self.commands.send(Command::Audio { track: track.0, pcm, pts: media_time, duration, admitted })
+            // Never block while holding the timeline lock.
+            self.commands.try_send(Command::Audio { track: track.0, pcm, pts: media_time, duration, admitted })
         });
         match sent {
             None => Ok(false),
             Some(Ok(())) => Ok(true),
-            Some(Err(_)) => Err(RecorderError::WorkerFailed),
+            Some(Err(mpsc::TrySendError::Full(_))) => Err(RecorderError::AudioQueueFull),
+            Some(Err(mpsc::TrySendError::Disconnected(_))) => Err(RecorderError::WorkerFailed),
         }
     }
 
@@ -608,6 +625,94 @@ mod tests {
     use super::*;
     use std::panic::{catch_unwind, AssertUnwindSafe};
     use windows::Win32::{Foundation::HMODULE, Graphics::Direct3D::D3D_DRIVER_TYPE_WARP};
+
+    const QUEUED_PACKETS: usize = 64;
+    const TEST_WAIT: Duration = Duration::from_secs(5);
+    const PACKET: [f32; 960] = [0.0; 960]; // 10 ms of stereo 48 kHz audio
+
+    fn recorder_with_inbox(at: Instant) -> (Recorder, mpsc::Receiver<Command>) {
+        let (commands, inbox) = command_channel();
+        let shared = Arc::new(Shared {
+            size: FrameSize::new(2, 2),
+            clock: Mutex::new(Timeline::start(at)),
+            frames: Mutex::default(),
+            written: AtomicU64::new(0),
+            dropped: AtomicU64::new(0),
+        });
+        let tracks = vec![AudioFormat { sample_rate: 48_000, channels: 2 }];
+        let encoder = EncoderInfo { kind: crate::EncoderKind::Unknown, name: None };
+        (Recorder { shared, tracks, commands, worker: None, encoder }, inbox)
+    }
+
+    #[test]
+    fn full_audio_queue_rejects_without_waiting_for_consumer() {
+        let (recorder, inbox) = recorder_with_inbox(Instant::now());
+        let (done, result) = mpsc::channel();
+        let producer = thread::spawn(move || {
+            for _ in 0..QUEUED_PACKETS {
+                assert!(recorder.write_audio(TrackId(0), &PACKET, Duration::ZERO).unwrap());
+            }
+            let overflow = recorder.write_audio(TrackId(0), &PACKET, Duration::from_secs(1));
+            assert!(!recorder.write_audio(TrackId(0), &[], Duration::ZERO).unwrap());
+            let paused_at = recorder.pause().unwrap();
+            assert!(!recorder.write_audio(TrackId(0), &PACKET, paused_at).unwrap());
+            done.send((recorder, overflow)).unwrap();
+        });
+
+        // Do not drain even one packet until the producer has returned.
+        let (recorder, overflow) = result.recv_timeout(TEST_WAIT).expect("a held consumer must not block admission");
+        producer.join().unwrap();
+        let error = overflow.expect_err("the 65th packet must be rejected, not admitted or reported as paused");
+        assert_eq!(error.to_string(), "MP4 audio encoder queue is full");
+        assert_eq!(inbox.try_iter().count(), QUEUED_PACKETS, "rejected audio must not enter the queue");
+
+        drop(inbox);
+        let resumed_at = recorder.resume().unwrap();
+        assert!(matches!(
+            recorder.write_audio(TrackId(0), &PACKET, resumed_at),
+            Err(RecorderError::WorkerFailed)
+        ));
+    }
+
+    #[test]
+    fn stop_while_paused_drains_queued_audio_in_order_with_generation_clipping() {
+        let start = Instant::now() - Duration::from_secs(1);
+        let (mut recorder, inbox) = recorder_with_inbox(start);
+        let ms = Duration::from_millis;
+        let pts = move |seq| if seq == 0 { ms(4) } else { ms(5) + Duration::from_micros(seq as u64) };
+        assert!(recorder.write_audio(TrackId(0), &PACKET, pts(0)).unwrap());
+        recorder.shared.clock().pause(start + ms(5)).unwrap();
+        recorder.shared.clock().resume(start + ms(10)).unwrap();
+        for seq in 1..QUEUED_PACKETS {
+            assert!(recorder.write_audio(TrackId(0), &PACKET, pts(seq)).unwrap());
+        }
+        assert_eq!(recorder.shared.clock().pause(start + ms(17)).unwrap(), ms(12));
+
+        let shared = Arc::clone(&recorder.shared);
+        recorder.worker = Some(thread::spawn(move || {
+            // Hold the full queue until stop changes the clock. Reading that
+            // state must not require the producer to enqueue Stop first.
+            let deadline = Instant::now() + TEST_WAIT;
+            while !shared.clock.try_lock().is_ok_and(|clock| clock.state() == RecordingState::Stopped) {
+                assert!(Instant::now() < deadline, "stop must release the clock before waiting for a queue slot");
+                thread::yield_now();
+            }
+            for seq in 0..QUEUED_PACKETS {
+                let Command::Audio { pts: timestamp, duration, admitted, .. } = inbox.recv_timeout(TEST_WAIT).unwrap() else {
+                    panic!("Stop overtook accepted audio");
+                };
+                assert_eq!(timestamp, pts(seq), "accepted audio stays in submission order");
+                let audible = shared.clock().audible(admitted, timestamp, duration);
+                assert_eq!(audible, if seq == 0 { ms(1) } else { ms(12) - timestamp });
+            }
+            assert!(matches!(inbox.recv_timeout(TEST_WAIT), Ok(Command::Stop)));
+            Ok(())
+        }));
+
+        let report = recorder.stop().unwrap();
+        assert_eq!(report.duration, ms(12));
+        assert_eq!((report.frames_written, report.frames_dropped), (0, 0));
+    }
 
     fn warp_staging(width: u32, height: u32) -> (ID3D11DeviceContext, ID3D11Texture2D) {
         let (mut device, mut context) = (None, None);

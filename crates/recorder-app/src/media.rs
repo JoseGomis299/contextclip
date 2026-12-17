@@ -17,7 +17,7 @@ use recorder_audio::{
     AudioCapture, AudioChunk, AudioEvent, AudioSource as AudioKind, SharedClock, WavSampleFormat, WavWriter,
     shared_clock,
 };
-use recorder_capture::{AudioFormat, CaptureTarget, FrameSize, Recorder, RecordingOptions, TrackId};
+use recorder_capture::{AudioFormat, CaptureTarget, FrameSize, Recorder, RecorderError, RecordingOptions, TrackId};
 use recorder_interaction::{ComposedFrame, RgbaLayer, Size};
 use recorder_library::{AudioSource, Finalization, RecordingPackage};
 use windows::Graphics::Imaging::{BitmapAlphaMode, BitmapEncoder, BitmapPixelFormat};
@@ -301,6 +301,8 @@ struct SinkState {
     loopback_path: Option<PathBuf>,
     loopback: Option<WavWriter>,
     loopback_failed: bool,
+    /// Set after the first packet the overloaded encoder rejected.
+    mux_overrun_reported: bool,
 }
 
 /// Receives audio on the capture threads: microphone and loopback to
@@ -379,8 +381,15 @@ impl AudioSink {
         let samples = converter.convert(&chunk.samples);
         if !samples.is_empty() {
             // `false` means the video is paused: the chunk is discarded.
-            if let Err(error) = recorder.write_audio(track.id, &samples, chunk.media_time) {
-                eprintln!("{} chunk not muxed: {error}", kind_name(chunk.source));
+            match recorder.write_audio(track.id, &samples, chunk.media_time) {
+                Err(RecorderError::AudioQueueFull) => {
+                    if !std::mem::replace(&mut state.mux_overrun_reported, true) {
+                        self.notice("The video encoder fell behind, so some audio is missing from video.mp4; \
+                            the separate WAV files are complete.".into());
+                    }
+                }
+                Err(error) => eprintln!("{} chunk not muxed: {error}", kind_name(chunk.source)),
+                Ok(_) => {}
             }
         }
     }
