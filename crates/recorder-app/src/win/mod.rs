@@ -411,6 +411,89 @@ fn source_mapping(session: &AppSession, screen: Size) -> SourceMapping {
     SourceMapping::new(bounds, frame.unwrap_or(shown))
 }
 
+/// Dispatch a request after any pending input that needs the pre-transition geometry.
+fn dispatch_request<T>(
+    app: &mut T, request: Request, canvas_open: bool,
+    drain: impl FnOnce(&mut T), apply: impl FnOnce(&mut T, Request),
+) {
+    // The opening pencil down is already queued. Both opening and closing
+    // drawing can move the toolbar, so classify it with the original bounds.
+    if request == Request::ToggleFreeze || (canvas_open && request == Request::ToggleRecording) {
+        drain(app);
+    }
+    apply(app, request);
+}
+
+#[cfg(test)]
+#[test]
+fn opening_drawing_drains_the_pencil_down_before_moving_the_bottom_toolbar() {
+    use recorder_interaction::FramePoint;
+    use recorder_library::{InputEventKind, MouseButtonKind};
+
+    use crate::input_hud::MouseButton;
+    use crate::overlay_workspace::DrainOutcome;
+    use crate::toolbar::{DockEdge, ToolbarPlacement};
+
+    struct Probe {
+        workspace: OverlayWorkspace,
+        pending: Vec<WorkspaceInput>,
+        panel: Option<ScreenRect>,
+    }
+    impl Probe {
+        fn drain(&mut self) -> DrainOutcome {
+            let panel = self.panel;
+            self.workspace.drain_input(std::mem::take(&mut self.pending), &mut |x, y| panel.is_some_and(|r| r.contains(x, y)),
+                &mut |x, y| Some(FramePoint { x: x as u32, y: y as u32 }), Instant::now())
+        }
+    }
+
+    let area = ScreenRect { x: 0, y: 0, width: 1920, height: 1040 };
+    let mut toolbar = ToolbarState::new(area);
+    toolbar.set_placement(ToolbarPlacement::Docked { edge: DockEdge::Bottom, offset: 810 });
+    let original = toolbar.rect(area);
+    assert_eq!(original.y, 994);
+    let (x, y) = (935, 1017);
+    let action = toolbar.hit(x - original.x, y - original.y).and_then(ToolbarItem::action).unwrap();
+    let request = request_for(action).unwrap();
+    assert_eq!(request, Request::ToggleFreeze);
+    let click = WorkspaceInput::Click { x, y, button: MouseButton::Left };
+    let mut workspace = OverlayWorkspace::new();
+    workspace.open_toolbar(toolbar, original);
+    let size = Size::new(area.width, area.height).unwrap();
+    workspace.open_input_hud(SourceMapping::new(area, size));
+    let mut probe = Probe { workspace, pending: vec![click.clone()], panel: None };
+    let canvas_open = probe.workspace.canvas_open;
+
+    // Drive the same pre-transition dispatch as App::request, substituting only
+    // the hook queue and the recording session's freeze/window operations.
+    dispatch_request(&mut probe, request, canvas_open, |probe| {
+        let early = probe.drain();
+        assert!(early.recorded_events.is_empty() && !early.hud_visible);
+    }, |probe, _| {
+        probe.workspace.canvas_open = true;
+        let tb = probe.workspace.toolbar.as_mut().unwrap();
+        let grid = PanelGrid::new(area);
+        let room = grid.toolbar_area(area);
+        tb.state.set_drawing_room(Some(room));
+        tb.rect = tb.state.rect(room);
+        let frame = Frame { id: 1, image: vec![], size, media_time: Duration::ZERO };
+        let board = crate::canvas::Board::new(frame, size);
+        let panel = grid.bounds(area, Some((&tb.state, tb.rect)), board.panel());
+        probe.panel = Some(panel);
+        assert_eq!(tb.rect.y, 910);
+        assert!(!tb.rect.contains(x, y) && !panel.contains(x, y));
+    });
+    let after_opening = probe.drain();
+    assert_eq!(after_opening.recorded_events, [], "pencil down leaked after toolbar relocation");
+    assert!(!after_opening.hud_visible);
+    probe.pending.push(click);
+    let subsequent = probe.drain();
+    assert!(subsequent.hud_visible && subsequent.hud_needs_draw);
+    assert_eq!(subsequent.recorded_events, [InputEventKind::Click {
+        button: MouseButtonKind::Left, x: x as u32, y: y as u32,
+    }]);
+}
+
 impl App {
     fn on_message(&mut self, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
         if hwnd == self.hwnd {
@@ -572,11 +655,10 @@ impl App {
         if request == Request::Screenshot && self.picker.is_some() {
             return;
         }
-        if self.canvas.is_some() && matches!(request, Request::ToggleFreeze | Request::ToggleRecording) {
-            // The input hook queues mouse-down before the canvas receives it. Drain while
-            // the controls still exist so a close click cannot leak into the live picture.
-            self.tick_input_hud();
-        }
+        dispatch_request(self, request, self.canvas.is_some(), Self::tick_input_hud, Self::apply_request);
+    }
+
+    fn apply_request(&mut self, request: Request) {
         if matches!(request, Request::Screenshot | Request::TogglePause | Request::ToggleRecording) {
             self.flush_canvas_marks();
         }
@@ -1172,9 +1254,13 @@ impl App {
         }
     }
 
-    fn toolbar_area(&self, x: i32, y: i32) -> ScreenRect {
+    fn toolbar_area(&mut self, x: i32, y: i32) -> ScreenRect {
         let area = self.work_area_for(x, y);
-        if self.canvas.is_some() { PanelGrid::new(area).toolbar_area(area) } else { area }
+        let room = self.canvas.is_some().then(|| PanelGrid::new(area).toolbar_area(area));
+        if let Some(tb) = self.overlays.toolbar.as_mut() {
+            tb.state.set_drawing_room(room);
+        }
+        room.unwrap_or(area)
     }
 
     fn place_toolbar(&mut self) {

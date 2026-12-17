@@ -11,7 +11,7 @@ use recorder_app::pixels::{
 };
 use recorder_app::picker::{PickerEvent, PickerSession, PickerStep};
 use recorder_app::sources::ScreenRect;
-use recorder_app::toolbar::{DockEdge, ToolbarItem, ToolbarPlacement, ToolbarState};
+use recorder_app::toolbar::{DockEdge, Orientation, ToolbarItem, ToolbarPlacement, ToolbarState};
 use recorder_interaction::{Color, ComposedFrame, FramePoint, Mark, PixelRect, PreviewPoint, PreviewRect, RgbaLayer, Size, Tool, render_marks};
 
 fn panel_area() -> ScreenRect {
@@ -270,6 +270,47 @@ fn drawing_panel_stays_below_the_pencil_and_reflows_inside_the_work_area() {
         assert!(panel.y + panel.height as i32 <= short.y + short.height as i32);
     }
     assert_eq!(toolbar.dock_edge(), Some(DockEdge::Bottom));
+}
+
+#[test]
+fn drawing_short_right_dock_keeps_every_color_panel_inside() {
+    let area = ScreenRect { x: 0, y: 0, width: 640, height: 312 };
+    let dock = ToolbarPlacement::Docked { edge: DockEdge::Right, offset: 0 };
+    let grid = PanelGrid::new(area);
+    let mut toolbar = ToolbarState::new(area);
+    toolbar.set_placement(dock);
+    let original = ScreenRect { x: 594, y: 0, width: 46, height: 300 };
+    assert_eq!(toolbar.rect(area), original);
+    let room = grid.toolbar_area(area);
+    toolbar.set_drawing_room(Some(room));
+    let bar = toolbar.rect(room);
+    assert_eq!(bar, ScreenRect { x: 340, y: 0, width: 300, height: 46 });
+    let pencil = toolbar.items().find(|(item, _)| *item == ToolbarItem::FreezeCanvas).unwrap().1;
+    assert_eq!(toolbar.hit((pencil.x + pencil.width / 2) as i32, (pencil.y + pencil.height / 2) as i32),
+        Some(ToolbarItem::FreezeCanvas));
+    let frame = board_frame(320, 200);
+    let mut board = Board::new(frame.clone(), frame.size);
+    let bounds = |board: &Board| grid.bounds(area, Some((&toolbar, bar)), board.panel());
+    let closed = bounds(&board);
+    // Select Ink and Custom by keyboard in the compact drawing layout.
+    for _ in 0..3 { board.focus_control(false); }
+    assert_eq!(board.activate_control(), BoardAction::Keep);
+    let ink = bounds(&board);
+    assert!(panel_items(&board, grid).contains(&PaletteItem::CustomInk));
+    board.focus_control(true);
+    assert_eq!(board.activate_control(), BoardAction::Keep);
+    let custom = bounds(&board);
+    assert!(board.step_channel(1));
+    let within = |r: ScreenRect| area.contains(r.x, r.y) && area.contains(r.x + r.width as i32 - 1, r.y + r.height as i32 - 1);
+    assert!(within(bar));
+    assert!([closed, ink, custom].into_iter().all(|panel| within(panel) && panel.y >= bar.y + bar.height as i32),
+        "bar={bar:?}; closed={closed:?}; ink={ink:?}; custom={custom:?}");
+    assert_eq!(toolbar.placement(), dock);
+    toolbar.set_drawing_room(None);
+    assert_eq!(toolbar.rect(area), original);
+    let taller = ScreenRect { height: 360, ..area };
+    toolbar.set_drawing_room(Some(PanelGrid::new(taller).toolbar_area(taller)));
+    assert_eq!(toolbar.orientation(), Orientation::Vertical, "keep a side dock vertical when it fits");
 }
 
 #[test]

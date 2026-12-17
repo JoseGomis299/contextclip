@@ -148,6 +148,7 @@ struct DragState {
 #[derive(Clone, Debug)]
 pub struct ToolbarState {
     placement: ToolbarPlacement,
+    horizontal_for_drawing: bool,
     dragging: Option<DragState>,
     drag_origin_rect: Option<ScreenRect>,
 }
@@ -169,7 +170,8 @@ impl ToolbarState {
     pub fn new(work_area: ScreenRect) -> Self {
         let size = toolbar_size(Orientation::Horizontal);
         let offset = work_area.x + (work_area.width as i32 - size.width() as i32) / 2;
-        Self { placement: ToolbarPlacement::Docked { edge: DockEdge::Top, offset }, dragging: None, drag_origin_rect: None }
+        Self { placement: ToolbarPlacement::Docked { edge: DockEdge::Top, offset },
+            horizontal_for_drawing: false, dragging: None, drag_origin_rect: None }
     }
 
     pub fn placement(&self) -> ToolbarPlacement {
@@ -187,11 +189,22 @@ impl ToolbarState {
         }
     }
 
+    /// Reflow a side dock only when the room reserved above the drawing panel
+    /// fits a horizontal bar but no longer fits a vertical one. Keep the saved
+    /// dock edge and offset so they still apply when drawing closes.
+    pub fn set_drawing_room(&mut self, room: Option<ScreenRect>) {
+        self.horizontal_for_drawing = room.is_some_and(|room| {
+            let horizontal = toolbar_size(Orientation::Horizontal);
+            room.width >= horizontal.width() && room.height >= horizontal.height()
+                && room.height < toolbar_size(Orientation::Vertical).height()
+        });
+    }
+
     pub fn orientation(&self) -> Orientation {
         match self.placement {
-            ToolbarPlacement::Docked { edge: DockEdge::Left | DockEdge::Right, .. } => Orientation::Vertical,
-            ToolbarPlacement::Docked { edge: DockEdge::Top | DockEdge::Bottom, .. }
-            | ToolbarPlacement::Floating { .. } => Orientation::Horizontal,
+            ToolbarPlacement::Docked { edge: DockEdge::Left | DockEdge::Right, .. }
+                if !self.horizontal_for_drawing => Orientation::Vertical,
+            _ => Orientation::Horizontal,
         }
     }
 
