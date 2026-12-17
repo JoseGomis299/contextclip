@@ -8,8 +8,8 @@ pub const MAX_FRAMES: u64 = 8;
 /// Wider frames are scaled down (aspect kept) to bound image size.
 pub const MAX_FRAME_WIDTH: u32 = 1280;
 
-/// Media times (ms) of `count` frames evenly spread over `[from_ms, to_ms)`,
-/// clamped to the recording's `duration_ms`: the centre of each equal slice.
+/// Media times (ms) of `count` frames evenly spread over `[from_ms, to_ms)`:
+/// the centre of each equal slice. The range must lie within `duration_ms`.
 pub fn plan_frames(from_ms: u64, to_ms: u64, count: u64, duration_ms: u64) -> Result<Vec<u64>, String> {
     if !(1..=MAX_FRAMES).contains(&count) {
         return Err(format!("`count` must be from 1 to {MAX_FRAMES}"));
@@ -20,7 +20,10 @@ pub fn plan_frames(from_ms: u64, to_ms: u64, count: u64, duration_ms: u64) -> Re
     if from_ms >= duration_ms {
         return Err(format!("`from_ms` {from_ms} is at or after the end of the recording ({duration_ms} ms)"));
     }
-    let span = u128::from(to_ms.min(duration_ms) - from_ms);
+    if to_ms > duration_ms {
+        return Err(format!("`to_ms` {to_ms} is after the end of the recording ({duration_ms} ms)"));
+    }
+    let span = u128::from(to_ms - from_ms);
     let count = u128::from(count);
     Ok((0..count)
         .map(|i| from_ms + (span * (2 * i + 1) / (2 * count)) as u64)

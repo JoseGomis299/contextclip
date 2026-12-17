@@ -5,10 +5,11 @@
 //! `{"id", "approved", "error"?}`. Anything other than an explicit approval
 //! for the same id is a refusal.
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::Value;
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::sync::mpsc;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -57,25 +58,46 @@ impl<T: AppControl + ?Sized> AppControl for &T {
     }
 }
 
-#[derive(Deserialize)]
-struct ControlResponse {
-    id: Value,
-    approved: bool,
-    #[serde(default)]
-    error: Option<String>,
+/// Reads one reply line: `Ok(approved)` only for `{"id": <same>, "approved":
+/// bool}`; a present `error` (any value) or any other shape is a refusal.
+fn parse_response(line: &str, id: &str) -> Result<bool, String> {
+    let reply: Value = serde_json::from_str(line.trim()).map_err(|e| format!("invalid reply from the app: {e}"))?;
+    if reply.get("id").and_then(Value::as_str) != Some(id) {
+        return Err("the app answered a different request".into());
+    }
+    match reply.get("error") {
+        None => {}
+        Some(Value::String(error)) => return Err(error.clone()),
+        Some(_) => return Err("invalid reply from the app: `error` is not a string".into()),
+    }
+    reply
+        .get("approved")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| "invalid reply from the app: `approved` is not a boolean".into())
 }
+
+/// Longer than the app's 120 s auto-decline, so the app normally answers first.
+const REPLY_DEADLINE: Duration = Duration::from_secs(130);
+const MAX_REPLY_BYTES: u64 = 64 * 1024;
 
 /// Named-pipe client; launches the app when its pipe does not exist yet.
 pub struct PipeControl {
     pipe: String,
     app: Option<PathBuf>,
     launch_wait: Duration,
+    reply_deadline: Duration,
     next_id: AtomicU64,
 }
 
 impl PipeControl {
     pub fn new(pipe: impl Into<String>, app: Option<PathBuf>) -> Self {
-        Self { pipe: pipe.into(), app, launch_wait: Duration::from_secs(10), next_id: AtomicU64::new(1) }
+        Self {
+            pipe: pipe.into(),
+            app,
+            launch_wait: Duration::from_secs(10),
+            reply_deadline: REPLY_DEADLINE,
+            next_id: AtomicU64::new(1),
+        }
     }
 
     /// [`PIPE_NAME`] and `VIDEO_PROMPTING_APP`, else `video-prompting.exe`
@@ -150,18 +172,46 @@ impl AppControl for PipeControl {
             .write_all(format!("{message}\n").as_bytes())
             .and_then(|()| (&pipe).flush())
             .map_err(|e| format!("cannot write to {}: {e}", self.pipe))?;
-        let mut line = String::new();
-        BufReader::new(&pipe)
-            .read_line(&mut line)
-            .map_err(|e| format!("cannot read from {}: {e}", self.pipe))?;
-        let response: ControlResponse =
-            serde_json::from_str(line.trim()).map_err(|e| format!("invalid reply from the app: {e}"))?;
-        if response.id != Value::String(id) {
-            return Err("the app answered a different request".into());
+        // A blocking pipe read cannot time out; read on a helper thread and
+        // give up (fail closed) at the deadline. The thread ends when the app
+        // closes the pipe.
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            let read = BufReader::new(Read::take(&pipe, MAX_REPLY_BYTES)).read_line(&mut line);
+            let _ = sender.send(read.map(|_| line));
+        });
+        let line = match receiver.recv_timeout(self.reply_deadline) {
+            Ok(Ok(line)) => line,
+            Ok(Err(error)) => return Err(format!("cannot read from {}: {error}", self.pipe)),
+            Err(_) => return Err(format!("no answer from the app within {} s", self.reply_deadline.as_secs())),
+        };
+        parse_response(&line, &id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_response;
+
+    #[test]
+    fn only_an_explicit_answer_to_the_same_request_counts() {
+        assert_eq!(parse_response(r#"{"id":"7-1","approved":true}"#, "7-1"), Ok(true));
+        assert_eq!(parse_response(r#"{"id":"7-1","approved":false}"#, "7-1"), Ok(false));
+        for malformed in [
+            r#"{"id":"7-1","approved":true,"error":null}"#,
+            r#"{"id":"7-1","approved":true,"error":5}"#,
+            r#"{"id":"7-2","approved":true}"#,
+            r#"{"id":"7-1","approved":"yes"}"#,
+            r#"{"id":"7-1"}"#,
+            "not json",
+            "",
+        ] {
+            assert!(parse_response(malformed, "7-1").is_err(), "{malformed}");
         }
-        match response.error {
-            Some(error) => Err(error),
-            None => Ok(response.approved),
-        }
+        assert_eq!(
+            parse_response(r#"{"id":"7-1","approved":true,"error":"busy"}"#, "7-1"),
+            Err("busy".to_string())
+        );
     }
 }

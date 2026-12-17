@@ -4,15 +4,47 @@ use crate::RpcError;
 use crate::control::AppControl;
 use crate::control::{ControlRequest, ShareContent};
 use crate::frames::{extract_frames, plan_frames};
-use recorder_library::{HitKind, InvalidRecordingId, KeyMoment, Library, NewReview, RecordingDetails, RecordingId};
-use std::fs;
+use recorder_library::{
+    HitKind, InvalidRecordingId, KeyMoment, Library, LibraryError, NewReview, RecordingDetails, RecordingId,
+    TranscriptSegment,
+};
 use serde_json::{Value, json};
+use std::cell::RefCell;
+use std::fs;
 use std::path::Path;
 
 pub(crate) struct Context<'a, C> {
     pub root: &'a Path,
     pub control: &'a C,
     pub client: &'a str,
+    pub pages: &'a RefCell<Vec<PageCursor>>,
+}
+
+/// Where a transcript page stopped: a later call with `from_ms` equal to the
+/// returned `next_from_ms` (same id and `to_ms`) skips the `emitted` segments,
+/// so segments sharing a start time are neither repeated nor skipped.
+pub(crate) struct PageCursor {
+    id: RecordingId,
+    from_ms: u64,
+    to_ms: Option<u64>,
+    /// Indices into the transcript's segments, already returned.
+    emitted: Vec<usize>,
+}
+
+const MAX_PAGE_CURSORS: usize = 32;
+
+/// Problems a client could act on are reported as is; anything that could
+/// carry a local path (I/O, damaged files) goes to stderr only.
+fn library_error(error: LibraryError) -> String {
+    match error {
+        LibraryError::NotFound(id) => format!("recording {id} not found"),
+        LibraryError::AlreadyFinalized(id) => format!("recording {id} is already finalized"),
+        LibraryError::InvalidInput(reason) => format!("invalid input: {reason}"),
+        other => {
+            eprintln!("video-prompting-mcp: library error: {other}");
+            "the recording library could not be read; details are in the server log".into()
+        }
+    }
 }
 
 fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
@@ -47,6 +79,14 @@ pub(crate) fn call<C: AppControl>(cx: &Context<C>, params: &Value) -> Result<Val
         .ok_or_else(|| RpcError::new(-32602, "tools/call needs a tool name"))?;
     let empty = json!({});
     let args = params.get("arguments").filter(|a| !a.is_null()).unwrap_or(&empty);
+    let tools = definitions();
+    let definition = tools
+        .as_array()
+        .and_then(|tools| tools.iter().find(|t| t["name"] == name))
+        .ok_or_else(|| RpcError::new(-32602, format!("Unknown tool: {name}")))?;
+    if let Err(message) = check_arguments(name, definition, args) {
+        return Ok(tool_error(&message));
+    }
     let outcome = match name {
         "list_recordings" => list_recordings(cx),
         "get_latest_recording" => get_latest_recording(cx),
@@ -61,6 +101,21 @@ pub(crate) fn call<C: AppControl>(cx: &Context<C>, params: &Value) -> Result<Val
         _ => return Err(RpcError::new(-32602, format!("Unknown tool: {name}"))),
     };
     Ok(outcome.unwrap_or_else(|message| tool_error(&message)))
+}
+
+/// `additionalProperties: false`: an argument the schema does not declare
+/// is rejected rather than silently ignored.
+fn check_arguments(name: &str, definition: &Value, args: &Value) -> Result<(), String> {
+    let args = args.as_object().ok_or("`arguments` must be an object")?;
+    let empty = serde_json::Map::new();
+    let allowed = definition["inputSchema"]["properties"].as_object().unwrap_or(&empty);
+    match args.keys().find(|key| !allowed.contains_key(*key)) {
+        Some(unknown) => {
+            let names: Vec<&str> = allowed.keys().map(String::as_str).collect();
+            Err(format!("unknown argument `{unknown}` for {name} (accepted: {})", names.join(", ")))
+        }
+        None => Ok(()),
+    }
 }
 
 type Outcome = Result<Value, String>;
@@ -96,7 +151,10 @@ fn tool_error(message: &str) -> Value {
 }
 
 fn open<C>(cx: &Context<C>) -> Result<Library, String> {
-    Library::open(cx.root).map_err(|e| format!("cannot open the recording library at {}: {e}", cx.root.display()))
+    Library::open(cx.root).map_err(|e| {
+        eprintln!("video-prompting-mcp: cannot open the library at {}: {e}", cx.root.display());
+        "the recording library could not be opened; details are in the server log".to_string()
+    })
 }
 
 fn optional_ms(args: &Value, key: &str) -> Result<Option<u64>, String> {
@@ -126,13 +184,24 @@ fn clock(ms: u64) -> String {
 
 fn recording_id(args: &Value) -> Result<RecordingId, String> {
     let text = args.get("id").and_then(Value::as_str).ok_or("missing required argument `id` (a recording id)")?;
-    text.parse().map_err(|e: InvalidRecordingId| format!("invalid recording id {text:?}: {e}"))
+    text.parse().map_err(|e: InvalidRecordingId| format!("invalid recording id: {e}"))
+}
+
+/// Rejects a range reaching outside the recording before anyone is asked.
+fn check_range(from: u64, to: Option<u64>, duration: u64) -> Result<(), String> {
+    if from >= duration {
+        return Err(format!("`from_ms` {from} is at or after the end of the recording ({duration} ms)"));
+    }
+    match to {
+        Some(to) if to > duration => Err(format!("`to_ms` {to} is after the end of the recording ({duration} ms)")),
+        _ => Ok(()),
+    }
 }
 
 /// Metadata only: no file paths and no transcript or review text.
 fn describe(library: &Library, id: RecordingId) -> Result<Value, String> {
-    let details = library.get(id).map_err(|e| e.to_string())?;
-    let reviews = library.reviews(id).map_err(|e| e.to_string())?.len();
+    let details = library.get(id).map_err(library_error)?;
+    let reviews = library.reviews(id).map_err(library_error)?.len();
     let m = &details.metadata;
     let screenshots: Vec<Value> = details
         .screenshots
@@ -155,7 +224,7 @@ fn describe(library: &Library, id: RecordingId) -> Result<Value, String> {
 
 fn list_recordings<C>(cx: &Context<C>) -> Outcome {
     let library = open(cx)?;
-    let listing = library.list().map_err(|e| e.to_string())?;
+    let listing = library.list().map_err(library_error)?;
     let mut recordings = Vec::new();
     let mut skipped = listing.warnings.len();
     for recording in &listing.recordings {
@@ -172,7 +241,7 @@ fn list_recordings<C>(cx: &Context<C>) -> Outcome {
 
 fn get_latest_recording<C>(cx: &Context<C>) -> Outcome {
     let library = open(cx)?;
-    let recording = match library.latest().map_err(|e| e.to_string())? {
+    let recording = match library.latest().map_err(library_error)? {
         Some(latest) => describe(&library, latest.id)?,
         None => Value::Null,
     };
@@ -191,7 +260,7 @@ fn search_recordings<C>(cx: &Context<C>, args: &Value) -> Outcome {
         None | Some(Value::Null) => 20,
         Some(limit) => limit.as_u64().filter(|l| (1..=100).contains(l)).ok_or("`limit` must be an integer from 1 to 100")?,
     };
-    let hits = open(cx)?.search(query, limit as usize).map_err(|e| e.to_string())?;
+    let hits = open(cx)?.search(query, limit as usize).map_err(library_error)?;
     let hits: Vec<Value> = hits
         .iter()
         .map(|hit| {
@@ -231,15 +300,21 @@ fn authorize<C: AppControl>(cx: &Context<C>, details: &RecordingDetails, content
     match cx.control.request(&request) {
         Ok(true) => Ok(()),
         Ok(false) => Err(format!("The user declined to share the {detail}. Nothing was disclosed.")),
-        Err(error) => Err(format!(
-            "Could not ask the user to approve sharing the {detail}: {error}. Nothing was disclosed."
-        )),
+        Err(error) => {
+            eprintln!("video-prompting-mcp: approval request failed: {error}");
+            Err(format!(
+                "Could not ask the user to approve sharing the {detail}: {APP_UNREACHABLE}. Nothing was disclosed."
+            ))
+        }
     }
 }
 
+/// Control-channel failures can name local paths; they are logged instead.
+const APP_UNREACHABLE: &str = "the Video Prompting app could not be reached (details are in the server log)";
+
 fn details<C>(cx: &Context<C>, id: RecordingId) -> Result<(Library, RecordingDetails), String> {
     let library = open(cx)?;
-    let details = library.get(id).map_err(|e| e.to_string())?;
+    let details = library.get(id).map_err(library_error)?;
     Ok((library, details))
 }
 
@@ -254,6 +329,9 @@ fn get_transcript<C: AppControl>(cx: &Context<C>, args: &Value) -> Outcome {
         return Err("`to_ms` must be greater than `from_ms`".into());
     }
     let (library, details) = details(cx, id)?;
+    if let Some(duration) = details.metadata.duration_ms {
+        check_range(from, to, duration)?;
+    }
     if !details.transcript_available {
         return Err(format!("Recording {id} has no transcript yet."));
     }
@@ -264,23 +342,54 @@ fn get_transcript<C: AppControl>(cx: &Context<C>, args: &Value) -> Outcome {
     authorize(cx, &details, ShareContent::Transcript, format!("transcript of \"{}\" {range}", details.metadata.title))?;
     let transcript = library
         .transcript(id)
-        .map_err(|e| e.to_string())?
+        .map_err(library_error)?
         .ok_or("the transcript is no longer available")?;
+    let all = &transcript.segments;
     let end = to.unwrap_or(u64::MAX);
-    let (mut segments, mut used, mut next_from_ms) = (Vec::new(), 0, None);
-    let overlapping = transcript
-        .segments
+    let overlaps = |s: &TranscriptSegment, at: u64| s.start_ms < end && (s.end_ms > at || s.start_ms >= at);
+    let skip = cx
+        .pages
+        .borrow()
         .iter()
-        .filter(|s| s.start_ms < end && (s.end_ms > from || s.start_ms >= from));
-    for segment in overlapping {
-        let entry = json!({"start_ms": segment.start_ms, "end_ms": segment.end_ms, "source": segment.source, "text": segment.text});
+        .find(|c| c.id == id && c.from_ms == from && c.to_ms == to)
+        .map(|c| c.emitted.clone())
+        .unwrap_or_default();
+    // Emission order (start, then stored order) is what the cursor resumes.
+    let mut order: Vec<usize> = (0..all.len()).filter(|i| overlaps(&all[*i], from) && !skip.contains(i)).collect();
+    order.sort_by_key(|&i| (all[i].start_ms, i));
+
+    let (mut segments, mut emitted, mut used, mut cut_at, mut shortened) = (Vec::new(), Vec::new(), 0, None, false);
+    for (position, &i) in order.iter().enumerate() {
+        let s = &all[i];
+        let mut entry = json!({"start_ms": s.start_ms, "end_ms": s.end_ms, "source": s.source, "text": s.text});
         let size = entry.to_string().len();
-        if !segments.is_empty() && used + size > TRANSCRIPT_BUDGET {
-            next_from_ms = Some(segment.start_ms.max(from + 1));
-            break;
+        if used + size <= TRANSCRIPT_BUDGET {
+            used += size;
+            segments.push(entry);
+            emitted.push(i);
+            continue;
         }
-        used += size;
-        segments.push(entry);
+        if segments.is_empty() {
+            // A single segment over the budget: keep its start, marked, and move on.
+            let room = TRANSCRIPT_BUDGET.saturating_sub(size - json_len(&s.text) + TEXT_CUT_MARKER.len() + 32);
+            entry["text"] = json!(format!("{}{TEXT_CUT_MARKER}", shorten(&s.text, room)));
+            entry["text_truncated"] = json!(true);
+            segments.push(entry);
+            emitted.push(i);
+            shortened = true;
+            cut_at = order.get(position + 1).copied();
+        } else {
+            cut_at = Some(i);
+        }
+        break;
+    }
+    let next_from_ms = cut_at.map(|i| all[i].start_ms.max(from));
+    if let Some(next) = next_from_ms {
+        let done = skip.iter().chain(&emitted).copied().filter(|&i| overlaps(&all[i], next)).collect();
+        let mut pages = cx.pages.borrow_mut();
+        pages.retain(|c| !(c.id == id && c.from_ms == next && c.to_ms == to));
+        pages.insert(0, PageCursor { id, from_ms: next, to_ms: to, emitted: done });
+        pages.truncate(MAX_PAGE_CURSORS);
     }
     let body = json!({
         "recording_id": id.to_string(),
@@ -288,10 +397,37 @@ fn get_transcript<C: AppControl>(cx: &Context<C>, args: &Value) -> Outcome {
         "from_ms": from,
         "to_ms": to,
         "segments": segments,
-        "truncated": next_from_ms.is_some(),
+        "truncated": next_from_ms.is_some() || shortened,
         "next_from_ms": next_from_ms,
     });
     Ok(content_result(vec![text(body.to_string())]))
+}
+
+const TEXT_CUT_MARKER: &str = " […text cut]";
+
+/// Length of `text` once escaped inside a JSON string (without quotes).
+fn json_len(text: &str) -> usize {
+    text.chars().map(json_char_len).sum()
+}
+
+fn json_char_len(c: char) -> usize {
+    match c {
+        '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+        c if (c as u32) < 0x20 => 6,
+        c => c.len_utf8(),
+    }
+}
+
+/// The longest prefix of `text` whose escaped length fits in `room`.
+fn shorten(text: &str, room: usize) -> &str {
+    let mut used = 0;
+    for (at, c) in text.char_indices() {
+        used += json_char_len(c);
+        if used > room {
+            return &text[..at];
+        }
+    }
+    text
 }
 
 fn get_screenshot<C: AppControl>(cx: &Context<C>, args: &Value) -> Outcome {
@@ -308,7 +444,10 @@ fn get_screenshot<C: AppControl>(cx: &Context<C>, args: &Value) -> Outcome {
         .ok_or_else(|| format!("Recording {id} has no screenshot {number} (it has {}).", details.screenshots.len()))?;
     let at = clock(shot.media_time_ms);
     authorize(cx, &details, ShareContent::Screenshot, format!("screenshot {number} (at {at}) of \"{}\"", details.metadata.title))?;
-    let png = fs::read(&shot.image).map_err(|e| format!("cannot read screenshot {number}: {e}"))?;
+    let png = fs::read(&shot.image).map_err(|e| {
+        eprintln!("video-prompting-mcp: cannot read {}: {e}", shot.image.display());
+        format!("screenshot {number} could not be read; details are in the server log")
+    })?;
     let r = shot.region;
     Ok(content_result(vec![
         text(format!(
@@ -332,9 +471,12 @@ fn get_frames<C: AppControl>(cx: &Context<C>, args: &Value) -> Outcome {
     if !details.video.is_file() {
         return Err(format!("Recording {id} has no video file."));
     }
-    let scope = format!("{} frame(s) between {} and {}", times.len(), clock(from), clock(to.min(duration)));
+    let scope = format!("{} frame(s) between {} and {}", times.len(), clock(from), clock(to));
     authorize(cx, &details, ShareContent::Frames, format!("{scope} of \"{}\"", details.metadata.title))?;
-    let pngs = extract_frames(&details.video, &times)?;
+    let pngs = extract_frames(&details.video, &times).map_err(|e| {
+        eprintln!("video-prompting-mcp: {e}");
+        "the frames could not be extracted; details are in the server log".to_string()
+    })?;
     let mut content = Vec::with_capacity(pngs.len() * 2);
     for (time, png) in times.iter().zip(&pngs) {
         content.push(text(format!("Frame at {} ({time} ms)", clock(*time))));
@@ -383,9 +525,10 @@ fn start_recording<C: AppControl>(cx: &Context<C>, args: &Value) -> Outcome {
             "message": "The user accepted; the app is recording. Once it is stopped, use get_latest_recording.",
         }))),
         Ok(false) => Ok(structured(json!({"accepted": false, "message": "The user declined; no recording was started."}))),
-        Err(error) => Err(format!(
-            "Could not reach the Video Prompting app to ask for confirmation: {error}. No recording was started."
-        )),
+        Err(error) => {
+            eprintln!("video-prompting-mcp: recording request failed: {error}");
+            Err(format!("Could not ask the user to start a recording: {APP_UNREACHABLE}. No recording was started."))
+        }
     }
 }
 
@@ -416,7 +559,7 @@ fn save_review<C>(cx: &Context<C>, args: &Value) -> Outcome {
     }
     let review = library
         .append_review(id, NewReview { summary: summary.to_owned(), key_moments, reviewer: cx.client.to_owned() })
-        .map_err(|e| e.to_string())?;
+        .map_err(library_error)?;
     Ok(structured(json!({
         "recording_id": id.to_string(),
         "review_number": review.number,

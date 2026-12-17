@@ -23,8 +23,20 @@ capture itself.
 - Methods: `initialize`, `server/discover`, `ping`, `tools/list`, `tools/call`.
   Notifications get no reply. An unknown tool returns error `-32602`, and an unknown
   method returns `-32601`.
-- Tool failures, such as a bad id, a declined approval, or an unreachable app, are
-  results with `isError: true` and a text explanation.
+- Envelope checks: a message whose `jsonrpc` is not `"2.0"` is never dispatched.
+  It gets error `-32600` and has no effect. A line longer than 1 MiB
+  (`MAX_LINE_BYTES` = 1,048,576 bytes) is discarded without being buffered. It gets
+  `-32600` with a `null` id, and the server keeps reading the next line.
+- Tool failures are results with `isError: true` and a text explanation. They
+  include a bad id, an undeclared argument (every `inputSchema` has
+  `additionalProperties: false`), an out-of-range value, a declined approval and an
+  unreachable app.
+- Arguments are validated before the app is asked. A recording id, range, `count`
+  or screenshot number that is invalid never produces an approval prompt. Ranges must
+  lie within the recording: `from_ms` before the end, `to_ms` not after it, and
+  `to_ms > from_ms`. Nothing is clamped silently.
+- Error texts never contain local paths or URIs. Library I/O errors, damaged files
+  and control-channel failures get a generic message, and the details go to stderr.
 
 Why hand-rolled: the server uses five methods and handles one request at a time. The
 official Rust SDK (`rmcp`) needs Tokio for stdio. A loop over `serde_json` is about
@@ -45,12 +57,29 @@ official Rust SDK (`rmcp`) needs Tokio for stdio. A loop over `serde_json` is ab
 | `get_latest_recording` | no | the last *finalized* recording, or `null` |
 | `get_recording(id)` | no | one recording's metadata |
 | `search_recordings(query, limit?)` | no | hits: `recording_id`, `field` (`title`, `review_summary`, `key_moment`, `transcript`), `media_time_ms`. A `snippet` is included only for titles and reviews. |
-| `get_transcript(id, from_ms?, to_ms?)` | yes | segments overlapping `[from_ms, to_ms)`, capped at about 16 KB. If `truncated`, call again with `from_ms = next_from_ms`. |
+| `get_transcript(id, from_ms?, to_ms?)` | yes | segments overlapping `[from_ms, to_ms)`, ordered by start time, about 16 KB per page (see paging below) |
 | `get_screenshot(id, number)` | yes | an `image` block (base64 PNG) plus the media time and region |
 | `get_frames(id, from_ms, to_ms, count?)` | yes | 1–8 (default 4) frames at the centres of equal slices of the range, as PNG `image` blocks, at most 1280 px wide |
 | `get_video(id)` | yes | a `resource_link` to the `file:///…/video.mp4` URI, never base64 |
 | `start_recording(description)` | app confirmation | `{accepted}`; capture starts only if the user accepts in the app |
 | `save_review(id, summary, key_moments?)` | no | appends one review (reviewer = client name) |
+
+Transcript paging works as follows:
+
+- When `next_from_ms` is set, call again with `from_ms = next_from_ms` and the same
+  `to_ms`.
+- The server remembers which segments that cursor already returned, including
+  segments that share a start time or overlap the cursor. Each segment then
+  appears exactly once across pages, and `next_from_ms` stays within the range.
+- A single segment larger than a page is returned alone, with its text cut and
+  marked (`"text_truncated": true`, ending in ` […text cut]`). Paging then moves
+  on to the next segment.
+- `truncated` is true when either of those things left something out.
+- Cursors live only in the server process, which keeps the 32 most recent.
+  - After a restart, a call with the old `from_ms` returns every segment that
+    overlaps it, which can repeat segments.
+  - A fresh call whose `from_ms` happens to equal a recent cursor skips the
+    segments that cursor already returned.
 
 Metadata includes `id`, `title`, `target`, `audio`, `created_at_ms`,
 `finalized_at_ms`, `duration_ms`, `screenshots[{number, media_time_ms, region}]`,
@@ -94,10 +123,13 @@ Response:
 Fail-closed rules: the server treats the answer as a refusal and discloses nothing
 when:
 
-- the response has an `error`;
+- the response has an `error` key, with any value, including `null`;
 - the response `id` does not match the request;
-- the line is malformed;
-- the pipe cannot be reached.
+- `approved` is not a boolean;
+- the line is malformed or longer than 64 KiB;
+- the pipe cannot be reached;
+- no answer arrives within 130 s, which is longer than the app's 120 s
+  auto-decline.
 
 For `request_recording`, `approved: true` means the user accepted the local
 confirmation and the app started capture.
