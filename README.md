@@ -47,7 +47,7 @@ Default shortcuts (configurable in `%APPDATA%\video-prompting\config.toml`):
 |---|---|---|
 | `Ctrl+Alt+R` | `start_stop` | Start / stop recording |
 | `Ctrl+Alt+P` | `pause_resume` | Pause / resume (pauses are excluded from media time) |
-| `Ctrl+Alt+S` | `screenshot` | Region screenshot linked to the invocation frame's media timestamp (`Enter` confirms, `Esc` cancels) |
+| `Ctrl+Alt+S` | `screenshot` | Region screenshot linked to the invocation frame's media timestamp (releasing the drag captures it, `Esc` cancels) |
 | `Ctrl+Alt+D` | `freeze_canvas` | Toggle frozen annotation canvas (`P` pen, `A` arrow, `E` eraser, `1`–`6` colors, `Ctrl+Z` undo; closing discards marks) |
 | `Ctrl+Alt+T` | `cursor_trail` | Toggle cursor trail |
 | `Ctrl+Alt+K` | `input_overlay` | Toggle visual click ripples & pressed-key HUD (on by default while recording; off unhooks global input hooks immediately for privacy) |

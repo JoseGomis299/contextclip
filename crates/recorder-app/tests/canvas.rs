@@ -122,25 +122,19 @@ fn step(session: PickerSession, event: PickerEvent) -> PickerSession {
     }
 }
 
-fn dragged() -> PickerSession {
+/// A drag in progress (button still held).
+fn dragging() -> PickerSession {
     let session = step(session(), PickerEvent::Down(at(10, 10)));
-    let session = step(session, PickerEvent::Move(at(30, 20)));
-    step(session, PickerEvent::Up(at(39, 29)))
+    step(session, PickerEvent::Move(at(30, 20)))
 }
 
 #[test]
-fn drag_then_enter_confirms_with_the_invocation_time() {
-    let session = dragged();
+fn releasing_a_drag_captures_at_once_with_the_invocation_time() {
+    let session = step(dragging(), PickerEvent::Move(at(39, 29)));
     assert_eq!(session.selection(), Some(PixelRect { x: 10, y: 10, width: 30, height: 20 }));
-    let PickerStep::Confirmed(capture) = session.handle(PickerEvent::Enter) else { panic!("not confirmed") };
+    let PickerStep::Confirmed(capture) = session.handle(PickerEvent::Up(at(39, 29))) else { panic!("not confirmed") };
     assert_eq!(capture.region, PixelRect { x: 10, y: 10, width: 30, height: 20 });
     assert_eq!(capture.frame.media_time, Duration::from_secs(15));
-}
-
-#[test]
-fn click_without_drag_confirms_an_existing_selection() {
-    let session = step(dragged(), PickerEvent::Down(at(100, 50)));
-    assert!(matches!(session.handle(PickerEvent::Up(at(100, 50))), PickerStep::Confirmed(_)));
 }
 
 #[test]
@@ -152,6 +146,6 @@ fn enter_or_click_without_selection_keeps_the_picker_open() {
 }
 
 #[test]
-fn escape_cancels_even_with_a_selection() {
-    assert!(matches!(dragged().handle(PickerEvent::Escape), PickerStep::Cancelled));
+fn escape_cancels_even_during_a_drag() {
+    assert!(matches!(dragging().handle(PickerEvent::Escape), PickerStep::Cancelled));
 }

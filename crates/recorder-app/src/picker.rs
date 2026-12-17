@@ -1,7 +1,8 @@
 //! Pointer and key handling for the region picker window.
 //!
-//! Drag selects; Enter, or a click without dragging, confirms an existing
-//! selection; Esc closes with nothing saved.
+//! Releasing a drag captures that rectangle at once; Enter, or a click
+//! without dragging, confirms an existing selection; Esc closes with nothing
+//! saved.
 
 use recorder_interaction::{PixelRect, PreviewPoint, PreviewRect, RegionCapture, RegionPicker};
 
@@ -64,6 +65,10 @@ impl PickerSession {
                 if self.dragging {
                     self.picker.pointer_up(point);
                     self.dragging = false;
+                    // An empty rectangle keeps the picker open for another try.
+                    if self.selection().is_some() {
+                        return self.confirm();
+                    }
                 } else if self.pressed.take().is_some() && self.selection().is_some() {
                     return self.confirm();
                 }
