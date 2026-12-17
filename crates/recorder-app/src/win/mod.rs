@@ -501,8 +501,10 @@ impl App {
             if result.is_ok() {
                 let previous_camera = self.controller.state().camera;
                 self.restore_camera_after_stop = Some(previous_camera);
-                if previous_camera != options.camera {
-                    let _ = self.controller.handle(Request::ToggleCamera);
+                if previous_camera != options.camera
+                    && let Err(refusal) = self.controller.handle(Request::ToggleCamera)
+                {
+                    self.warn(&format!("Camera overlay not changed: {refusal}"));
                 }
             }
         }
@@ -543,7 +545,7 @@ impl App {
                 let sources = selectable_sources(desktop);
                 let initial = selected.and_then(|selected| sources.iter().position(|source| same_target(source, selected)))
                     .or(first_video);
-                let choice = setup::ask(self.hwnd, &sources, initial, job.deadline)?;
+                let choice = setup::ask(self.hwnd, &job.request.client, &sources, initial, job.deadline)?;
                 let chosen = &sources[choice.index];
                 let current = if chosen.is_audio_only() {
                     Some(chosen.clone())

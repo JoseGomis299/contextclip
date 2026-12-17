@@ -27,11 +27,12 @@ use crate::audio_mix::{StereoConverter, TRACK_FORMAT, aligned_clock};
 use crate::backend::Frame;
 use crate::session::{Media, MediaSession, StartRequest, Started, video_loopback_wav};
 use crate::sources::{SourceKind, library_source, plan_after_audio_error};
-use crate::transcription::{preview_source, unavailable_reason};
+use crate::transcription::{live_caption_text, preview_source, unavailable_reason};
 use recorder_transcribe::{LiveUpdate, LiveWhisper};
 
-/// Longest live caption shown on screen; older words scroll off the left.
-const LIVE_CAPTION_CHARS: usize = 120;
+/// A caption older than this (about two preview windows without speech) is
+/// cleared instead of being shown as if it were current.
+const CAPTION_STALE_AFTER: Duration = Duration::from_secs(9);
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -164,7 +165,8 @@ pub struct LiveSession {
     next_id: u64,
     /// Local Whisper preview of one recorded source, when enabled in setup.
     live: Option<Arc<LiveWhisper>>,
-    caption: Option<String>,
+    /// Latest caption and when it arrived.
+    caption: Option<(String, Instant)>,
 }
 
 impl LiveSession {
@@ -278,12 +280,8 @@ impl MediaSession for LiveSession {
         let live = self.live.as_ref()?;
         match live.try_update() {
             Some(LiveUpdate::Transcript(transcript)) => {
-                let text: String = transcript.segments.iter().map(|s| s.text.trim()).filter(|t| !t.is_empty())
-                    .collect::<Vec<_>>().join(" ").chars().filter(|c| !c.is_control()).collect();
-                if !text.is_empty() {
-                    let skip = text.chars().count().saturating_sub(LIVE_CAPTION_CHARS);
-                    let tail: String = text.chars().skip(skip).collect();
-                    self.caption = Some(if skip > 0 { format!("Live: …{tail}") } else { format!("Live: {tail}") });
+                if let Some(caption) = live_caption_text(&transcript) {
+                    self.caption = Some((caption, Instant::now()));
                 }
             }
             Some(LiveUpdate::Unavailable(why)) => {
@@ -296,7 +294,22 @@ impl MediaSession for LiveSession {
             }
             None => {}
         }
-        self.caption.clone()
+        if self.caption.as_ref().is_some_and(|(_, at)| at.elapsed() >= CAPTION_STALE_AFTER) {
+            self.caption = None;
+        }
+        if lock(&self.sink.state).live.is_none() && self.live.is_some() {
+            // The sink stopped the preview to protect the recording.
+            self.stop_live();
+        }
+        self.caption.as_ref().map(|(caption, _)| caption.clone())
+    }
+
+    fn closing_notices(&mut self) -> Vec<String> {
+        let dropped = lock(&self.sink.state).mux_dropped;
+        if dropped.is_zero() {
+            return Vec::new();
+        }
+        vec![format!("video.mp4 is missing {:.1} s of audio because the encoder fell behind.", dropped.as_secs_f64())]
     }
 
     fn stop(mut self) -> Result<Finalization, String> {
@@ -362,6 +375,8 @@ struct SinkState {
     loopback_failed: bool,
     /// Set after the first packet the overloaded encoder rejected.
     mux_overrun_reported: bool,
+    /// Total audio the overloaded encoder rejected from video.mp4.
+    mux_dropped: Duration,
     /// The previewed source and its worker; packets are offered, never awaited.
     live: Option<(AudioSource, Arc<LiveWhisper>)>,
 }
@@ -454,6 +469,14 @@ impl AudioSink {
             // `false` means the video is paused: the chunk is discarded.
             match recorder.write_audio(track.id, &samples, chunk.media_time) {
                 Err(RecorderError::AudioQueueFull) => {
+                    let frames = chunk.frames() as f64;
+                    state.mux_dropped += Duration::from_secs_f64(frames / f64::from(chunk.sample_rate.max(1)));
+                    // The preview competes for CPU; give it up so the recording keeps up.
+                    if let Some((_, live)) = state.live.take() {
+                        live.cancel();
+                        self.notice("Live transcription stopped so the recording can keep up; \
+                            the full transcript is still made after Stop.".into());
+                    }
                     if !std::mem::replace(&mut state.mux_overrun_reported, true) {
                         let wav = if state.narration_failed || state.loopback_failed {
                             "a separate WAV file also failed to save (see the earlier notice)"

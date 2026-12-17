@@ -79,7 +79,12 @@ decider); the pipe and dialogs in `src/win/control.rs`.
   the configured `whisper-cli` and skips windows when it falls behind; it
   never blocks capture. The complete transcript is still produced after Stop.
   If Whisper is missing or fails, a single tray notice says so and recording
-  continues.
+  continues. If the video encoder starts falling behind, the preview stops
+  itself so the recording keeps up. A caption with no new speech for about
+  9 s is cleared. While a previous recording is still being processed, its
+  status is shown next to the caption. The setup title names the client that
+  opened it. If the encoder had to drop audio from `video.mp4`, a notice at
+  Stop says how many seconds are missing (the WAV files keep them).
 - **`request_recording` with `"mode": "selected"` (also the default)** shows
   the start-recording confirmation with the client, the currently selected
   source and the client's description. On

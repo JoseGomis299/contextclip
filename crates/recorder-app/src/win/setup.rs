@@ -7,7 +7,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::UI::Controls::{BST_CHECKED, BST_UNCHECKED};
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::w;
+use windows::core::{PCWSTR, w};
 
 use recorder_audio::CaptureSource;
 
@@ -38,6 +38,8 @@ pub(super) struct Selection {
 }
 
 struct Dialog<'a> {
+    /// The control-pipe client that opened setup, shown in the title.
+    client: &'a str,
     sources: &'a [Source],
     initial: Option<usize>,
     deadline: Instant,
@@ -45,7 +47,7 @@ struct Dialog<'a> {
 }
 
 pub(super) fn ask(
-    owner: HWND, sources: &[Source], initial: Option<usize>, deadline: Instant,
+    owner: HWND, client: &str, sources: &[Source], initial: Option<usize>, deadline: Instant,
 ) -> Result<Selection, Decision> {
     // Win32's standard dialog template starts on a DWORD boundary; its
     // variable-length menu, class, caption and font follow the packed header.
@@ -74,7 +76,7 @@ pub(super) fn ask(
         point_size: 9,
         font: [83, 101, 103, 111, 101, 32, 85, 73, 0], // Segoe UI
     };
-    let dialog = Dialog { sources, initial, deadline, choice: Cell::new(None) };
+    let dialog = Dialog { client, sources, initial, deadline, choice: Cell::new(None) };
     // SAFETY: the aligned template and dialog state stay alive throughout this
     // modal call; it owns and destroys the dialog window and all children.
     let result = unsafe {
@@ -163,7 +165,8 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
 fn initialize(hwnd: HWND, dialog: &Dialog<'_>) -> windows::core::Result<()> {
     // SAFETY: live dialog; Win32 copies title and control labels on creation.
     unsafe {
-        SetWindowTextW(hwnd, w!("Video Prompting — Capture setup"))?;
+        let title = wide(&format!("Video Prompting — Capture setup (requested by {})", shown(dialog.client, false)));
+        SetWindowTextW(hwnd, PCWSTR(title.as_ptr()))?;
         let control = |class, text, id, style: WINDOW_STYLE, [x, y, width, height]: [i32; 4]| {
             let mut r = RECT { left: x, top: y, right: x + width, bottom: y + height };
             MapDialogRect(hwnd, &mut r)?;
@@ -273,7 +276,7 @@ mod tests {
             // SAFETY: this test runs a UI timer on this test thread only.
             let timer = unsafe { SetTimer(None, 0, 100, Some(start)) };
             assert_ne!(timer, 0);
-            let result = ask(HWND::default(), &sources, Some(index), Instant::now() + Duration::from_secs(2));
+            let result = ask(HWND::default(), "test", &sources, Some(index), Instant::now() + Duration::from_secs(2));
             let _ = unsafe { KillTimer(None, timer) };
             let selected = result.unwrap();
             assert_eq!(selected.index, index);
@@ -288,7 +291,7 @@ mod tests {
         let source = Source::audio_only(AudioOnlyMode::MicrophoneAndSystem);
         let timeout = Duration::from_secs(2);
         let started = Instant::now();
-        let result = ask(HWND::default(), &[source], Some(0), started + timeout);
+        let result = ask(HWND::default(), "test", &[source], Some(0), started + timeout);
         assert_eq!(result.err(), Some(Decision::TimedOut));
         let elapsed = started.elapsed();
         assert!(elapsed >= timeout && elapsed < Duration::from_secs(10), "{elapsed:?}");

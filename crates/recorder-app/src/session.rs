@@ -98,6 +98,10 @@ pub trait MediaSession {
     fn live_caption(&mut self) -> Option<String> {
         None
     }
+    /// One-time summaries for the user, taken just before [`Self::stop`].
+    fn closing_notices(&mut self) -> Vec<String> {
+        Vec::new()
+    }
     /// Stops (also while paused) and finishes every file of the package.
     fn stop(self) -> Result<Finalization, String>;
 }
@@ -342,7 +346,10 @@ impl<M: Media> RecorderBackend for LibraryBackend<M> {
     /// Ends the recording whatever happens: a session that fails to stop or
     /// finalize is reported as a notice, and the shell returns to idle.
     fn stop(&mut self) -> Result<(), BackendError> {
-        let Active { package, session, events } = self.active.take().ok_or_else(|| err("not recording"))?;
+        let Active { package, mut session, events } = self.active.take().ok_or_else(|| err("not recording"))?;
+        for notice in session.take_notices().into_iter().chain(session.closing_notices()) {
+            self.notify(notice);
+        }
         let stopped = session.stop();
         if stopped.is_ok()
             && !events.is_empty()

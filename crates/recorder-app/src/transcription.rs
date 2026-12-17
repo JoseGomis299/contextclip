@@ -54,9 +54,48 @@ pub(crate) fn preview_source(recorded: &[AudioSource]) -> Option<AudioSource> {
     recorded.iter().copied().find(|&source| source == AudioSource::Microphone).or_else(|| recorded.first().copied())
 }
 
+/// Longest live caption shown on screen; older words scroll off the left.
+pub(crate) const LIVE_CAPTION_CHARS: usize = 120;
+
+/// The on-screen caption for one preview window: trimmed segment text without
+/// control characters, keeping the newest `LIVE_CAPTION_CHARS` characters.
+/// `None` when the window produced no text.
+pub(crate) fn live_caption_text(transcript: &recorder_library::Transcript) -> Option<String> {
+    let text: String = transcript.segments.iter().map(|s| s.text.trim()).filter(|t| !t.is_empty())
+        .collect::<Vec<_>>().join(" ").chars().filter(|c| !c.is_control()).collect();
+    if text.is_empty() {
+        return None;
+    }
+    let skip = text.chars().count().saturating_sub(LIVE_CAPTION_CHARS);
+    let tail: String = text.chars().skip(skip).collect();
+    Some(if skip > 0 { format!("Live: …{tail}") } else { format!("Live: {tail}") })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn window(texts: &[&str]) -> recorder_library::Transcript {
+        recorder_library::Transcript {
+            language: None,
+            segments: texts.iter().enumerate().map(|(i, text)| recorder_library::TranscriptSegment {
+                start_ms: i as u64 * 1_000,
+                end_ms: i as u64 * 1_000 + 900,
+                source: AudioSource::Microphone,
+                text: (*text).into(),
+            }).collect(),
+        }
+    }
+
+    #[test]
+    fn live_caption_joins_trims_strips_controls_and_keeps_the_newest_text() {
+        assert_eq!(live_caption_text(&window(&[" hola ", "", "mundo\u{7}\n"])).as_deref(), Some("Live: hola mundo"));
+        assert_eq!(live_caption_text(&window(&["  ", ""])), None);
+        let long = "a".repeat(LIVE_CAPTION_CHARS) + "XYZ";
+        let caption = live_caption_text(&window(&[&long])).unwrap();
+        assert_eq!(caption.chars().count(), "Live: …".chars().count() + LIVE_CAPTION_CHARS);
+        assert!(caption.starts_with("Live: …") && caption.ends_with("XYZ"), "{caption}");
+    }
 
     #[test]
     fn preview_prefers_the_negotiated_microphone_otherwise_the_recorded_loopback() {

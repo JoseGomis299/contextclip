@@ -34,6 +34,8 @@ struct Script {
     loopback_wav: Option<recorder_audio::AudioSource>,
     /// Raised by the running session, e.g. a device unplugged mid-recording.
     runtime_notice: Option<String>,
+    /// A summary the session reports only when the recording ends.
+    closing_notice: Option<String>,
 }
 
 struct FakeMedia {
@@ -112,6 +114,9 @@ impl MediaSession for FakeSession {
     }
     fn live_caption(&mut self) -> Option<String> {
         self.live_transcription.then(|| "local provisional text".into())
+    }
+    fn closing_notices(&mut self) -> Vec<String> {
+        self.script.closing_notice.take().into_iter().collect()
     }
     fn stop(self) -> Result<Finalization, String> {
         self.calls.borrow_mut().push("stop".into());
@@ -353,6 +358,19 @@ fn notices_raised_while_recording_reach_the_shell() {
     rig.backend.start().unwrap();
     assert_eq!(rig.backend.take_notices(), ["Microphone stopped: audio device for Microphone was lost"]);
     assert!(rig.backend.take_notices().is_empty());
+}
+
+#[test]
+fn closing_summaries_reach_the_shell_once_the_recording_stops() {
+    let script = Script { closing_notice: Some("video.mp4 is missing 1.5 s of audio because the encoder fell behind.".into()), ..recorded_mic() };
+    let mut rig = rig(script, TranscriptOutcome::Unavailable("no whisper".into()));
+    rig.backend.start().unwrap();
+    assert!(rig.backend.take_notices().is_empty(), "nothing is summarized while recording");
+    rig.backend.stop().unwrap();
+    rig.backend.wait_for_transcriptions();
+    let notices = rig.backend.take_notices();
+    assert_eq!(notices.first().map(String::as_str), Some("video.mp4 is missing 1.5 s of audio because the encoder fell behind."));
+    assert_eq!(notices.iter().filter(|n| n.contains("missing")).count(), 1);
 }
 
 #[test]
