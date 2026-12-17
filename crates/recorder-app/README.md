@@ -85,13 +85,17 @@ decider); the pipe and dialogs in `src/win/control.rs`.
   request's `detail` (time range, screenshot number, frame count).
 - **`request_recording` with `"mode": "setup"`** opens the Capture setup picker
   directly, with no separate permission dialog. For a display or window,
-  microphone, camera, and audio are optional and start off (system mix for a
-  display, that application's process
-  tree for a window). For audio only, choose **Microphone**, **Microphone +
-  System**, or **System**; those devices are shown as fixed and camera is
-  unavailable. Only **Start** begins capture. Cancel, Esc, the close button,
-  and timeout do not start a recording or save settings. The choices apply to
-  this recording, not `config.toml`. The selected display or window has a local
+  microphone, application audio (window) or system audio (display), live
+  transcription, and saving the transcript are optional; on first run (no
+  saved choice) every option is checked except **Camera**. Later openings
+  restore the saved choice for the matching source, and **Start** saves the
+  new one; Cancel, Esc, the close button, and timeout do not start a
+  recording or save settings. Switching between display, window, and
+  audio-only choices keeps each option's own check. For audio only, choose
+  **Microphone**, **Microphone + System**, or **System**; those devices are
+  shown as fixed and camera is unavailable. Only **Start** begins capture.
+  The choices apply to this recording, not `config.toml`. The selected
+  display or window has a local
   live thumbnail when Windows permits it. The preview is never saved or shared.
   Minimized, unavailable and audio-only sources show a placeholder.
   **Original** uses `[video]` unchanged; **1080p** and **720p** cap the resolution
@@ -111,6 +115,10 @@ decider); the pipe and dialogs in `src/win/control.rs`.
   status is shown next to the caption. The setup title names the client that
   opened it. If the encoder had to drop audio from `video.mp4`, a notice at
   Stop says how many seconds are missing (the WAV files keep them).
+  **Save transcript after recording (local Whisper)** is checked by default
+  for every choice. Unchecked, Stop still finalizes the recording and keeps
+  its audio, runs no final Whisper pass, writes no `transcript.json`, and
+  reports `transcript_off`; live captions are never saved either way.
 - **`request_recording` with `"mode": "selected"` (also the default)** shows
   the start-recording confirmation with the client, the currently selected
   source and the client's description. On
