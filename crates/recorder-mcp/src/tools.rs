@@ -1,0 +1,456 @@
+//! Tool definitions and handlers.
+
+use crate::RpcError;
+use crate::control::AppControl;
+use crate::control::{ControlRequest, ShareContent};
+use crate::frames::{extract_frames, plan_frames};
+use recorder_library::{HitKind, InvalidRecordingId, KeyMoment, Library, NewReview, RecordingDetails, RecordingId};
+use std::fs;
+use serde_json::{Value, json};
+use std::path::Path;
+
+pub(crate) struct Context<'a, C> {
+    pub root: &'a Path,
+    pub control: &'a C,
+    pub client: &'a str,
+}
+
+fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
+    json!({
+        "name": name,
+        "description": description,
+        "inputSchema": {"type": "object", "properties": properties, "required": required, "additionalProperties": false},
+    })
+}
+
+pub(crate) fn definitions() -> Value {
+    let id = json!({"type": "string", "description": "Recording id: 32 lowercase hex characters"});
+    let ms = |what: &str| json!({"type": "integer", "minimum": 0, "description": what});
+    json!([
+        tool("list_recordings", "List finalized recordings, newest first: id, title, target, times, duration, screenshots (media time and region), transcript status and review count. Metadata only; no approval needed.", json!({}), &[]),
+        tool("get_latest_recording", "Metadata of the most recently finalized recording (never one still recording).", json!({}), &[]),
+        tool("get_recording", "Metadata of one recording. Reading never creates a review.", json!({"id": id}), &["id"]),
+        tool("search_recordings", "Search titles, saved reviews and transcripts. Hits give recording id, field and media time; snippets are returned only for titles and reviews (use get_transcript for spoken text).", json!({"query": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": 100, "description": "Default 20"}}), &["query"]),
+        tool("get_transcript", "Transcript segments overlapping [from_ms, to_ms). Needs the user's approval in the app for each call. Long ranges are cut; page with next_from_ms.", json!({"id": id, "from_ms": ms("Start, default 0"), "to_ms": ms("End (exclusive), default end of recording")}), &["id"]),
+        tool("get_screenshot", "One saved screenshot as a PNG image. Needs the user's approval in the app.", json!({"id": id, "number": {"type": "integer", "minimum": 1}}), &["id", "number"]),
+        tool("get_frames", "Up to 8 still frames evenly spread over [from_ms, to_ms) of the video, as PNG images (max 1280 px wide). Needs the user's approval in the app.", json!({"id": id, "from_ms": ms("Start"), "to_ms": ms("End (exclusive)"), "count": {"type": "integer", "minimum": 1, "maximum": 8, "description": "Default 4"}}), &["id", "from_ms", "to_ms"]),
+        tool("get_video", "A file link to the recording's video.mp4 (never inline). Needs the user's approval in the app.", json!({"id": id}), &["id"]),
+        tool("start_recording", "Ask the user, in the app, to start a new recording. Returns whether they accepted; capture never starts without their confirmation.", json!({"description": {"type": "string", "description": "What to record and why, shown to the user"}}), &["description"]),
+        tool("save_review", "Append your completed review of a recording: a short summary and key moments. Call once per review; this is the only way a review is saved.", json!({"id": id, "summary": {"type": "string"}, "key_moments": {"type": "array", "items": {"type": "object", "properties": {"at_ms": ms("Media time"), "note": {"type": "string"}}, "required": ["at_ms", "note"]}}}), &["id", "summary"]),
+    ])
+}
+
+pub(crate) fn call<C: AppControl>(cx: &Context<C>, params: &Value) -> Result<Value, RpcError> {
+    let name = params
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or_else(|| RpcError::new(-32602, "tools/call needs a tool name"))?;
+    let empty = json!({});
+    let args = params.get("arguments").filter(|a| !a.is_null()).unwrap_or(&empty);
+    let outcome = match name {
+        "list_recordings" => list_recordings(cx),
+        "get_latest_recording" => get_latest_recording(cx),
+        "get_recording" => get_recording(cx, args),
+        "search_recordings" => search_recordings(cx, args),
+        "get_transcript" => get_transcript(cx, args),
+        "get_screenshot" => get_screenshot(cx, args),
+        "get_frames" => get_frames(cx, args),
+        "get_video" => get_video(cx, args),
+        "start_recording" => start_recording(cx, args),
+        "save_review" => save_review(cx, args),
+        _ => return Err(RpcError::new(-32602, format!("Unknown tool: {name}"))),
+    };
+    Ok(outcome.unwrap_or_else(|message| tool_error(&message)))
+}
+
+type Outcome = Result<Value, String>;
+
+/// A successful result carrying `value` as structured content and as text.
+fn structured(value: Value) -> Value {
+    json!({
+        "resultType": "complete",
+        "content": [{"type": "text", "text": value.to_string()}],
+        "structuredContent": value,
+        "isError": false,
+    })
+}
+
+fn content_result(content: Vec<Value>) -> Value {
+    json!({"resultType": "complete", "content": content, "isError": false})
+}
+
+fn text(text: impl Into<String>) -> Value {
+    json!({"type": "text", "text": text.into()})
+}
+
+fn png_image(png: &[u8]) -> Value {
+    json!({"type": "image", "data": base64(png), "mimeType": "image/png"})
+}
+
+fn tool_error(message: &str) -> Value {
+    json!({
+        "resultType": "complete",
+        "content": [{"type": "text", "text": message}],
+        "isError": true,
+    })
+}
+
+fn open<C>(cx: &Context<C>) -> Result<Library, String> {
+    Library::open(cx.root).map_err(|e| format!("cannot open the recording library at {}: {e}", cx.root.display()))
+}
+
+fn optional_ms(args: &Value, key: &str) -> Result<Option<u64>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| format!("`{key}` must be a non-negative integer (milliseconds)")),
+    }
+}
+
+fn required_ms(args: &Value, key: &str) -> Result<u64, String> {
+    optional_ms(args, key)?.ok_or_else(|| format!("missing required argument `{key}`"))
+}
+
+/// `mm:ss.mmm`, or `h:mm:ss.mmm` past an hour.
+fn clock(ms: u64) -> String {
+    let seconds = ms / 1000;
+    let (hours, minutes, rest) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{rest:02}.{:03}", ms % 1000)
+    } else {
+        format!("{minutes:02}:{rest:02}.{:03}", ms % 1000)
+    }
+}
+
+fn recording_id(args: &Value) -> Result<RecordingId, String> {
+    let text = args.get("id").and_then(Value::as_str).ok_or("missing required argument `id` (a recording id)")?;
+    text.parse().map_err(|e: InvalidRecordingId| format!("invalid recording id {text:?}: {e}"))
+}
+
+/// Metadata only: no file paths and no transcript or review text.
+fn describe(library: &Library, id: RecordingId) -> Result<Value, String> {
+    let details = library.get(id).map_err(|e| e.to_string())?;
+    let reviews = library.reviews(id).map_err(|e| e.to_string())?.len();
+    let m = &details.metadata;
+    let screenshots: Vec<Value> = details
+        .screenshots
+        .iter()
+        .map(|s| json!({"number": s.number, "media_time_ms": s.media_time_ms, "region": s.region}))
+        .collect();
+    Ok(json!({
+        "id": m.id.to_string(),
+        "title": m.title,
+        "target": m.source,
+        "audio": m.audio,
+        "created_at_ms": m.created_at_ms,
+        "finalized_at_ms": m.finalized_at_ms,
+        "duration_ms": m.duration_ms,
+        "screenshots": screenshots,
+        "transcript": if details.transcript_available { "available" } else { "none" },
+        "review_count": reviews,
+    }))
+}
+
+fn list_recordings<C>(cx: &Context<C>) -> Outcome {
+    let library = open(cx)?;
+    let listing = library.list().map_err(|e| e.to_string())?;
+    let mut recordings = Vec::new();
+    let mut skipped = listing.warnings.len();
+    for recording in &listing.recordings {
+        match describe(&library, recording.id) {
+            Ok(described) => recordings.push(described),
+            Err(error) => {
+                eprintln!("video-prompting-mcp: skipping {}: {error}", recording.id);
+                skipped += 1;
+            }
+        }
+    }
+    Ok(structured(json!({"recordings": recordings, "skipped_entries": skipped})))
+}
+
+fn get_latest_recording<C>(cx: &Context<C>) -> Outcome {
+    let library = open(cx)?;
+    let recording = match library.latest().map_err(|e| e.to_string())? {
+        Some(latest) => describe(&library, latest.id)?,
+        None => Value::Null,
+    };
+    Ok(structured(json!({"recording": recording})))
+}
+
+fn get_recording<C>(cx: &Context<C>, args: &Value) -> Outcome {
+    let id = recording_id(args)?;
+    Ok(structured(json!({"recording": describe(&open(cx)?, id)?})))
+}
+
+fn search_recordings<C>(cx: &Context<C>, args: &Value) -> Outcome {
+    let query = args.get("query").and_then(Value::as_str).filter(|q| !q.trim().is_empty());
+    let query = query.ok_or("missing required argument `query`")?;
+    let limit = match args.get("limit") {
+        None | Some(Value::Null) => 20,
+        Some(limit) => limit.as_u64().filter(|l| (1..=100).contains(l)).ok_or("`limit` must be an integer from 1 to 100")?,
+    };
+    let hits = open(cx)?.search(query, limit as usize).map_err(|e| e.to_string())?;
+    let hits: Vec<Value> = hits
+        .iter()
+        .map(|hit| {
+            let field = match hit.kind {
+                HitKind::Title => "title",
+                HitKind::ReviewSummary => "review_summary",
+                HitKind::KeyMoment => "key_moment",
+                HitKind::Transcript => "transcript",
+            };
+            let mut entry = json!({"recording_id": hit.recording_id.to_string(), "recording_title": hit.recording_title, "field": field});
+            if let Some(at) = hit.media_time_ms {
+                entry["media_time_ms"] = json!(at);
+            }
+            if let Some(number) = hit.review_number {
+                entry["review_number"] = json!(number);
+            }
+            // Spoken text is content: only disclosed through get_transcript.
+            if hit.kind != HitKind::Transcript {
+                entry["snippet"] = json!(hit.text);
+            }
+            entry
+        })
+        .collect();
+    Ok(structured(json!({"hits": hits})))
+}
+
+/// Asks the user, through the app, to approve this one disclosure. Anything
+/// but an explicit approval is an error and nothing is disclosed.
+fn authorize<C: AppControl>(cx: &Context<C>, details: &RecordingDetails, content: ShareContent, detail: String) -> Result<(), String> {
+    let request = ControlRequest::AuthorizeShare {
+        client: cx.client.to_owned(),
+        recording_id: details.metadata.id.to_string(),
+        recording_title: details.metadata.title.clone(),
+        content,
+        detail: detail.clone(),
+    };
+    match cx.control.request(&request) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(format!("The user declined to share the {detail}. Nothing was disclosed.")),
+        Err(error) => Err(format!(
+            "Could not ask the user to approve sharing the {detail}: {error}. Nothing was disclosed."
+        )),
+    }
+}
+
+fn details<C>(cx: &Context<C>, id: RecordingId) -> Result<(Library, RecordingDetails), String> {
+    let library = open(cx)?;
+    let details = library.get(id).map_err(|e| e.to_string())?;
+    Ok((library, details))
+}
+
+/// Transcript JSON per call stays well under Pi's 20 KB text cut.
+const TRANSCRIPT_BUDGET: usize = 16 * 1024;
+
+fn get_transcript<C: AppControl>(cx: &Context<C>, args: &Value) -> Outcome {
+    let id = recording_id(args)?;
+    let from = optional_ms(args, "from_ms")?.unwrap_or(0);
+    let to = optional_ms(args, "to_ms")?;
+    if to.is_some_and(|to| to <= from) {
+        return Err("`to_ms` must be greater than `from_ms`".into());
+    }
+    let (library, details) = details(cx, id)?;
+    if !details.transcript_available {
+        return Err(format!("Recording {id} has no transcript yet."));
+    }
+    let range = match to {
+        Some(to) => format!("from {} to {}", clock(from), clock(to)),
+        None => format!("from {} to the end", clock(from)),
+    };
+    authorize(cx, &details, ShareContent::Transcript, format!("transcript of \"{}\" {range}", details.metadata.title))?;
+    let transcript = library
+        .transcript(id)
+        .map_err(|e| e.to_string())?
+        .ok_or("the transcript is no longer available")?;
+    let end = to.unwrap_or(u64::MAX);
+    let (mut segments, mut used, mut next_from_ms) = (Vec::new(), 0, None);
+    let overlapping = transcript
+        .segments
+        .iter()
+        .filter(|s| s.start_ms < end && (s.end_ms > from || s.start_ms >= from));
+    for segment in overlapping {
+        let entry = json!({"start_ms": segment.start_ms, "end_ms": segment.end_ms, "source": segment.source, "text": segment.text});
+        let size = entry.to_string().len();
+        if !segments.is_empty() && used + size > TRANSCRIPT_BUDGET {
+            next_from_ms = Some(segment.start_ms.max(from + 1));
+            break;
+        }
+        used += size;
+        segments.push(entry);
+    }
+    let body = json!({
+        "recording_id": id.to_string(),
+        "language": transcript.language,
+        "from_ms": from,
+        "to_ms": to,
+        "segments": segments,
+        "truncated": next_from_ms.is_some(),
+        "next_from_ms": next_from_ms,
+    });
+    Ok(content_result(vec![text(body.to_string())]))
+}
+
+fn get_screenshot<C: AppControl>(cx: &Context<C>, args: &Value) -> Outcome {
+    let id = recording_id(args)?;
+    let number = args
+        .get("number")
+        .and_then(Value::as_u64)
+        .ok_or("missing required argument `number` (screenshot number, from 1)")?;
+    let (_, details) = details(cx, id)?;
+    let shot = details
+        .screenshots
+        .iter()
+        .find(|s| u64::from(s.number) == number)
+        .ok_or_else(|| format!("Recording {id} has no screenshot {number} (it has {}).", details.screenshots.len()))?;
+    let at = clock(shot.media_time_ms);
+    authorize(cx, &details, ShareContent::Screenshot, format!("screenshot {number} (at {at}) of \"{}\"", details.metadata.title))?;
+    let png = fs::read(&shot.image).map_err(|e| format!("cannot read screenshot {number}: {e}"))?;
+    let r = shot.region;
+    Ok(content_result(vec![
+        text(format!(
+            "Screenshot {number} of recording {id}, taken at {at} ({} ms); region x={} y={} {}x{}.",
+            shot.media_time_ms, r.x, r.y, r.width, r.height
+        )),
+        png_image(&png),
+    ]))
+}
+
+fn get_frames<C: AppControl>(cx: &Context<C>, args: &Value) -> Outcome {
+    let id = recording_id(args)?;
+    let (from, to) = (required_ms(args, "from_ms")?, required_ms(args, "to_ms")?);
+    let count = match args.get("count") {
+        None | Some(Value::Null) => 4,
+        Some(count) => count.as_u64().ok_or("`count` must be an integer from 1 to 8")?,
+    };
+    let (_, details) = details(cx, id)?;
+    let duration = details.metadata.duration_ms.unwrap_or(0);
+    let times = plan_frames(from, to, count, duration)?;
+    if !details.video.is_file() {
+        return Err(format!("Recording {id} has no video file."));
+    }
+    let scope = format!("{} frame(s) between {} and {}", times.len(), clock(from), clock(to.min(duration)));
+    authorize(cx, &details, ShareContent::Frames, format!("{scope} of \"{}\"", details.metadata.title))?;
+    let pngs = extract_frames(&details.video, &times)?;
+    let mut content = Vec::with_capacity(pngs.len() * 2);
+    for (time, png) in times.iter().zip(&pngs) {
+        content.push(text(format!("Frame at {} ({time} ms)", clock(*time))));
+        content.push(png_image(png));
+    }
+    Ok(content_result(content))
+}
+
+fn get_video<C: AppControl>(cx: &Context<C>, args: &Value) -> Outcome {
+    let id = recording_id(args)?;
+    let (_, details) = details(cx, id)?;
+    let size = fs::metadata(&details.video)
+        .ok()
+        .filter(|m| m.is_file())
+        .ok_or_else(|| format!("Recording {id} has no video file."))?
+        .len();
+    let title = &details.metadata.title;
+    authorize(cx, &details, ShareContent::Video, format!("video file of \"{title}\""))?;
+    let uri = file_uri(&details.video);
+    let duration = clock(details.metadata.duration_ms.unwrap_or(0));
+    Ok(content_result(vec![
+        text(format!("Video of \"{title}\" ({duration}, {size} bytes): {uri}")),
+        json!({
+            "type": "resource_link",
+            "uri": uri,
+            "name": "video.mp4",
+            "title": title,
+            "description": format!("Screen recording {id}, {duration}"),
+            "mimeType": "video/mp4",
+            "size": size,
+        }),
+    ]))
+}
+
+fn start_recording<C: AppControl>(cx: &Context<C>, args: &Value) -> Outcome {
+    let description = args
+        .get("description")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+        .ok_or("missing required argument `description`")?;
+    let request = ControlRequest::RequestRecording { client: cx.client.to_owned(), description: description.to_owned() };
+    match cx.control.request(&request) {
+        Ok(true) => Ok(structured(json!({
+            "accepted": true,
+            "message": "The user accepted; the app is recording. Once it is stopped, use get_latest_recording.",
+        }))),
+        Ok(false) => Ok(structured(json!({"accepted": false, "message": "The user declined; no recording was started."}))),
+        Err(error) => Err(format!(
+            "Could not reach the Video Prompting app to ask for confirmation: {error}. No recording was started."
+        )),
+    }
+}
+
+fn save_review<C>(cx: &Context<C>, args: &Value) -> Outcome {
+    let id = recording_id(args)?;
+    let summary = args
+        .get("summary")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or("`summary` must be a non-empty string")?;
+    let moment = |item: &Value| -> Result<KeyMoment, String> {
+        let at_ms = item.get("at_ms").and_then(Value::as_u64);
+        let note = item.get("note").and_then(Value::as_str);
+        match (at_ms, note) {
+            (Some(at_ms), Some(note)) => Ok(KeyMoment { at_ms, note: note.to_owned() }),
+            _ => Err("each key moment needs `at_ms` (integer) and `note` (string)".into()),
+        }
+    };
+    let key_moments = match args.get("key_moments") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => items.iter().map(moment).collect::<Result<_, _>>()?,
+        Some(_) => return Err("`key_moments` must be an array of {at_ms, note}".into()),
+    };
+    let (library, details) = details(cx, id)?;
+    let duration = details.metadata.duration_ms.unwrap_or(u64::MAX);
+    if let Some(late) = key_moments.iter().find(|m| m.at_ms > duration) {
+        return Err(format!("key moment at {} ms is after the end of the recording ({duration} ms)", late.at_ms));
+    }
+    let review = library
+        .append_review(id, NewReview { summary: summary.to_owned(), key_moments, reviewer: cx.client.to_owned() })
+        .map_err(|e| e.to_string())?;
+    Ok(structured(json!({
+        "recording_id": id.to_string(),
+        "review_number": review.number,
+        "created_at_ms": review.created_at_ms,
+        "reviewer": review.reviewer,
+    })))
+}
+
+/// `file:` URI with percent-encoding outside the unreserved set.
+fn file_uri(path: &Path) -> String {
+    let path = path.to_string_lossy().replace('\\', "/");
+    let path = path.strip_prefix("//?/").unwrap_or(&path);
+    let mut uri = String::from(match path {
+        p if p.starts_with("//") => "file:",
+        p if p.starts_with('/') => "file://",
+        _ => "file:///",
+    });
+    for byte in path.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' | b':' => uri.push(byte as char),
+            _ => uri.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    uri
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = chunk.iter().enumerate().fold(0u32, |n, (i, &b)| n | u32::from(b) << (16 - 8 * i));
+        for i in 0..4 {
+            out.push(if i <= chunk.len() { ALPHABET[(n >> (18 - 6 * i) & 63) as usize] as char } else { '=' });
+        }
+    }
+    out
+}
