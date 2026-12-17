@@ -3,7 +3,7 @@
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread::{self, Thread};
+use std::thread::{self, JoinHandle, Thread};
 use std::time::Duration;
 
 use crate::audio::normalize_pcm;
@@ -29,9 +29,13 @@ pub enum LiveUpdate {
 
 /// A preview session for a single selected audio source. No device is opened.
 /// The final archive transcription is independent of this handle.
+///
+/// Dropping the handle cancels and waits for the worker, so no `whisper-cli`
+/// process or temporary directory outlives it (e.g. when the owner exits).
 pub struct LiveWhisper {
     shared: Arc<Shared>,
     worker: Thread,
+    join: Option<JoinHandle<()>>,
 }
 
 struct Shared {
@@ -82,7 +86,7 @@ impl LiveWhisper {
         let join = thread::Builder::new()
             .name("recorder-whisper-preview".to_owned())
             .spawn(move || worker(&worker_shared, source, config.as_ref()))?;
-        Ok(Self { shared, worker: join.thread().clone() })
+        Ok(Self { shared, worker: join.thread().clone(), join: Some(join) })
     }
 
     /// Tries to copy one borrowed interleaved PCM packet into a preallocated
@@ -162,8 +166,15 @@ impl LiveWhisper {
 }
 
 impl Drop for LiveWhisper {
+    /// Cancels, then joins the worker. The wait is short: the worker checks
+    /// cancellation every 20 ms while the CLI runs, then kills and reaps it
+    /// and removes its scratch directory; normalizing one window is bounded.
     fn drop(&mut self) {
         self.cancel();
+        if let Some(join) = self.join.take() {
+            // A panicked worker has nothing left to reap.
+            let _ = join.join();
+        }
     }
 }
 

@@ -103,6 +103,8 @@ pub(crate) fn run_whisper(
         // a 4 s Spanish sample with tiny-q5_1: 5.3 s with defaults (and a
         // hallucinated sentence) vs 0.95 s with these flags.
         command.args(["-t", "2", "-bs", "1", "-bo", "1", "-nf", "-ac", "256"]);
+    } else {
+        command.arg("-t").arg(final_threads().to_string());
     }
     #[cfg(windows)]
     {
@@ -157,6 +159,16 @@ pub(crate) fn run_whisper(
     // The transcript is valid even if best-effort temp cleanup fails.
     let _ = scratch.close();
     Ok(Some(transcript))
+}
+
+/// Threads for a final (post-Stop) run: half the logical CPUs, at least
+/// whisper-cli's own default of 4 and at most 12, never above the machine.
+/// Decoding settings (beam search, fallback) are unchanged, so the text is
+/// the same; measured on 28 logical CPUs with a 195.6 s Spanish WAV and
+/// tiny-q5_1: 11.9 s with the default 4 threads vs 9.4 s with 12.
+fn final_threads() -> usize {
+    let parallelism = std::thread::available_parallelism().map_or(1, |n| n.get());
+    (parallelism / 2).clamp(4, 12).min(parallelism)
 }
 
 fn kill_and_reap(child: &mut Child) {

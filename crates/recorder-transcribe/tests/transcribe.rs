@@ -129,6 +129,35 @@ fn normalizes_44_1k_stereo_int16_wav() {
 }
 
 #[test]
+fn normalizes_24_bit_and_32_bit_int_wavs() {
+    let dir = tempfile::tempdir().unwrap();
+    for bits in [24, 32] {
+        let (input, output) = (dir.path().join(format!("in{bits}.wav")), dir.path().join("out.wav"));
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: 48_000,
+            bits_per_sample: bits,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut writer = hound::WavWriter::create(&input, spec).unwrap();
+        let full = (1i64 << (bits - 1)) as f64;
+        for _ in 0..48_000 {
+            writer.write_sample((0.75 * full) as i32).unwrap();
+            writer.write_sample((0.25 * full) as i32).unwrap();
+        }
+        writer.finalize().unwrap();
+
+        normalize_wav(&input, &output).unwrap();
+
+        let (_, samples) = read_mono16(&output);
+        assert_eq!(samples.len(), 16_000, "{bits}-bit");
+        for (i, s) in samples.iter().enumerate().take(15_800).skip(200) {
+            assert!((s - 0.5).abs() < 0.005, "{bits}-bit sample {i}: {s}");
+        }
+    }
+}
+
+#[test]
 fn resampler_rejects_content_above_8khz_instead_of_aliasing() {
     let tone: Vec<f32> = (0..48_000)
         .map(|i| 0.5 * (2.0 * PI * 12_000.0 * i as f32 / 48_000.0).sin())
@@ -207,17 +236,23 @@ fn fake_setup(windows_body: &str, unix_body: &str) -> (tempfile::TempDir, Whispe
 fn successful_run_parses_output_offsets_segments_and_cleans_temp_files() {
     let fx = fixture().display().to_string();
     let fx_win = fx.replace('/', "\\"); // cmd's `copy` rejects forward slashes
+    // Final runs use half the logical CPUs, at least whisper's default of 4
+    // and at most 12, never more than the machine has.
+    let parallelism = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let threads = (parallelism / 2).clamp(4, 12).min(parallelism);
     let windows = format!(
         "if not \"%~1\"==\"-m\" exit /b 31\nif not \"%~3\"==\"-f\" exit /b 32\n\
          if not \"%~5\"==\"-oj\" exit /b 33\nif not \"%~6\"==\"-of\" exit /b 34\n\
          if not \"%~8\"==\"-l\" exit /b 35\nif not \"%~9\"==\"auto\" exit /b 36\n\
-         set \"IN=%~4\"\nset \"OUT=%~7\"\nshift\nif not \"%~9\"==\"\" exit /b 37\n\
+         set \"IN=%~4\"\nset \"OUT=%~7\"\nshift\nif not \"%~9\"==\"-t\" exit /b 37\n\
+         shift\nif not \"%~9\"==\"{threads}\" exit /b 38\nshift\nif not \"%~9\"==\"\" exit /b 39\n\
          copy /Y \"%IN%\" \"@DIR@\\received.wav\" >nul\n> \"@DIR@\\input-path.txt\" echo %IN%\n\
          copy /Y \"{fx_win}\" \"%OUT%.json\" >nul\nexit /b 0"
     );
     let unix = format!(
-        "[ \"$#\" = 9 ] && [ \"$1\" = -m ] && [ \"$3\" = -f ] && [ \"$5\" = -oj ] && \
-         [ \"$6\" = -of ] && [ \"$8\" = -l ] && [ \"$9\" = auto ] || exit 31\n\
+        "[ \"$#\" = 11 ] && [ \"$1\" = -m ] && [ \"$3\" = -f ] && [ \"$5\" = -oj ] && \
+         [ \"$6\" = -of ] && [ \"$8\" = -l ] && [ \"$9\" = auto ] && \
+         [ \"${{10}}\" = -t ] && [ \"${{11}}\" = {threads} ] || exit 31\n\
          cp \"$4\" \"@DIR@/received.wav\"; printf '%s' \"$4\" > \"@DIR@/input-path.txt\"\n\
          cp \"{fx}\" \"$7.json\""
     );
@@ -330,6 +365,56 @@ fn real_whisper_cli_transcribes_a_tone() {
             assert!(transcript.segments.iter().all(|s| s.start_ms >= 1_000 && !s.text.is_empty()));
         }
         other => panic!("expected Completed, got {other:?}"),
+    }
+}
+
+/// Final (post-Stop) path on real speech; prints the wall time and text.
+#[test]
+#[ignore = "needs a real Whisper CLI, model, and VIDEO_PROMPTING_TEST_SPEECH_WAV"]
+fn real_whisper_cli_transcribes_speech() {
+    let (Ok(config), Some(wav)) = (WhisperConfig::from_env(), std::env::var_os("VIDEO_PROMPTING_TEST_SPEECH_WAV")) else {
+        eprintln!("skipping: whisper or VIDEO_PROMPTING_TEST_SPEECH_WAV unavailable");
+        return;
+    };
+    let request = TranscriptionRequest { wav: wav.into(), source: AudioSource::Microphone, media_origin: Duration::ZERO };
+    let started = std::time::Instant::now();
+    match transcribe(Some(&config), &request).unwrap() {
+        TranscriptionStatus::Completed(transcript) => {
+            assert!(!transcript.segments.is_empty(), "no speech recognized");
+            assert!(transcript.segments.iter().all(|s| !s.text.is_empty()));
+            let text: Vec<_> = transcript.segments.iter().map(|s| s.text.as_str()).collect();
+            eprintln!("final transcription in {:?}: {}", started.elapsed(), text.join(" "));
+        }
+        other => panic!("expected Completed, got {other:?}"),
+    }
+}
+
+/// Post-stop share of normalization: run with `--release -- --ignored --nocapture`.
+#[test]
+#[ignore = "timing measurement; run in release with --nocapture"]
+fn times_normalizing_ten_minutes_of_48k_stereo() {
+    let dir = tempfile::tempdir().unwrap();
+    let frames = 48_000 * 600;
+    let sample = |i: usize, ch: u16| 0.25 * ((i as f32 + f32::from(ch)) / 37.0).sin();
+    let pcm: Vec<f32> = (0..frames).flat_map(|i| [sample(i, 0), sample(i, 1)]).collect();
+    let started = std::time::Instant::now();
+    let resampled = downmix_resample(&pcm, 2, 48_000);
+    let resampling = started.elapsed();
+    assert_eq!(resampled.len(), 16_000 * 600);
+    // The recorder writes 16-bit WAVs; float WAVs are also accepted.
+    for (bits, format) in [(16, hound::SampleFormat::Int), (32, hound::SampleFormat::Float)] {
+        let (input, output) = (dir.path().join(format!("long{bits}.wav")), dir.path().join("out.wav"));
+        let spec = hound::WavSpec { channels: 2, sample_rate: 48_000, bits_per_sample: bits, sample_format: format };
+        write_wav(&input, spec, frames, sample);
+        let started = std::time::Instant::now();
+        normalize_wav(&input, &output).unwrap();
+        let elapsed = started.elapsed();
+        let (out_spec, samples) = read_mono16(&output);
+        assert_eq!((out_spec.channels, out_spec.sample_rate, samples.len()), (1, 16_000, 16_000 * 600));
+        eprintln!(
+            "normalize_wav: 10 min 48 kHz stereo {format:?}{bits} -> 16 kHz mono in {elapsed:?} \
+             (in-memory downmix+resample alone: {resampling:?})"
+        );
     }
 }
 

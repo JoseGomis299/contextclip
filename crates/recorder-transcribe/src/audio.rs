@@ -8,6 +8,8 @@
 //! unusual rates fall back to computing the kernel per output sample.
 
 use std::f64::consts::PI;
+use std::fs::File;
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use crate::TranscribeError;
@@ -32,6 +34,55 @@ pub fn downmix_resample(interleaved: &[f32], channels: u16, sample_rate: u32) ->
 /// Reads any int/float WAV and writes a mono 16 kHz 16-bit copy to `output`.
 pub fn normalize_wav(input: &Path, output: &Path) -> Result<(), TranscribeError> {
     let read_err = |error| TranscribeError::ReadAudio { path: input.to_path_buf(), error };
+    let (spec, samples) = match read_packed(input).map_err(read_err)? {
+        Some(read) => read,
+        None => read_any(input)?,
+    };
+    if spec.sample_rate == 0 {
+        return Err(TranscribeError::UnsupportedAudio("sample rate 0".to_owned()));
+    }
+    normalize_pcm(&samples, spec.channels, spec.sample_rate, output)
+}
+
+/// Bulk-decodes the recorder's own formats (16-bit int, 32-bit float) when
+/// samples are tightly packed; `None` defers to hound's per-sample reader.
+/// Measured on a 10-minute 48 kHz stereo WAV, per-sample reading was most of
+/// the normalization time.
+fn read_packed(input: &Path) -> Result<Option<(hound::WavSpec, Vec<f32>)>, hound::Error> {
+    let mut file = BufReader::with_capacity(1 << 16, File::open(input)?);
+    let wav = hound::WavReader::new(&mut file)?;
+    let (spec, len) = (wav.spec(), wav.len() as usize);
+    drop(wav);
+    let width = match (spec.sample_format, spec.bits_per_sample) {
+        (hound::SampleFormat::Float, 32) => 4,
+        (hound::SampleFormat::Int, 16) => 2,
+        _ => return Ok(None),
+    };
+    // hound stops right after the data chunk header, whose last field is the
+    // data length: it tells whether each sample occupies exactly `width` bytes.
+    let data = file.stream_position()?;
+    file.seek(SeekFrom::Start(data.saturating_sub(4)))?;
+    let mut data_len = [0; 4];
+    file.read_exact(&mut data_len)?;
+    if data < 4 || u32::from_le_bytes(data_len) as usize != len * width {
+        return Ok(None);
+    }
+    let mut samples = Vec::with_capacity(len);
+    let mut block = vec![0; (1 << 16) * width];
+    while samples.len() < len {
+        let bytes = &mut block[..(len - samples.len()).min(1 << 16) * width];
+        file.read_exact(bytes)?;
+        if width == 4 {
+            samples.extend(bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])));
+        } else {
+            samples.extend(bytes.chunks_exact(2).map(|b| f32::from(i16::from_le_bytes([b[0], b[1]])) / 32768.0));
+        }
+    }
+    Ok(Some((spec, samples)))
+}
+
+fn read_any(input: &Path) -> Result<(hound::WavSpec, Vec<f32>), TranscribeError> {
+    let read_err = |error| TranscribeError::ReadAudio { path: input.to_path_buf(), error };
     let reader = hound::WavReader::open(input).map_err(read_err)?;
     let spec = reader.spec();
     let samples: Vec<f32> = match (spec.sample_format, spec.bits_per_sample) {
@@ -50,10 +101,7 @@ pub fn normalize_wav(input: &Path, output: &Path) -> Result<(), TranscribeError>
             return Err(TranscribeError::UnsupportedAudio(format!("{format:?} {bits}-bit")));
         }
     };
-    if spec.sample_rate == 0 {
-        return Err(TranscribeError::UnsupportedAudio("sample rate 0".to_owned()));
-    }
-    normalize_pcm(&samples, spec.channels, spec.sample_rate, output)
+    Ok((spec, samples))
 }
 
 /// Shared normalized WAV format for file input and live PCM windows.
@@ -71,9 +119,13 @@ pub(crate) fn normalize_pcm(
         sample_format: hound::SampleFormat::Int,
     };
     let mut writer = hound::WavWriter::create(output, out_spec).map_err(TranscribeError::WriteAudio)?;
-    for sample in mono {
-        let value = (sample.clamp(-1.0, 1.0) * 32767.0).round() as i16;
-        writer.write_sample(value).map_err(TranscribeError::WriteAudio)?;
+    // hound's 16-bit sample writer skips per-sample format dispatch.
+    for chunk in mono.chunks(1 << 16) {
+        let mut block = writer.get_i16_writer(chunk.len() as u32);
+        for sample in chunk {
+            block.write_sample((sample.clamp(-1.0, 1.0) * 32767.0).round() as i16);
+        }
+        block.flush().map_err(TranscribeError::WriteAudio)?;
     }
     writer.finalize().map_err(TranscribeError::WriteAudio)
 }
@@ -125,6 +177,10 @@ fn resample(input: &[f32], from: u32, to: u32) -> Vec<f32> {
                 }
             };
             let start = center - (reach as i64 - 1);
+            if let Some(window) = usize::try_from(start).ok().and_then(|s| input.get(s..s + taps)) {
+                return dot(weights, window);
+            }
+            // Near either end, taps outside the input contribute nothing.
             weights
                 .iter()
                 .enumerate()
@@ -135,6 +191,21 @@ fn resample(input: &[f32], from: u32, to: u32) -> Vec<f32> {
                 .sum()
         })
         .collect()
+}
+
+/// Dot product over independent lanes so the compiler can vectorize it
+/// (a single running sum is a serial dependency chain).
+fn dot(weights: &[f32], input: &[f32]) -> f32 {
+    const LANES: usize = 8;
+    let (weight_lanes, input_lanes) = (weights.chunks_exact(LANES), input.chunks_exact(LANES));
+    let tail: f32 = weight_lanes.remainder().iter().zip(input_lanes.remainder()).map(|(w, x)| w * x).sum();
+    let mut acc = [0f32; LANES];
+    for (w, x) in weight_lanes.zip(input_lanes) {
+        for lane in 0..LANES {
+            acc[lane] += w[lane] * x[lane];
+        }
+    }
+    acc.iter().sum::<f32>() + tail
 }
 
 fn sinc(x: f64) -> f64 {
