@@ -15,6 +15,7 @@ pub mod input_hud;
 pub mod mapping;
 #[cfg(windows)]
 pub mod media;
+pub mod overlay_workspace;
 pub mod picker;
 pub mod pixels;
 pub mod remote_setup;

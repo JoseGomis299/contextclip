@@ -13,7 +13,6 @@ mod setup;
 mod tray;
 
 use std::cell::RefCell;
-use std::collections::VecDeque;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
@@ -39,23 +38,25 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{Error, PCWSTR, Result, w};
 
-use recorder_interaction::{FramePoint, PreviewPoint, PreviewRect, Size, render_trail};
-use recorder_library::{InputEventKind, MouseButtonKind};
+use recorder_interaction::{PreviewPoint, PreviewRect, Size, render_trail};
 
-use crate::camera::{CameraFrame, CameraHit, CameraLayerPool, CameraOverlayState, render_camera_window_into};
+use crate::camera::{CameraFrame, CameraHit, CameraLayerPool, render_camera_window_into};
 use crate::canvas::{canvas_char, canvas_shortcut, close_hit, palette_hit};
 use crate::config::{Action, Config};
 use crate::control::{Decision, OneAtATime, RecordingMode, recording_prompt};
 use crate::desktop;
-use crate::input_hud::{InputHudState, KeyToken, MouseButton, render_input_hud};
+use crate::input_hud::render_input_hud;
 use crate::mapping::SourceMapping;
 use crate::media::WindowsMedia;
+use crate::overlay_workspace::{
+    LifecycleAction, OverlayKind, OverlayWorkspace, WorkspaceInput, dual_render, map_trail_points,
+};
 use crate::picker::{PickerEvent, PickerSession, PickerStep};
 use crate::remote_setup::{ConfirmedStart, SetupStore, mode_source, run_setup, time_left};
 use crate::session::{Frame, Outcome, Phase, ProcessingUpdate, RecordingSession, Request};
 use crate::sources::{AudioOnlyMode, ScreenRect, Source};
 use crate::toolbar::{ToolbarItem, ToolbarSnapshot, ToolbarState, render_toolbar};
-use crate::pixels::{compose_picker_window_into, update_picker_window, window_layer_is_video_layer};
+use crate::pixels::{compose_picker_window_into, update_picker_window};
 use annotation::{Canvas, HoverTip};
 use camera::{CameraCapture, CameraDevice, list_cameras};
 use control::{AppDecider, Answer, ControlPipe, RemoteJob, RemoteRequest, RemoteStart};
@@ -138,35 +139,19 @@ fn request_for(action: Action) -> Option<Request> {
     }
 }
 
-struct Trail {
-    overlay: Overlay,
-    /// Where the overlay window was placed.
-    window: SourceMapping,
-    points: VecDeque<((i32, i32), Instant)>,
-    visible: bool,
-}
-
 struct InputHud {
     overlay: Overlay,
-    window: SourceMapping,
     hooks: InputHooks,
-    state: InputHudState,
-    visible: bool,
 }
 
 struct Toolbar {
     tip: Option<HoverTip>, // Destroy before the owning overlay.
     overlay: Overlay,
-    state: ToolbarState,
-    hovered: Option<ToolbarItem>,
-    rect: ScreenRect,
 }
 
 struct CameraWindow {
     overlay: Overlay,
     capture: CameraCapture,
-    state: CameraOverlayState,
-    hovered: Option<CameraHit>,
     last_frame: Option<Arc<CameraFrame>>,
     last_seq: u64,
     esc_hotkey_registered: bool,
@@ -191,7 +176,8 @@ struct App {
     config: Config,
     screen: Size,
     tray: Tray,
-    trail: Option<Trail>,
+    overlays: OverlayWorkspace,
+    trail: Option<Overlay>,
     input_hud: Option<InputHud>,
     toolbar: Option<Toolbar>,
     camera: Option<CameraWindow>,
@@ -203,8 +189,6 @@ struct App {
     cameras: Vec<CameraDevice>,
     /// Symbolic link of the selected webcam (`None` uses the first available camera).
     selected_camera: Option<String>,
-    /// Last PiP camera rectangle remembered within this session.
-    last_camera_rect: Option<ScreenRect>,
     /// Remembers the last capture setup confirmed with Start across restarts.
     setup_store: SetupStore,
     /// Requests from the control pipe that need the recording library.
@@ -296,6 +280,7 @@ pub fn run(
         config,
         screen,
         tray,
+        overlays: OverlayWorkspace::new(),
         trail: None,
         input_hud: None,
         toolbar: None,
@@ -305,7 +290,6 @@ pub fn run(
         sources: Vec::new(),
         cameras: Vec::new(),
         selected_camera: None,
-        last_camera_rect: None,
         setup_store: SetupStore::from_appdata(std::env::var_os("LOCALAPPDATA")),
         remote,
         processing,
@@ -524,14 +508,7 @@ impl App {
         for message in warnings {
             self.warn(&message);
         }
-        let state = self.session.state();
-        if (!state.trail || state.audio_only) && self.trail.take().is_some() {
-            // SAFETY: the timer was set on our own window.
-            let _ = unsafe { KillTimer(Some(self.hwnd), TRAIL_TIMER) };
-        }
-        self.sync_toolbar();
-        self.sync_input_hud();
-        self.sync_camera();
+        self.sync_overlays();
         self.tray.update(self.session.state().phase, &self.session.tooltip());
         decision
     }
@@ -588,30 +565,55 @@ impl App {
         match self.session.handle(request) {
             Ok(Outcome::Frozen(frame)) => self.open_canvas(frame),
             Ok(Outcome::PickRegion(frame)) => self.open_picker(frame),
-            Ok(Outcome::TrailOn) => self.open_trail(),
             Ok(_) => {}
             Err(refusal) => self.warn(&format!("{request:?}: {refusal}")),
         }
         let state = self.session.state();
         log(&format!("{request:?} -> {state:?}"));
-        if !state.frozen {
-            self.close_canvas();
-        }
-        if (!state.trail || state.audio_only) && self.trail.take().is_some() {
-            // SAFETY: the timer was set on our own window.
-            let _ = unsafe { KillTimer(Some(self.hwnd), TRAIL_TIMER) };
-        }
-        if state.trail && !state.audio_only && self.trail.is_none() {
-            self.open_trail();
-        }
-        if state.phase == Phase::Idle {
-            self.picker = None;
-        }
-        self.sync_toolbar();
-        self.sync_input_hud();
-        self.sync_camera();
+        self.sync_overlays();
         self.tray.update(state.phase, &self.session.tooltip());
         self.poll_notices();
+    }
+
+    fn sync_overlays(&mut self) {
+        let plan = self.overlays.reconcile(self.session.state());
+        match plan.trail {
+            LifecycleAction::Open => self.open_trail(),
+            LifecycleAction::Close => self.close_trail(),
+            LifecycleAction::Keep => {}
+        }
+        if plan.close_canvas {
+            self.close_canvas();
+        }
+        if plan.close_picker {
+            self.close_picker();
+        }
+        match plan.toolbar {
+            LifecycleAction::Open => self.open_toolbar(),
+            LifecycleAction::Close => self.close_toolbar(),
+            LifecycleAction::Keep => {}
+        }
+        if plan.redraw_toolbar {
+            self.redraw_toolbar();
+        }
+        match plan.input_hud {
+            LifecycleAction::Open => self.open_input_hud(),
+            LifecycleAction::Close => self.close_input_hud(),
+            LifecycleAction::Keep => {}
+        }
+        match plan.camera {
+            LifecycleAction::Open => self.open_camera(),
+            LifecycleAction::Close => self.close_camera(),
+            LifecycleAction::Keep => {}
+        }
+    }
+
+    fn fail_overlay(&mut self, kind: OverlayKind, message: &str) {
+        self.warn(message);
+        if let Some(request) = self.overlays.overlay_failed(kind) {
+            let _ = self.session.handle(request);
+        }
+        self.redraw_toolbar();
     }
 
     /// The "Source" submenu: monitors, windows, then audio-only modes; fixed while recording.
@@ -760,54 +762,46 @@ impl App {
         let window = self.mapping();
         match Overlay::create(Kind::ClickThrough, window.bounds()) {
             Ok(overlay) => {
-                self.trail = Some(Trail { overlay, window, points: VecDeque::new(), visible: false });
+                self.trail = Some(overlay);
+                self.overlays.open_trail(window);
                 // SAFETY: timer on our own window, killed when the trail closes.
                 unsafe { SetTimer(Some(self.hwnd), TRAIL_TIMER, 33, None) };
             }
-            Err(error) => {
-                self.warn(&format!("cannot show cursor trail: {error}"));
-                let _ = self.session.handle(Request::ToggleTrail);
-            }
+            Err(error) => self.fail_overlay(OverlayKind::Trail, &format!("cannot show cursor trail: {error}")),
         }
     }
 
-    fn tick_trail(&mut self) {
-        {
-            let Some(trail) = self.trail.as_mut() else { return };
-            let mut at = POINT::default();
-            // SAFETY: writes into a local POINT.
-            if unsafe { GetCursorPos(&mut at) }.is_ok() && trail.points.back().is_none_or(|(last, _)| *last != (at.x, at.y)) {
-                trail.points.push_back(((at.x, at.y), Instant::now()));
-            }
-            while trail.points.front().is_some_and(|(_, when)| when.elapsed() >= recorder_interaction::TRAIL_LIFETIME) {
-                trail.points.pop_front();
-            }
-            if trail.points.is_empty() && !trail.visible {
-                return;
-            }
+    fn close_trail(&mut self) {
+        self.overlays.close_trail();
+        if self.trail.take().is_some() {
+            // SAFETY: the timer was set on our own window.
+            let _ = unsafe { KillTimer(Some(self.hwnd), TRAIL_TIMER) };
         }
+        self.session.update_trail(None);
+    }
+
+    fn tick_trail(&mut self) {
+        if self.trail.is_none() {
+            return;
+        }
+        let mut at = POINT::default();
+        // SAFETY: writes into a local POINT.
+        let cursor = unsafe { GetCursorPos(&mut at) }.is_ok().then_some((at.x, at.y));
+        let now = Instant::now();
+        let Some(visible) = self.overlays.tick_trail(cursor, now) else { return };
         // Only a trail with something to draw or clear pays for the source lookup.
         let video = self.mapping();
-        let Some(trail) = self.trail.as_mut() else { return };
-        trail.visible = !trail.points.is_empty();
-        // Cursor positions are screen pixels: the overlay window wants them
-        // relative to itself, the video wants frame pixels of the source.
-        let points = |map: &dyn Fn(i32, i32) -> Option<FramePoint>| -> Vec<(FramePoint, Duration)> {
-            trail.points.iter().filter_map(|&((x, y), when)| Some((map(x, y)?, when.elapsed()))).collect()
+        let (Some(overlay), Some(trail_ws)) = (self.trail.as_mut(), self.overlays.trail.as_ref()) else {
+            return;
         };
-        let window = trail.window;
-        let on_window = points(&|x, y| window.to_window(x, y).map(|(x, y)| FramePoint { x, y }));
-        let layer = render_trail(&on_window, trail.overlay.size());
-        if let Err(error) = trail.overlay.present_layer(&layer) {
+        let rendered = dual_render(visible, &trail_ws.window, overlay.size(), &video, |size, map| {
+            let points = map_trail_points(&trail_ws.points, now, map);
+            render_trail(&points, size)
+        });
+        if let Err(error) = overlay.present_layer(&rendered.window) {
             log(&format!("trail draw failed: {error}"));
         }
-        let in_video = if window_layer_is_video_layer(&window, trail.overlay.size(), &video) {
-            layer
-        } else {
-            render_trail(&points(&|x, y| video.to_frame(x, y)), video.frame())
-        };
-        let visible = trail.visible;
-        self.session.update_trail(visible.then_some(in_video));
+        self.session.update_trail(rendered.video);
     }
 
     fn work_area_for(&self, x: i32, y: i32) -> ScreenRect {
@@ -858,13 +852,13 @@ impl App {
         self.selected_camera = Some(cam.symbolic_link);
         if self.camera.is_some() {
             self.close_camera();
-            self.sync_camera();
+            self.sync_overlays();
         }
     }
 
     fn close_camera(&mut self) {
+        self.overlays.close_camera();
         if let Some(cam) = self.camera.take() {
-            self.last_camera_rect = Some(cam.state.pip_rect());
             if cam.esc_hotkey_registered {
                 // SAFETY: matches our `RegisterHotKey` for `CAMERA_ESC_HOTKEY`.
                 let _ = unsafe { UnregisterHotKey(Some(self.hwnd), CAMERA_ESC_HOTKEY) };
@@ -875,42 +869,30 @@ impl App {
         self.session.update_camera(None);
     }
 
-    fn sync_camera(&mut self) {
-        let state = self.session.state();
-        let active = state.phase != Phase::Idle && state.camera && !state.audio_only;
-        if !active {
-            self.close_camera();
-            return;
-        }
+    fn open_camera(&mut self) {
         if self.camera.is_some() {
             return;
         }
         let capture = match CameraCapture::start(self.selected_camera.clone()) {
             Ok(capture) => capture,
             Err(error) => {
-                self.warn(&format!("cannot start camera: {error}"));
-                let _ = self.session.handle(Request::ToggleCamera);
-                self.redraw_toolbar();
+                self.fail_overlay(OverlayKind::Camera, &format!("cannot start camera: {error}"));
                 return;
             }
         };
         let bounds = self.mapping().bounds();
-        let area = self.work_area_for(bounds.x + bounds.width as i32 / 2, bounds.y + bounds.height as i32 / 2);
-        let cam_state = match self.last_camera_rect {
-            Some(saved) => {
-                let m = self.monitor_bounds_for(saved.x + saved.width as i32 / 2, saved.y + saved.height as i32 / 2);
-                CameraOverlayState::from_rect(saved, m)
-            }
-            None => CameraOverlayState::new(area),
-        };
+        let cam_state = self.overlays.camera_initial_state(
+            bounds,
+            |x, y| self.work_area_for(x, y),
+            |x, y| self.monitor_bounds_for(x, y),
+        );
         let rect = cam_state.rect();
         match Overlay::create(Kind::Camera, rect) {
             Ok(overlay) => {
+                self.overlays.open_camera(cam_state);
                 self.camera = Some(CameraWindow {
                     overlay,
                     capture,
-                    state: cam_state,
-                    hovered: None,
                     last_frame: None,
                     last_seq: 0,
                     esc_hotkey_registered: false,
@@ -922,9 +904,7 @@ impl App {
                 unsafe { SetTimer(Some(self.hwnd), CAMERA_TIMER, 33, None) };
             }
             Err(error) => {
-                self.warn(&format!("cannot show camera window: {error}"));
-                let _ = self.session.handle(Request::ToggleCamera);
-                self.redraw_toolbar();
+                self.fail_overlay(OverlayKind::Camera, &format!("cannot show camera window: {error}"));
             }
         }
     }
@@ -932,12 +912,8 @@ impl App {
     fn tick_camera(&mut self) {
         let runtime_error = self.camera.as_ref().and_then(|cam| cam.capture.take_error());
         if let Some(error) = runtime_error {
-            self.warn(&error);
             self.close_camera();
-            if self.session.state().camera {
-                let _ = self.session.handle(Request::ToggleCamera);
-                self.redraw_toolbar();
-            }
+            self.fail_overlay(OverlayKind::Camera, &error);
             return;
         }
         let Some((seq, frame)) = self.camera.as_ref().map(|cam| cam.capture.latest_frame()) else { return };
@@ -958,11 +934,11 @@ impl App {
     }
 
     fn redraw_camera(&mut self, update_video: bool) {
-        let Some(cam) = self.camera.as_mut() else { return };
-        let rect = cam.state.rect();
-        let fullscreen = cam.state.is_fullscreen();
+        let (Some(cam), Some(cam_ws)) = (self.camera.as_mut(), self.overlays.camera.as_ref()) else { return };
+        let rect = cam_ws.state.rect();
+        let fullscreen = cam_ws.state.is_fullscreen();
         cam.overlay.set_bounds(rect);
-        let (size, frame, hovered) = (cam.overlay.size(), cam.last_frame.as_deref(), cam.hovered);
+        let (size, frame, hovered) = (cam.overlay.size(), cam.last_frame.as_deref(), cam_ws.hovered);
         let drawn = cam.overlay.present_with(|pixels| render_camera_window_into(frame, size, fullscreen, hovered, pixels));
         if let Err(error) = drawn {
             log(&format!("camera draw failed: {error}"));
@@ -975,10 +951,10 @@ impl App {
     /// Composites the latest camera frame at the box's place into the video.
     fn push_camera_video(&mut self) {
         let video = self.mapping();
-        let Some(cam) = self.camera.as_mut() else { return };
+        let (Some(cam), Some(cam_ws)) = (self.camera.as_mut(), self.overlays.camera.as_ref()) else { return };
         cam.video_stale = false;
         let Some(frame) = cam.last_frame.clone() else { return };
-        let layer = cam.layers.composite(&frame, cam.state.rect(), cam.state.is_fullscreen(), &video);
+        let layer = cam.layers.composite(&frame, cam_ws.state.rect(), cam_ws.state.is_fullscreen(), &video);
         let previous = self.session.update_camera(layer);
         cam.layers.recycle(previous);
     }
@@ -1000,9 +976,9 @@ impl App {
     }
 
     fn exit_camera_fullscreen(&mut self) {
-        let Some(rect) = self.camera.as_ref().map(|cam| cam.state.rect()) else { return };
+        let Some(rect) = self.overlays.camera.as_ref().map(|cam| cam.state.rect()) else { return };
         let bounds = self.monitor_bounds_for(rect.x + rect.width as i32 / 2, rect.y + rect.height as i32 / 2);
-        let exited = self.camera.as_mut().is_some_and(|cam| cam.state.exit_fullscreen(bounds));
+        let exited = self.overlays.camera.as_mut().is_some_and(|cam| cam.state.exit_fullscreen(bounds));
         if exited {
             self.set_camera_esc_hotkey(false);
             self.redraw_camera(true);
@@ -1013,7 +989,7 @@ impl App {
         match msg {
             WM_MOUSEACTIVATE => {
                 // Keep PiP dragging/resizing non-focus-stealing; fullscreen activates on double-click for Esc.
-                if self.camera.as_ref().is_some_and(|cam| !cam.state.is_fullscreen()) {
+                if self.overlays.camera.as_ref().is_some_and(|cam| !cam.state.is_fullscreen()) {
                     return Some(LRESULT(MA_NOACTIVATE as isize));
                 }
                 None
@@ -1022,14 +998,14 @@ impl App {
                 let mut pt = POINT::default();
                 // SAFETY: writes into a local POINT.
                 let _ = unsafe { GetCursorPos(&mut pt) };
-                let hit = self.camera.as_ref().and_then(|cam| cam.state.hit_test(pt.x, pt.y));
+                let hit = self.overlays.camera.as_ref().and_then(|cam| cam.state.hit_test(pt.x, pt.y));
                 let cursor_id = match hit {
                     Some(CameraHit::TopLeft | CameraHit::BottomRight) => IDC_SIZENWSE,
                     Some(CameraHit::TopRight | CameraHit::BottomLeft) => IDC_SIZENESW,
                     Some(CameraHit::Left | CameraHit::Right) => IDC_SIZEWE,
                     Some(CameraHit::Top | CameraHit::Bottom) => IDC_SIZENS,
                     Some(CameraHit::Body) => {
-                        if self.camera.as_ref().is_some_and(|cam| cam.state.is_fullscreen()) {
+                        if self.overlays.camera.as_ref().is_some_and(|cam| cam.state.is_fullscreen()) {
                             IDC_ARROW
                         } else {
                             IDC_SIZEALL
@@ -1050,7 +1026,7 @@ impl App {
                 // SAFETY: writes into a local POINT.
                 let _ = unsafe { GetCursorPos(&mut pt) };
                 let bounds = self.monitor_bounds_for(pt.x, pt.y);
-                let now_fullscreen = self.camera.as_mut().is_some_and(|cam| cam.state.toggle_fullscreen(bounds));
+                let now_fullscreen = self.overlays.camera.as_mut().is_some_and(|cam| cam.state.toggle_fullscreen(bounds));
                 self.set_camera_esc_hotkey(now_fullscreen);
                 self.redraw_camera(true);
                 if now_fullscreen
@@ -1064,7 +1040,7 @@ impl App {
                 let mut pt = POINT::default();
                 // SAFETY: writes into a local POINT.
                 let _ = unsafe { GetCursorPos(&mut pt) };
-                let started = self.camera.as_mut().is_some_and(|cam| {
+                let started = self.overlays.camera.as_mut().is_some_and(|cam| {
                     let hit = cam.state.begin_pointer(pt.x, pt.y);
                     hit.is_some() && cam.state.is_interacting()
                 });
@@ -1078,10 +1054,10 @@ impl App {
                 let mut pt = POINT::default();
                 // SAFETY: writes into a local POINT.
                 let _ = unsafe { GetCursorPos(&mut pt) };
-                let interacting = self.camera.as_ref().is_some_and(|cam| cam.state.is_interacting());
+                let interacting = self.overlays.camera.as_ref().is_some_and(|cam| cam.state.is_interacting());
                 if interacting {
                     let bounds = self.monitor_bounds_for(pt.x, pt.y);
-                    let moved = self.camera.as_mut().is_some_and(|cam| cam.state.move_pointer(pt.x, pt.y, bounds));
+                    let moved = self.overlays.camera.as_mut().is_some_and(|cam| cam.state.move_pointer(pt.x, pt.y, bounds));
                     if moved {
                         // The window follows every move; the 1080p video layer
                         // follows at the camera timer's pace (`tick_camera`).
@@ -1091,7 +1067,7 @@ impl App {
                         }
                     }
                 } else {
-                    let changed = self.camera.as_mut().is_some_and(|cam| {
+                    let changed = self.overlays.camera.as_mut().is_some_and(|cam| {
                         let next = cam.state.hit_test(pt.x, pt.y);
                         if next != cam.hovered {
                             cam.hovered = next;
@@ -1115,7 +1091,7 @@ impl App {
                 Some(LRESULT(0))
             }
             WM_MOUSELEAVE => {
-                if let Some(cam) = self.camera.as_mut()
+                if let Some(cam) = self.overlays.camera.as_mut()
                     && cam.hovered.take().is_some()
                 {
                     self.redraw_camera(false);
@@ -1123,20 +1099,20 @@ impl App {
                 Some(LRESULT(0))
             }
             WM_LBUTTONUP => {
-                let ended = self.camera.as_mut().is_some_and(|cam| cam.state.end_pointer());
+                let ended = self.overlays.camera.as_mut().is_some_and(|cam| cam.state.end_pointer());
                 if ended {
                     // SAFETY: releases capture taken on button down.
                     let _ = unsafe { ReleaseCapture() };
-                    if let Some(cam) = self.camera.as_ref()
+                    if let Some(cam) = self.overlays.camera.as_ref()
                         && !cam.state.is_fullscreen()
                     {
-                        self.last_camera_rect = Some(cam.state.rect());
+                        self.overlays.last_camera_rect = Some(cam.state.rect());
                     }
                 }
                 Some(LRESULT(0))
             }
             WM_CAPTURECHANGED => {
-                if let Some(cam) = self.camera.as_mut() {
+                if let Some(cam) = self.overlays.camera.as_mut() {
                     cam.state.end_pointer();
                 }
                 Some(LRESULT(0))
@@ -1149,34 +1125,34 @@ impl App {
         }
     }
 
-    fn sync_toolbar(&mut self) {
-        let state = self.session.state();
-        if state.phase == Phase::Idle {
-            self.toolbar = None;
+    fn open_toolbar(&mut self) {
+        if self.toolbar.is_some() {
             return;
         }
-        if self.toolbar.is_none() {
-            let bounds = self.mapping().bounds();
-            let area = self.work_area_for(bounds.x + bounds.width as i32 / 2, bounds.y + bounds.height as i32 / 2);
-            let toolbar_state = ToolbarState::new(area);
-            let rect = toolbar_state.rect(area);
-            match Overlay::create(Kind::Toolbar, rect) {
-                Ok(overlay) => {
-                    let tip = hover_tip(overlay.hwnd());
-                    self.toolbar = Some(Toolbar { tip, overlay, state: toolbar_state, hovered: None, rect });
-                }
-                Err(error) => {
-                    self.warn(&format!("cannot show recording toolbar: {error}"));
-                    return;
-                }
+        let bounds = self.mapping().bounds();
+        let area = self.work_area_for(bounds.x + bounds.width as i32 / 2, bounds.y + bounds.height as i32 / 2);
+        let toolbar_state = ToolbarState::new(area);
+        let rect = toolbar_state.rect(area);
+        match Overlay::create(Kind::Toolbar, rect) {
+            Ok(overlay) => {
+                let tip = hover_tip(overlay.hwnd());
+                self.overlays.open_toolbar(toolbar_state, rect);
+                self.toolbar = Some(Toolbar { tip, overlay });
+            }
+            Err(error) => {
+                self.warn(&format!("cannot show recording toolbar: {error}"));
             }
         }
-        self.redraw_toolbar();
+    }
+
+    fn close_toolbar(&mut self) {
+        self.overlays.close_toolbar();
+        self.toolbar = None;
     }
 
     fn redraw_toolbar(&mut self) {
         let state = self.session.state();
-        let Some(toolbar) = self.toolbar.as_mut() else { return };
+        let (Some(toolbar), Some(tb_ws)) = (self.toolbar.as_mut(), self.overlays.toolbar.as_ref()) else { return };
         let snapshot = ToolbarSnapshot {
             phase: state.phase,
             frozen: state.frozen,
@@ -1184,13 +1160,13 @@ impl App {
             input_overlay: state.input_overlay,
             camera: state.camera,
             audio_only: state.audio_only,
-            hovered: toolbar.hovered,
+            hovered: tb_ws.hovered,
         };
         if let Some(tip) = toolbar.tip.as_mut() {
-            let text = toolbar.hovered.map(|item| item.tooltip(snapshot, &self.config));
+            let text = tb_ws.hovered.map(|item| item.tooltip(snapshot, &self.config));
             tip.set(text.as_deref());
         }
-        let layer = render_toolbar(toolbar.state.orientation(), snapshot);
+        let layer = render_toolbar(tb_ws.state.orientation(), snapshot);
         if let Err(error) = toolbar.overlay.present_layer(&layer) {
             log(&format!("toolbar draw failed: {error}"));
         }
@@ -1201,13 +1177,13 @@ impl App {
             WM_MOUSEACTIVATE => return Some(LRESULT(MA_NOACTIVATE as isize)),
             WM_LBUTTONDOWN => {
                 let local = point(lparam);
-                let hit = self.toolbar.as_ref().and_then(|tb| tb.state.hit(local.x, local.y));
+                let hit = self.overlays.toolbar.as_ref().and_then(|tb| tb.state.hit(local.x, local.y));
                 if hit == Some(ToolbarItem::Handle) {
                     let mut pt = POINT::default();
                     // SAFETY: writes into a local POINT.
                     let _ = unsafe { GetCursorPos(&mut pt) };
                     let area = self.work_area_for(pt.x, pt.y);
-                    if let Some(tb) = self.toolbar.as_mut() {
+                    if let Some(tb) = self.overlays.toolbar.as_mut() {
                         tb.state.begin_drag(pt.x, pt.y, area);
                         tb.hovered = None;
                     }
@@ -1222,21 +1198,21 @@ impl App {
                 }
             }
             WM_MOUSEMOVE => {
-                let dragging = self.toolbar.as_ref().is_some_and(|tb| tb.state.is_dragging());
+                let dragging = self.overlays.toolbar.as_ref().is_some_and(|tb| tb.state.is_dragging());
                 if dragging {
                     let mut pt = POINT::default();
                     // SAFETY: writes into a local POINT.
                     let _ = unsafe { GetCursorPos(&mut pt) };
                     let area = self.work_area_for(pt.x, pt.y);
-                    if let Some(tb) = self.toolbar.as_mut() {
-                        let rect = tb.state.drag_to(pt.x, pt.y, area);
-                        tb.rect = rect;
+                    if let (Some(tb_ws), Some(tb)) = (self.overlays.toolbar.as_mut(), self.toolbar.as_mut()) {
+                        let rect = tb_ws.state.drag_to(pt.x, pt.y, area);
+                        tb_ws.rect = rect;
                         tb.overlay.set_bounds(rect);
                     }
                     self.redraw_toolbar();
                 } else {
                     let local = point(lparam);
-                    let changed = self.toolbar.as_mut().is_some_and(|tb| {
+                    let changed = self.overlays.toolbar.as_mut().is_some_and(|tb| {
                         let next = tb.state.hit(local.x, local.y);
                         if next != tb.hovered {
                             tb.hovered = next;
@@ -1252,22 +1228,22 @@ impl App {
                 }
             }
             WM_MOUSELEAVE => {
-                if let Some(tb) = self.toolbar.as_mut()
+                if let Some(tb) = self.overlays.toolbar.as_mut()
                     && tb.hovered.take().is_some()
                 {
                     self.redraw_toolbar();
                 }
             }
             WM_LBUTTONUP | WM_CAPTURECHANGED => {
-                let dragging = self.toolbar.as_ref().is_some_and(|tb| tb.state.is_dragging());
+                let dragging = self.overlays.toolbar.as_ref().is_some_and(|tb| tb.state.is_dragging());
                 if dragging {
                     let mut pt = POINT::default();
                     // SAFETY: writes into a local POINT.
                     let _ = unsafe { GetCursorPos(&mut pt) };
                     let area = self.work_area_for(pt.x, pt.y);
-                    if let Some(tb) = self.toolbar.as_mut() {
-                        let rect = tb.state.end_drag(pt.x, pt.y, area);
-                        tb.rect = rect;
+                    if let (Some(tb_ws), Some(tb)) = (self.overlays.toolbar.as_mut(), self.toolbar.as_mut()) {
+                        let rect = tb_ws.state.end_drag(pt.x, pt.y, area);
+                        tb_ws.rect = rect;
                         tb.overlay.set_bounds(rect);
                     }
                     if msg == WM_LBUTTONUP {
@@ -1282,17 +1258,7 @@ impl App {
         Some(LRESULT(0))
     }
 
-    fn sync_input_hud(&mut self) {
-        let state = self.session.state();
-        let active = state.phase == Phase::Recording && state.input_overlay && !state.audio_only;
-        if !active {
-            if self.input_hud.take().is_some() {
-                // SAFETY: timer was set on our own window.
-                let _ = unsafe { KillTimer(Some(self.hwnd), INPUT_TIMER) };
-            }
-            self.session.update_input_hud(None);
-            return;
-        }
+    fn open_input_hud(&mut self) {
         if self.input_hud.is_some() {
             return;
         }
@@ -1301,106 +1267,78 @@ impl App {
             .and_then(|overlay| InputHooks::install().map(|hooks| (overlay, hooks)));
         match started {
             Ok((overlay, hooks)) => {
-                self.input_hud = Some(InputHud {
-                    overlay,
-                    window,
-                    hooks,
-                    state: InputHudState::default(),
-                    visible: false,
-                });
+                self.overlays.open_input_hud(window);
+                self.input_hud = Some(InputHud { overlay, hooks });
                 // SAFETY: timer on our own window, killed when input HUD closes.
                 unsafe { SetTimer(Some(self.hwnd), INPUT_TIMER, 33, None) };
             }
             Err(error) => {
-                self.warn(&format!("cannot show clicks and keys overlay: {error}"));
-                let _ = self.session.handle(Request::ToggleInputOverlay);
-                self.redraw_toolbar();
+                self.fail_overlay(OverlayKind::InputHud, &format!("cannot show clicks and keys overlay: {error}"));
             }
         }
     }
 
+    fn close_input_hud(&mut self) {
+        self.overlays.close_input_hud();
+        if self.input_hud.take().is_some() {
+            // SAFETY: timer was set on our own window.
+            let _ = unsafe { KillTimer(Some(self.hwnd), INPUT_TIMER) };
+        }
+        self.session.update_input_hud(None);
+    }
+
     fn tick_input_hud(&mut self) {
-        let suppress_all = self.picker.is_some();
-        let screen = self.screen;
         let Some(hud) = self.input_hud.as_mut() else { return };
-        // Runs every 33 ms on the thread of the low-level input hooks: look up
-        // the source (DWM calls for windows) and the canvas only when needed.
-        let mut video: Option<SourceMapping> = None;
-        let mut canvas_bounds: Option<Option<RECT>> = None;
+        let drained: Vec<WorkspaceInput> = hud
+            .hooks
+            .drain()
+            .into_iter()
+            .map(|raw| match raw {
+                RawInput::Click { x, y, button } => WorkspaceInput::Click { x, y, button },
+                RawInput::Key(token) => WorkspaceInput::Key(token),
+            })
+            .collect();
         let now = Instant::now();
-        let mut recorded_events = Vec::new();
-        for event in hud.hooks.drain() {
-            if suppress_all {
-                continue;
-            }
-            match event {
-                RawInput::Click { x, y, button } => {
-                    let canvas_bounds = *canvas_bounds.get_or_insert_with(|| {
-                        let canvas = self.canvas.as_ref()?;
-                        let mut bounds = RECT::default();
-                        // SAFETY: the canvas window is live; bounds is a writable out parameter.
-                        unsafe { GetWindowRect(canvas.overlay.hwnd(), &mut bounds) }.ok()?;
-                        Some(bounds)
-                    });
-                    let on_toolbar = self.toolbar.as_ref().is_some_and(|tb| tb.state.covers_click(tb.rect, x, y));
-                    let on_camera = self.camera.as_ref().is_some_and(|cam| cam.state.covers_click(x, y));
-                    let on_canvas_controls = canvas_bounds.is_some_and(|b| {
-                        (b.left..b.right).contains(&x) && (b.top..b.bottom).contains(&y)
-                            && (close_hit(x - b.left, y - b.top) || palette_hit(x - b.left, y - b.top).is_some())
-                    });
-                    if !on_toolbar && !on_camera && !on_canvas_controls {
-                        hud.state.push_click(x, y, button, now);
-                        let video = video.get_or_insert_with(|| source_mapping(&self.session, screen));
-                        if let Some(frame_pt) = video.to_frame(x, y) {
-                            let btn = match button {
-                                MouseButton::Left => MouseButtonKind::Left,
-                                MouseButton::Right => MouseButtonKind::Right,
-                                MouseButton::Middle => MouseButtonKind::Middle,
-                            };
-                            recorded_events.push(InputEventKind::Click { button: btn, x: frame_pt.x, y: frame_pt.y });
-                        }
-                    }
-                }
-                RawInput::Key(token) => {
-                    let (label, is_chord) = match &token {
-                        KeyToken::Char(ch) => (ch.to_string(), false),
-                        KeyToken::Special(s) => (s.clone(), false),
-                        KeyToken::Chord(s) => (s.clone(), true),
-                    };
-                    hud.state.push_key(token, now);
-                    recorded_events.push(InputEventKind::Key { label, is_chord });
-                }
-            }
+        let screen = self.screen;
+        let session = &mut self.session;
+        let canvas = self.canvas.as_ref();
+        let mut canvas_bounds: Option<Option<RECT>> = None;
+        let mut canvas_controls_hit = |x: i32, y: i32| {
+            let bounds = *canvas_bounds.get_or_insert_with(|| {
+                let c = canvas?;
+                let mut rect = RECT::default();
+                // SAFETY: the canvas window is live; rect is a writable out parameter.
+                unsafe { GetWindowRect(c.overlay.hwnd(), &mut rect) }.ok()?;
+                Some(rect)
+            });
+            bounds.is_some_and(|b| {
+                (b.left..b.right).contains(&x)
+                    && (b.top..b.bottom).contains(&y)
+                    && (close_hit(x - b.left, y - b.top) || palette_hit(x - b.left, y - b.top).is_some())
+            })
+        };
+        let mut video: Option<SourceMapping> = None;
+        let mut to_frame = |x: i32, y: i32| {
+            video.get_or_insert_with(|| source_mapping(session, screen)).to_frame(x, y)
+        };
+        let outcome = self.overlays.drain_input(drained, &mut canvas_controls_hit, &mut to_frame, now);
+        for event in outcome.recorded_events {
+            session.record_input_event(event);
         }
-        if let Some(tb) = self.toolbar.as_mut() {
-            tb.state.clear_settled_drag_origin();
-        }
-        if let Some(cam) = self.camera.as_mut() {
-            cam.state.clear_settled_interaction_origin();
-        }
-        hud.state.prune(now);
-        for event in recorded_events {
-            self.session.record_input_event(event);
-        }
-        if hud.state.is_empty() && !hud.visible {
+        if !outcome.hud_needs_draw {
             return;
         }
-        hud.visible = !hud.state.is_empty();
-        let video = video.unwrap_or_else(|| source_mapping(&self.session, screen));
-        let window = hud.window;
-        let on_window = render_input_hud(&hud.state, now, hud.overlay.size(), |x, y| {
-            window.to_window(x, y).map(|(x, y)| FramePoint { x, y })
+        let video = video.unwrap_or_else(|| source_mapping(session, screen));
+        let (Some(hud_hw), Some(hud_ws)) = (self.input_hud.as_mut(), self.overlays.input_hud.as_ref()) else {
+            return;
+        };
+        let rendered = dual_render(outcome.hud_visible, &hud_ws.window, hud_hw.overlay.size(), &video, |size, map| {
+            render_input_hud(&hud_ws.state, now, size, |x, y| map(x, y))
         });
-        if let Err(error) = hud.overlay.present_layer(&on_window) {
+        if let Err(error) = hud_hw.overlay.present_layer(&rendered.window) {
             log(&format!("input hud draw failed: {error}"));
         }
-        let in_video = if window_layer_is_video_layer(&window, hud.overlay.size(), &video) {
-            on_window
-        } else {
-            render_input_hud(&hud.state, now, video.frame(), |x, y| video.to_frame(x, y))
-        };
-        let visible = hud.visible;
-        self.session.update_input_hud(visible.then_some(in_video));
+        self.session.update_input_hud(rendered.video);
     }
 
     fn open_canvas(&mut self, frame: Frame) {
@@ -1418,15 +1356,16 @@ impl App {
                 canvas.tip = hover_tip(canvas.overlay.hwnd());
                 canvas.overlay.focus();
                 self.canvas = Some(canvas);
+                self.overlays.canvas_open = true;
             }
             Err(error) => {
-                self.warn(&format!("cannot show canvas: {error}"));
-                let _ = self.session.handle(Request::ToggleFreeze);
+                self.fail_overlay(OverlayKind::Canvas, &format!("cannot show canvas: {error}"));
             }
         }
     }
 
     fn close_canvas(&mut self) {
+        self.overlays.canvas_open = false;
         if let Some(canvas) = self.canvas.take() {
             // SAFETY: the timer belongs to our shell; release only the canvas's own capture.
             unsafe {
@@ -1550,9 +1489,15 @@ impl App {
                 }
                 overlay.focus();
                 self.picker = Some(Picker { overlay, session, dib, needs_full_present });
+                self.overlays.picker_open = true;
             }
             Err(error) => self.warn(&format!("cannot show region picker: {error}")),
         }
+    }
+
+    fn close_picker(&mut self) {
+        self.overlays.picker_open = false;
+        self.picker = None;
     }
 
     fn picker_input(&mut self, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> bool {
@@ -1594,13 +1539,17 @@ impl App {
                 self.picker = Some(Picker { overlay, session, dib, needs_full_present });
             }
             PickerStep::Confirmed(capture) => {
+                self.overlays.picker_open = false;
                 drop(overlay);
                 match self.session.save_screenshot(capture) {
                     Ok(()) => log("screenshot saved"),
                     Err(refusal) => self.warn(&format!("screenshot not saved: {refusal}")),
                 }
             }
-            PickerStep::Cancelled => log("screenshot cancelled"),
+            PickerStep::Cancelled => {
+                self.overlays.picker_open = false;
+                log("screenshot cancelled");
+            }
         }
         true
     }
