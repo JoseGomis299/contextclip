@@ -5,6 +5,7 @@
 use std::cell::RefCell;
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -169,13 +170,16 @@ fn frame() -> Frame {
 
 struct FakeLivePreview {
     caption: Arc<Mutex<Option<String>>>,
+    discontinuities: Arc<AtomicUsize>,
 }
 
 impl LivePreview for FakeLivePreview {
     fn try_push(&self, _samples: &[f32], _sample_rate: u32, _channels: u16, _media_time: Duration) -> bool {
         true
     }
-    fn mark_discontinuity(&self) {}
+    fn mark_discontinuity(&self) {
+        self.discontinuities.fetch_add(1, Ordering::Relaxed);
+    }
     fn cancel(&self) {}
     fn try_update(&self) -> Option<recorder_transcribe::LiveUpdate> {
         let raw = self.caption.lock().unwrap().clone();
@@ -198,6 +202,7 @@ struct FakeTranscriber {
     seen: Mutex<Vec<String>>,
     gate: Mutex<Option<Receiver<()>>>,
     caption: Arc<Mutex<Option<String>>>,
+    discontinuities: Arc<AtomicUsize>,
 }
 
 impl Transcriber for FakeTranscriber {
@@ -215,7 +220,10 @@ impl Transcriber for FakeTranscriber {
         _source: AudioSource,
         _engine: Option<Arc<recorder_transcribe::WhisperEngine>>,
     ) -> Result<Box<dyn LivePreview>, String> {
-        Ok(Box::new(FakeLivePreview { caption: Arc::clone(&self.caption) }))
+        Ok(Box::new(FakeLivePreview {
+            caption: Arc::clone(&self.caption),
+            discontinuities: Arc::clone(&self.discontinuities),
+        }))
     }
 }
 
@@ -272,6 +280,7 @@ fn rig(script: Script, outcome: TranscriptOutcome) -> Rig {
         seen: Mutex::default(),
         gate: Mutex::default(),
         caption: Arc::clone(&script_caption),
+        discontinuities: Arc::default(),
     });
     let mut backend = RecordingSession::new(library.clone(), media, transcriber.clone());
     backend.select_source(window()).unwrap();
@@ -500,6 +509,7 @@ fn start_needs_a_source_and_the_source_is_fixed_while_recording() {
         seen: Mutex::default(),
         gate: Mutex::default(),
         caption: Arc::default(),
+        discontinuities: Arc::default(),
     });
     let mut backend = RecordingSession::new(library, media, transcriber);
     assert_eq!(
@@ -1780,4 +1790,25 @@ fn video_settings_are_forwarded_into_media_start_requests() {
     backend.handle(Request::ToggleRecording).unwrap();
 
     assert_eq!(*video_requests.borrow(), [VideoSettings::default(), custom]);
+}
+
+#[test]
+fn pausing_marks_live_preview_discontinuity() {
+    let Rig { _dir, transcriber, mut backend, .. } = rig(
+        Script { recorded: vec![AudioSource::Microphone], ..Default::default() },
+        TranscriptOutcome::Unavailable("no whisper".into()),
+    );
+
+    backend
+        .start_with_plan(StartPlan { live_transcription: true, ..StartPlan::default() })
+        .unwrap();
+    assert_eq!(transcriber.discontinuities.load(Ordering::Relaxed), 0);
+
+    backend.handle(Request::TogglePause).unwrap();
+    assert_eq!(transcriber.discontinuities.load(Ordering::Relaxed), 1);
+
+    backend.handle(Request::TogglePause).unwrap();
+    assert_eq!(transcriber.discontinuities.load(Ordering::Relaxed), 1);
+
+    backend.handle(Request::ToggleRecording).unwrap();
 }

@@ -159,10 +159,6 @@ impl LiveAudioTap {
         }
         !was_cancelled
     }
-
-    pub fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::Acquire)
-    }
 }
 
 /// Transcription state owned by an active recording while capturing.
@@ -221,18 +217,13 @@ impl ActiveTranscription {
         }
         if stop_preview {
             self.cancel_live();
-            // Still drain `self.live`? Keep `Arc` until Stop/abort so UI thread never joins.
-            self.live_disabled_caption();
+            // Keep `self.live` until Stop/abort so the UI thread never joins it.
             return None;
         }
         if self.caption.as_ref().is_some_and(|(_, at)| now.saturating_duration_since(*at) >= CAPTION_STALE_AFTER) {
             self.caption = None;
         }
         self.caption.as_ref().map(|(caption, _)| caption.clone())
-    }
-
-    fn live_disabled_caption(&mut self) {
-        self.caption = None;
     }
 }
 
@@ -272,9 +263,7 @@ impl TranscriptionCoordinator {
     }
 
     pub fn drain_notices(&self) {
-        for notice in self.transcriber.take_notices() {
-            push_notice(&self.notices, notice);
-        }
+        drain_transcriber_notices(self.transcriber.as_ref(), &self.notices);
     }
 
     /// Acquires a warm engine lease and starts live preview (if enabled and
@@ -395,9 +384,7 @@ impl TranscriptionCoordinator {
             // Release the lease before publishing the terminal stage so any idle
             // whisper-server is already shut down and reaped by completion.
             drop(session);
-            for notice in transcriber.take_notices() {
-                push_notice(&notices, notice);
-            }
+            drain_transcriber_notices(transcriber.as_ref(), &notices);
             if let ProcessingStage::Unavailable(message) | ProcessingStage::Failed(message) = &terminal {
                 push_notice(&notices, message.clone());
             }
@@ -459,9 +446,7 @@ impl TranscriptionCoordinator {
             // engine lease so its Arc<WhisperEngine> drops first.
             drop(live);
             drop(lease);
-            for notice in transcriber.take_notices() {
-                push_notice(&notices, notice);
-            }
+            drain_transcriber_notices(transcriber.as_ref(), &notices);
         });
         match spawned {
             Ok(handle) => self.workers.push(handle),
@@ -473,6 +458,12 @@ impl TranscriptionCoordinator {
 impl Drop for TranscriptionCoordinator {
     fn drop(&mut self) {
         self.wait_all();
+    }
+}
+
+fn drain_transcriber_notices(transcriber: &dyn Transcriber, notices: &Mutex<Vec<String>>) {
+    for notice in transcriber.take_notices() {
+        push_notice(notices, notice);
     }
 }
 

@@ -142,23 +142,23 @@ impl OverlayWorkspace {
 
     /// Maps an overlay creation/startup failure back to the toggle request that
     /// clears its flag in the session, cleaning up partial workspace state.
-    pub fn overlay_failed(&mut self, kind: OverlayKind) -> Option<Request> {
+    pub fn overlay_failed(&mut self, kind: OverlayKind) -> Request {
         match kind {
             OverlayKind::Trail => {
                 self.trail = None;
-                Some(Request::ToggleTrail)
+                Request::ToggleTrail
             }
             OverlayKind::Camera => {
                 self.close_camera();
-                Some(Request::ToggleCamera)
+                Request::ToggleCamera
             }
             OverlayKind::InputHud => {
                 self.input_hud = None;
-                Some(Request::ToggleInputOverlay)
+                Request::ToggleInputOverlay
             }
             OverlayKind::Canvas => {
                 self.canvas_open = false;
-                Some(Request::ToggleFreeze)
+                Request::ToggleFreeze
             }
         }
     }
@@ -259,34 +259,31 @@ impl OverlayWorkspace {
         to_frame: &mut dyn FnMut(i32, i32) -> Option<FramePoint>,
         now: Instant,
     ) -> DrainOutcome {
-        let suppress_all = self.picker_open;
-        let canvas_open = self.canvas_open;
         let mut recorded_events = Vec::new();
 
-        if let Some(hud) = self.input_hud.as_mut() {
+        if let Some(hud) = self.input_hud.as_mut()
+            && !self.picker_open
+        {
             for event in inputs {
-                if suppress_all {
-                    continue;
-                }
                 match event {
                     WorkspaceInput::Click { x, y, button } => {
                         let on_toolbar = self.toolbar.as_ref().is_some_and(|tb| tb.state.covers_click(tb.rect, x, y));
                         let on_camera = self.camera.as_ref().is_some_and(|cam| cam.state.covers_click(x, y));
-                        let on_canvas_controls = canvas_open && canvas_controls_hit(x, y);
-                        if !on_toolbar && !on_camera && !on_canvas_controls {
-                            hud.state.push_click(x, y, button, now);
-                            if let Some(frame_pt) = to_frame(x, y) {
-                                let kind_btn = match button {
-                                    MouseButton::Left => MouseButtonKind::Left,
-                                    MouseButton::Right => MouseButtonKind::Right,
-                                    MouseButton::Middle => MouseButtonKind::Middle,
-                                };
-                                recorded_events.push(InputEventKind::Click {
-                                    button: kind_btn,
-                                    x: frame_pt.x,
-                                    y: frame_pt.y,
-                                });
-                            }
+                        if on_toolbar || on_camera || (self.canvas_open && canvas_controls_hit(x, y)) {
+                            continue;
+                        }
+                        hud.state.push_click(x, y, button, now);
+                        if let Some(frame_pt) = to_frame(x, y) {
+                            let kind_btn = match button {
+                                MouseButton::Left => MouseButtonKind::Left,
+                                MouseButton::Right => MouseButtonKind::Right,
+                                MouseButton::Middle => MouseButtonKind::Middle,
+                            };
+                            recorded_events.push(InputEventKind::Click {
+                                button: kind_btn,
+                                x: frame_pt.x,
+                                y: frame_pt.y,
+                            });
                         }
                     }
                     WorkspaceInput::Key(token) => {

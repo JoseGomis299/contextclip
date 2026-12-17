@@ -23,3 +23,7 @@ _Avoid_: SetupUiState, Modal
 **OverlayWorkspace**:
 The coordinated set of on-screen recording overlays (toolbar, camera PiP, input HUD, cursor trail, annotation canvas, and region picker) together with their cross-overlay input suppression and dual-render rules.
 _Avoid_: Shell overlays, App overlay fields
+
+**Screenshot**:
+A saved still image of a selected region at a specific point in a recording. The region picker preview is not a screenshot.
+_Avoid_: Preview, frame

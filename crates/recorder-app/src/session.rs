@@ -24,15 +24,15 @@ use recorder_library::{
 pub use recorder_transcribe::TranscriptionStep;
 use recorder_transcribe::WhisperEngine;
 
-/// Upper bound on structured input events stored per recording in `events.json`.
-const MAX_RECORDED_EVENTS: usize = 50_000;
-
 use crate::config::VideoSettings;
 use crate::control::{Decision, PruneResult};
 use crate::pixels::{blend_stack, crop_bgra};
 use crate::sources::{AudioSettings, Source, audio_plan};
 use crate::status::{STEP_FINALIZE_FAILED, STEP_FINALIZING, StatusState, StatusWriter};
 use crate::transcription::{ActiveTranscription, LiveAudioTap, LivePreview, TranscriptionCoordinator};
+
+/// Upper bound on structured input events stored per recording in `events.json`.
+const MAX_RECORDED_EVENTS: usize = 50_000;
 
 /// A composed frame whose image is BGRA8, row-major, `width * 4` bytes per
 /// row. An empty image means the capture pipeline had no pixels to offer.
@@ -106,7 +106,6 @@ pub enum Refusal {
     /// Visual-only action requested while recording audio only.
     AudioOnly,
     AlreadyRecording,
-    Declined,
     Failed(String),
 }
 
@@ -117,7 +116,6 @@ impl fmt::Display for Refusal {
             Self::Paused => f.write_str("recording is paused"),
             Self::AudioOnly => f.write_str("not available in audio-only mode"),
             Self::AlreadyRecording => f.write_str("already recording"),
-            Self::Declined => f.write_str("recording request declined"),
             Self::Failed(error) => write!(f, "recorder error: {error}"),
         }
     }
@@ -446,7 +444,7 @@ impl<M: Media> RecordingSession<M> {
         &self.library
     }
 
-    /// Previews this backend's own library, asks locally, then applies only
+    /// Previews this session's library, asks locally, then applies only
     /// that plan. The shell holds its UI borrow across the modal call, so
     /// neither a hotkey nor another control request can start work mid-apply.
     pub fn prune_recordings(
@@ -523,8 +521,7 @@ impl<M: Media> RecordingSession<M> {
     /// Publishes `idle` in the status file, replacing whatever a previous run
     /// of the app left there. Call once at start-up.
     pub fn publish_idle_status(&mut self) {
-        let failure = self.status.idle();
-        self.report_status_failure(failure);
+        self.report_status_failure(self.status.idle());
     }
 
     fn report_status_failure(&self, failure: Option<String>) {
@@ -587,6 +584,10 @@ impl<M: Media> RecordingSession<M> {
             _ if phase == Phase::Idle => Err(Refusal::NotRecording),
             Request::TogglePause if phase == Phase::Recording => {
                 self.update_input_hud(None);
+                if let Some(active) = self.active.as_ref() {
+                    // Media time excludes the pause, so live preview must not join across it.
+                    active.transcription.mark_discontinuity();
+                }
                 self.active_session_mut()?.pause().map_err(Refusal::Failed)?;
                 self.state.phase = Phase::Paused;
                 Ok(Outcome::Paused)
@@ -622,15 +623,9 @@ impl<M: Media> RecordingSession<M> {
         outcome
     }
 
-    pub fn start_remote(
-        &mut self,
-        plan: StartPlan,
-        _description: &str,
-        warn: &mut dyn FnMut(String),
-    ) -> Decision {
+    pub fn start_remote(&mut self, plan: StartPlan, warn: &mut dyn FnMut(String)) -> Decision {
         match self.start_plan_inner(plan, warn) {
             Ok(_) => Decision::Approved,
-            Err(Refusal::Declined) => Decision::Declined,
             Err(refusal) => {
                 warn(format!("Recording requested by an AI assistant did not start: {refusal}"));
                 Decision::Failed(refusal.to_string())
@@ -689,8 +684,7 @@ impl<M: Media> RecordingSession<M> {
         for notice in started.notices.into_iter().chain(live_notices) {
             self.notify(notice);
         }
-        let failure = self.status.recording(package.id());
-        self.report_status_failure(failure);
+        self.report_status_failure(self.status.recording(package.id()));
 
         let restore_source = plan.source.as_ref().map(|_| std::mem::replace(&mut self.source, Some(source.clone())));
         let restore_camera = plan.camera.map(|_| self.state.camera);
@@ -732,8 +726,7 @@ impl<M: Media> RecordingSession<M> {
         self.camera = None;
         self.input_hud = None;
 
-        let failure = self.status.step(package.id(), StatusState::Processing, STEP_FINALIZING);
-        self.report_status_failure(failure);
+        self.report_status_failure(self.status.step(package.id(), StatusState::Processing, STEP_FINALIZING));
         for notice in session.take_notices().into_iter().chain(session.closing_notices()) {
             self.notify(notice);
         }
@@ -754,8 +747,7 @@ impl<M: Media> RecordingSession<M> {
             Err(error) => {
                 self.coordinator.abort_recording(transcription);
                 self.notify(format!("Recording could not be finalized: {error}"));
-                let failure = self.status.step(package.id(), StatusState::Failed, STEP_FINALIZE_FAILED);
-                self.report_status_failure(failure);
+                self.report_status_failure(self.status.step(package.id(), StatusState::Failed, STEP_FINALIZE_FAILED));
             }
         }
 

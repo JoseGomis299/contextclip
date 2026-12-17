@@ -20,8 +20,9 @@ use windows::Win32::Graphics::{
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, GetKeyState, IsWindowEnabled, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT,
-    TrackMouseEvent, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    EnableWindow, GetCapture, GetKeyState, IsWindowEnabled, ReleaseCapture, SetCapture, TME_LEAVE,
+    TRACKMOUSEEVENT, TrackMouseEvent, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT,
+    VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
@@ -82,20 +83,23 @@ impl<'a> Modal<'a> {
         }
         let session = self.session.borrow();
         let preview_guard = self.preview.borrow();
-        if let (Some(renderer), Some(pool)) = (self.renderer.borrow_mut().as_mut(), preview_guard.as_ref()) {
-            if renderer
-                .draw(self.client, self.sources, session.state(), session.layout(), pool)
-                .is_err()
-            {
-                let mut rc = RECT::default();
-                if unsafe { GetClientRect(hwnd, &mut rc) }.is_ok() {
-                    let _ = renderer.recover(
-                        (rc.right - rc.left).max(1) as u32,
-                        (rc.bottom - rc.top).max(1) as u32,
-                        self.dpi.get(),
-                    );
-                }
-            }
+        let mut renderer_guard = self.renderer.borrow_mut();
+        let (Some(renderer), Some(pool)) = (renderer_guard.as_mut(), preview_guard.as_ref()) else {
+            return;
+        };
+        if renderer
+            .draw(self.client, self.sources, session.state(), session.layout(), pool)
+            .is_ok()
+        {
+            return;
+        }
+        let mut rc = RECT::default();
+        if unsafe { GetClientRect(hwnd, &mut rc) }.is_ok() {
+            let _ = renderer.recover(
+                (rc.right - rc.left).max(1) as u32,
+                (rc.bottom - rc.top).max(1) as u32,
+                self.dpi.get(),
+            );
         }
     }
 
@@ -109,8 +113,10 @@ impl<'a> Modal<'a> {
             // SAFETY: `hwnd` is our modal window on its creating UI thread.
             unsafe {
                 if capture {
-                    let _ = SetCapture(hwnd);
-                } else {
+                    if GetCapture() != hwnd {
+                        let _ = SetCapture(hwnd);
+                    }
+                } else if GetCapture() == hwnd {
                     let _ = ReleaseCapture();
                 }
             }
@@ -126,11 +132,7 @@ impl<'a> Modal<'a> {
         }
     }
 
-    fn finish(&self, hwnd: HWND, outcome: SetupOutcome) {
-        if !self.is_running() {
-            return;
-        }
-        *self.outcome.borrow_mut() = Some(outcome);
+    fn close(&self, hwnd: HWND) {
         if let Ok(preview) = self.preview.try_borrow()
             && let Some(pool) = preview.as_ref()
         {
@@ -140,15 +142,17 @@ impl<'a> Modal<'a> {
         let _ = unsafe { DestroyWindow(hwnd) };
     }
 
+    fn finish(&self, hwnd: HWND, outcome: SetupOutcome) {
+        if !self.is_running() {
+            return;
+        }
+        *self.outcome.borrow_mut() = Some(outcome);
+        self.close(hwnd);
+    }
+
     fn fail(&self, hwnd: HWND) {
         self.failed.set(true);
-        if let Ok(preview) = self.preview.try_borrow()
-            && let Some(pool) = preview.as_ref()
-        {
-            pool.revoke();
-        }
-        // SAFETY: terminates this modal window cleanly.
-        let _ = unsafe { DestroyWindow(hwnd) };
+        self.close(hwnd);
     }
 
     #[cfg(test)]
@@ -349,7 +353,6 @@ unsafe fn initialize_window(modal: &Modal<'_>, hwnd: HWND) -> Result<(), Option<
         }
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
-        modal.mark_dirty();
         modal.paint_if_dirty(hwnd);
         Ok(())
     }
@@ -517,7 +520,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 LRESULT(0)
             }
             WM_CAPTURECHANGED => {
-                modal.dispatch(hwnd, SetupEvent::CaptureLost);
+                if HWND(lparam.0 as *mut _) != hwnd {
+                    modal.dispatch(hwnd, SetupEvent::CaptureLost);
+                }
                 LRESULT(0)
             }
             WM_SETCURSOR => {
@@ -564,10 +569,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 if modal.is_running() {
                     *modal.outcome.borrow_mut() = Some(SetupOutcome::Cancelled);
                 }
-                if let Ok(mut preview) = modal.preview.try_borrow_mut() {
-                    if let Some(pool) = preview.take() {
-                        pool.revoke();
-                    }
+                if let Ok(mut preview) = modal.preview.try_borrow_mut()
+                    && let Some(pool) = preview.take()
+                {
+                    pool.revoke();
                 }
                 LRESULT(0)
             }
@@ -588,6 +593,164 @@ mod tests {
     use crate::sources::{AudioOnlyMode, AudioSettings, ScreenRect, SourceKind};
 
     use super::*;
+
+    #[test]
+    fn native_wnd_proc_clicks_survive_release_capture_reentrancy() {
+        use crate::setup_ui::{OptionControl, RectF, SetupTab};
+
+        struct HiddenWindow(HWND);
+        impl Drop for HiddenWindow {
+            fn drop(&mut self) {
+                unsafe {
+                    if IsWindow(Some(self.0)).as_bool() {
+                        let _ = DestroyWindow(self.0);
+                    }
+                }
+            }
+        }
+
+        fn center_lparam(rect: RectF) -> LPARAM {
+            let x = ((rect.left + rect.right) * 0.5).round() as i16 as isize;
+            let y = ((rect.top + rect.bottom) * 0.5).round() as i16 as isize;
+            LPARAM((y << 16) | (x & 0xFFFF))
+        }
+
+        fn send_click(hwnd: HWND, rect: RectF) {
+            let lparam = center_lparam(rect);
+            unsafe {
+                let _ = SendMessageW(hwnd, WM_LBUTTONDOWN, Some(WPARAM(0)), Some(lparam));
+                let _ = SendMessageW(hwnd, WM_LBUTTONUP, Some(WPARAM(0)), Some(lparam));
+            }
+        }
+
+        register_class();
+        let sources: Vec<Source> = [
+            Source {
+                handle: 10,
+                name: "Display 1".into(),
+                kind: SourceKind::Monitor { primary: true },
+                bounds: ScreenRect { x: 0, y: 0, width: 1920, height: 1080 },
+            },
+            Source {
+                handle: 101,
+                name: "Window 1".into(),
+                kind: SourceKind::Window { process_id: 1001, process_name: Some("a.exe".into()) },
+                bounds: ScreenRect { x: 0, y: 0, width: 1280, height: 720 },
+            },
+            Source {
+                handle: 102,
+                name: "Window 2".into(),
+                kind: SourceKind::Window { process_id: 1002, process_name: Some("b.exe".into()) },
+                bounds: ScreenRect { x: 0, y: 0, width: 1280, height: 720 },
+            },
+        ]
+        .into_iter()
+        .chain(AudioOnlyMode::ALL.map(Source::audio_only))
+        .collect();
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let modal = Modal {
+            client: "test",
+            sources: &sources,
+            session: RefCell::new(SetupSession::new(
+                &sources,
+                Some(0),
+                SetupChecks::default(),
+                deadline,
+                DEFAULT_WIDTH,
+                DEFAULT_HEIGHT,
+            )),
+            dpi: Cell::new(96.0),
+            renderer: RefCell::new(None),
+            preview: RefCell::new(None),
+            picker_excluded: Cell::new(false),
+            tracking_mouse: Cell::new(false),
+            dirty: Cell::new(false),
+            outcome: RefCell::new(None),
+            failed: Cell::new(false),
+        };
+
+        let hwnd = HiddenWindow(unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                SETUP_CLASS,
+                w!("TestSetupClick"),
+                WS_POPUP,
+                0,
+                0,
+                DEFAULT_WIDTH as i32,
+                DEFAULT_HEIGHT as i32,
+                None,
+                None,
+                Some(instance()),
+                Some((&modal as *const Modal<'_>).cast()),
+            )
+            .expect("hidden setup window")
+        });
+
+        modal.dpi.set(96.0);
+        modal.dispatch(hwnd.0, SetupEvent::Resize { width: DEFAULT_WIDTH, height: DEFAULT_HEIGHT });
+
+        // Intervening WM_CAPTURECHANGED or ReleaseCapture between down and up cancels the click.
+        let cancel_rect = modal.session.borrow().layout().cancel_rect;
+        let cancel_lp = center_lparam(cancel_rect);
+        unsafe {
+            let _ = SendMessageW(hwnd.0, WM_LBUTTONDOWN, Some(WPARAM(0)), Some(cancel_lp));
+            let _ = SendMessageW(hwnd.0, WM_CAPTURECHANGED, Some(WPARAM(0)), Some(LPARAM(0)));
+            let _ = SendMessageW(hwnd.0, WM_LBUTTONUP, Some(WPARAM(0)), Some(cancel_lp));
+        }
+        assert!(modal.outcome.borrow().is_none(), "capture loss must abort click");
+
+        unsafe {
+            let _ = SendMessageW(hwnd.0, WM_LBUTTONDOWN, Some(WPARAM(0)), Some(cancel_lp));
+            let _ = ReleaseCapture();
+            let _ = SendMessageW(hwnd.0, WM_LBUTTONUP, Some(WPARAM(0)), Some(cancel_lp));
+        }
+        assert!(modal.outcome.borrow().is_none(), "ReleaseCapture must abort click");
+
+        let cam_rect = modal
+            .session
+            .borrow()
+            .layout()
+            .option_chips
+            .iter()
+            .find(|c| c.control == OptionControl::Camera)
+            .unwrap()
+            .rect;
+        send_click(hwnd.0, cam_rect);
+        assert!(modal.session.borrow().state().checks.camera, "camera click must toggle");
+
+        let p1080_rect = modal.session.borrow().layout().quality_pills.unwrap()[1].1;
+        send_click(hwnd.0, p1080_rect);
+        assert_eq!(modal.session.borrow().state().quality, VideoQuality::P1080, "quality click must select P1080");
+
+        let apps_tab_rect = modal.session.borrow().layout().tabs[SetupTab::Applications.index()].1;
+        send_click(hwnd.0, apps_tab_rect);
+        assert_eq!(modal.session.borrow().state().tab, SetupTab::Applications, "tab click must switch to Applications");
+
+        let second_win_rect = modal
+            .session
+            .borrow()
+            .layout()
+            .cards
+            .iter()
+            .find(|c| c.source_index == 2)
+            .unwrap()
+            .rect;
+        send_click(hwnd.0, second_win_rect);
+
+        let start_rect = modal.session.borrow().layout().start_rect;
+        send_click(hwnd.0, start_rect);
+
+        let outcome = modal.outcome.borrow().clone();
+        let Some(SetupOutcome::Confirmed(answer)) = outcome else {
+            panic!("expected Confirmed outcome from Win32 clicks, got {outcome:?}");
+        };
+        assert_eq!(answer.index, 2);
+        let video = answer.video.expect("video options");
+        assert!(video.camera);
+        assert_eq!(video.quality, VideoQuality::P1080);
+    }
 
     #[test]
     #[ignore = "opens the native Discord-style picker with synthetic targets without starting capture"]

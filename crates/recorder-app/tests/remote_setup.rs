@@ -321,7 +321,7 @@ fn start_plan_passes_save_transcript_once_and_plain_confirmation_keeps_saving() 
         save_transcript: false,
     }
     .into_start_plan(VideoSettings::default());
-    let decision = r.session.start_remote(plan, "voice note", &mut |w| warnings.push(w));
+    let decision = r.session.start_remote(plan, &mut |w| warnings.push(w));
     assert_eq!(decision, Decision::Approved);
     assert!(warnings.is_empty(), "{warnings:?}");
     assert_eq!(*r.transcriber.live_started.lock().unwrap(), 1, "live captions stay a separate option");
@@ -335,7 +335,7 @@ fn start_plan_passes_save_transcript_once_and_plain_confirmation_keeps_saving() 
     let plain = ConfirmedStart::from_confirmation(None);
     assert!(plain.save_transcript && !plain.live_transcription && plain.setup.is_none());
     assert_eq!(
-        r.session.start_remote(plain.into_start_plan(VideoSettings::default()), "demo", &mut |w| warnings.push(w)),
+        r.session.start_remote(plain.into_start_plan(VideoSettings::default()), &mut |w| warnings.push(w)),
         Decision::Approved,
     );
     r.session.handle(Request::ToggleRecording).unwrap();
@@ -354,7 +354,7 @@ fn start_plan_passes_save_transcript_once_and_plain_confirmation_keeps_saving() 
         save_transcript: false,
     }
     .into_start_plan(VideoSettings::default());
-    let refused = r.session.start_remote(refused_plan, "voice note", &mut |w| warnings.push(w));
+    let refused = r.session.start_remote(refused_plan, &mut |w| warnings.push(w));
     assert!(matches!(refused, Decision::Failed(_)), "{refused:?}");
 
     r.spy.fail_start.set(false);
@@ -866,7 +866,7 @@ fn start_plan_applies_oneshot_settings_and_restores_after_stop() {
     }
     .into_start_plan(configured_video);
 
-    let decision = r.session.start_remote(plan, "record demo", &mut |w| warnings.push(w));
+    let decision = r.session.start_remote(plan, &mut |w| warnings.push(w));
 
     assert_eq!(decision, Decision::Approved);
     assert!(warnings.is_empty());
@@ -910,7 +910,7 @@ fn start_plan_leaves_prior_source_and_audio_untouched_on_failure_and_warns() {
     }
     .into_start_plan(VideoSettings::default());
 
-    let decision = r.session.start_remote(plan, "record demo", &mut |w| warnings.push(w));
+    let decision = r.session.start_remote(plan, &mut |w| warnings.push(w));
 
     assert!(matches!(decision, Decision::Failed(ref msg) if msg.contains("capture failed")), "{decision:?}");
     assert_eq!(warnings.len(), 1);
@@ -940,7 +940,7 @@ fn start_plan_warns_on_camera_refusal_and_restores_prior_camera_after_stop() {
         save_transcript: true,
     }
     .into_start_plan(VideoSettings::default());
-    let decision = r.session.start_remote(audio_plan, "audio note", &mut |w| warnings.push(w));
+    let decision = r.session.start_remote(audio_plan, &mut |w| warnings.push(w));
     assert_eq!(decision, Decision::Approved);
     assert_eq!(warnings.len(), 1);
     assert!(warnings[0].contains("Camera overlay not changed"), "{warnings:?}");
@@ -959,7 +959,7 @@ fn start_plan_warns_on_camera_refusal_and_restores_prior_camera_after_stop() {
         save_transcript: true,
     }
     .into_start_plan(VideoSettings::default());
-    let decision = r.session.start_remote(video_plan, "second demo", &mut |w| warnings.push(w));
+    let decision = r.session.start_remote(video_plan, &mut |w| warnings.push(w));
     assert_eq!(decision, Decision::Approved);
     assert!(warnings.is_empty());
     assert!(!r.session.state().camera);

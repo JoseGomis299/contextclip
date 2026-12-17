@@ -221,12 +221,12 @@ fn overlay_failed_maps_back_to_session_toggle_and_preserves_last_camera_rect() {
     ws.open_input_hud(hd_mapping());
     ws.canvas_open = true;
 
-    assert_eq!(ws.overlay_failed(OverlayKind::Trail), Some(Request::ToggleTrail));
+    assert_eq!(ws.overlay_failed(OverlayKind::Trail), Request::ToggleTrail);
     assert!(ws.trail.is_none());
-    assert_eq!(ws.overlay_failed(OverlayKind::Camera), Some(Request::ToggleCamera));
+    assert_eq!(ws.overlay_failed(OverlayKind::Camera), Request::ToggleCamera);
     assert!(ws.camera.is_none() && ws.last_camera_rect.is_some());
-    assert_eq!(ws.overlay_failed(OverlayKind::InputHud), Some(Request::ToggleInputOverlay));
+    assert_eq!(ws.overlay_failed(OverlayKind::InputHud), Request::ToggleInputOverlay);
     assert!(ws.input_hud.is_none());
-    assert_eq!(ws.overlay_failed(OverlayKind::Canvas), Some(Request::ToggleFreeze));
+    assert_eq!(ws.overlay_failed(OverlayKind::Canvas), Request::ToggleFreeze);
     assert!(!ws.canvas_open);
 }

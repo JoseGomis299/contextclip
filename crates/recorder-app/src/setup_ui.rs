@@ -637,30 +637,34 @@ impl<'a> SetupSession<'a> {
                 }
             }
             SetupEvent::MouseUp { x, y } => {
-                self.scrollbar_drag = None;
+                let was_dragging = self.scrollbar_drag.take().is_some();
                 let pressed = self.state.pressed.take();
-                effects.capture_mouse = Some(false);
-                effects.redraw = true;
+                if was_dragging || pressed.is_some() {
+                    effects.capture_mouse = Some(false);
+                    effects.redraw = true;
+                }
                 let released_on = self.layout.hit_test(x, y);
-                if pressed.is_some() && pressed == released_on {
-                    match released_on {
-                        Some(HitTarget::Tab(tab)) => self.switch_tab(tab, true, &mut effects),
-                        Some(HitTarget::Card(idx)) => {
+                if pressed == released_on
+                    && let Some(target) = released_on
+                {
+                    match target {
+                        HitTarget::Tab(tab) => self.switch_tab(tab, true, &mut effects),
+                        HitTarget::Card(idx) => {
                             self.state.select_card(idx, self.sources);
                             self.state.focus = FocusTarget::Grid;
                         }
-                        Some(HitTarget::Quality(q)) => {
+                        HitTarget::Quality(q) => {
                             self.state.set_quality(q);
                             self.state.focus = FocusTarget::Quality(q);
                         }
-                        Some(HitTarget::Option(ctrl)) => {
+                        HitTarget::Option(ctrl) => {
                             self.state.toggle_option(ctrl);
                             self.state.focus = FocusTarget::Option(ctrl);
                             self.reconcile_layout(&mut effects);
                         }
-                        Some(HitTarget::Start) => self.confirm(now, &mut effects),
-                        Some(HitTarget::Cancel) => self.finish(SetupOutcome::Cancelled, &mut effects),
-                        _ => {}
+                        HitTarget::Start => self.confirm(now, &mut effects),
+                        HitTarget::Cancel => self.finish(SetupOutcome::Cancelled, &mut effects),
+                        HitTarget::ScrollbarTrack | HitTarget::ScrollbarThumb => {}
                     }
                 }
             }
@@ -691,18 +695,9 @@ impl<'a> SetupSession<'a> {
                 self.state.cycle_focus(reverse, self.sources);
                 effects.redraw = true;
             }
-            SetupKey::Digit1 => {
-                self.switch_tab(SetupTab::Screens, false, effects);
-                effects.redraw = true;
-            }
-            SetupKey::Digit2 => {
-                self.switch_tab(SetupTab::Applications, false, effects);
-                effects.redraw = true;
-            }
-            SetupKey::Digit3 => {
-                self.switch_tab(SetupTab::Audio, false, effects);
-                effects.redraw = true;
-            }
+            SetupKey::Digit1 => self.switch_tab(SetupTab::Screens, false, effects),
+            SetupKey::Digit2 => self.switch_tab(SetupTab::Applications, false, effects),
+            SetupKey::Digit3 => self.switch_tab(SetupTab::Audio, false, effects),
             SetupKey::Left | SetupKey::Right | SetupKey::Up | SetupKey::Down => {
                 let (dx, dy) = match key {
                     SetupKey::Left => (-1, 0),
@@ -717,10 +712,7 @@ impl<'a> SetupSession<'a> {
                 effects.redraw = true;
             }
             SetupKey::Enter | SetupKey::Space => match self.state.focus {
-                FocusTarget::Tab(tab) => {
-                    self.switch_tab(tab, false, effects);
-                    effects.redraw = true;
-                }
+                FocusTarget::Tab(tab) => self.switch_tab(tab, false, effects),
                 FocusTarget::Quality(q) => {
                     self.state.set_quality(q);
                     effects.redraw = true;

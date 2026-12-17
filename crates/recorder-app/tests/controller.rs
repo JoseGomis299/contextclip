@@ -163,11 +163,11 @@ fn media_start_failure_leaves_the_state_unchanged() {
 fn remote_start_refuses_second_start_when_already_recording() {
     let mut h = harness();
     let mut warnings = Vec::new();
-    assert_eq!(h.session.start_remote(StartPlan::default(), "first", &mut |w| warnings.push(w)), Decision::Approved);
+    assert_eq!(h.session.start_remote(StartPlan::default(), &mut |w| warnings.push(w)), Decision::Approved);
     assert!(warnings.is_empty());
     assert_eq!(*h.spy.calls.borrow(), ["start"]);
 
-    let second = h.session.start_remote(StartPlan::default(), "second", &mut |w| warnings.push(w));
+    let second = h.session.start_remote(StartPlan::default(), &mut |w| warnings.push(w));
     assert_eq!(second, Decision::Failed("already recording".into()));
     assert_eq!(warnings.len(), 1);
     assert_eq!(*h.spy.calls.borrow(), ["start"]);

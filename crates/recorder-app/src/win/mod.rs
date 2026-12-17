@@ -243,7 +243,7 @@ pub fn run(
         let modifiers = HOT_KEY_MODIFIERS(chord.win32_modifiers()) | MOD_NOREPEAT;
         // SAFETY: `hwnd` is our live window; ids are unique per action.
         if let Err(error) = unsafe { RegisterHotKey(Some(hwnd), index as i32 + 1, modifiers, chord.virtual_key()) } {
-            warnings.push(format!("Shortcut {chord} for {} is taken by another app ({error})", action.key()));
+            log(&format!("Shortcut {chord} for {} is taken by another app ({error})", action.key()));
         }
     }
 
@@ -504,7 +504,7 @@ impl App {
         };
         let plan = confirmed.into_start_plan(self.config.video());
         let mut warnings = Vec::new();
-        let decision = self.session.start_remote(plan, &job.request.description, &mut |message| warnings.push(message));
+        let decision = self.session.start_remote(plan, &mut |message| warnings.push(message));
         for message in warnings {
             self.warn(&message);
         }
@@ -610,9 +610,7 @@ impl App {
 
     fn fail_overlay(&mut self, kind: OverlayKind, message: &str) {
         self.warn(message);
-        if let Some(request) = self.overlays.overlay_failed(kind) {
-            let _ = self.session.handle(request);
-        }
+        let _ = self.session.handle(self.overlays.overlay_failed(kind));
         self.redraw_toolbar();
     }
 
@@ -1077,14 +1075,7 @@ impl App {
                         }
                     });
                     if changed {
-                        let mut track = TRACKMOUSEEVENT {
-                            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                            dwFlags: TME_LEAVE,
-                            hwndTrack: hwnd,
-                            dwHoverTime: 0,
-                        };
-                        // SAFETY: valid local TRACKMOUSEEVENT for our own camera HWND.
-                        let _ = unsafe { TrackMouseEvent(&mut track) };
+                        track_mouse_leave(hwnd);
                         self.redraw_camera(false);
                     }
                 }
@@ -1333,7 +1324,7 @@ impl App {
             return;
         };
         let rendered = dual_render(outcome.hud_visible, &hud_ws.window, hud_hw.overlay.size(), &video, |size, map| {
-            render_input_hud(&hud_ws.state, now, size, |x, y| map(x, y))
+            render_input_hud(&hud_ws.state, now, size, map)
         });
         if let Err(error) = hud_hw.overlay.present_layer(&rendered.window) {
             log(&format!("input hud draw failed: {error}"));
