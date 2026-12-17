@@ -1,6 +1,8 @@
 [workspace]
 members = [
     "crates/recorder-interaction",
+    "crates/recorder-library",
     "crates/recorder-session",
 ]
+exclude = ["crates/recorder-capture"]
 resolver = "3"
