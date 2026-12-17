@@ -3,9 +3,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use recorder_transcribe::{
-    AudioSource, TranscribeError, Transcript, TranscriptSegment, TranscriptionRequest,
-    TranscriptionStatus, Unavailable, WhisperConfig, downmix_resample, normalize_wav,
-    parse_whisper_json, transcribe,
+    AudioSource, TranscribeError, Transcript, TranscriptSegment, TranscriptionRequest, TranscriptionStatus,
+    TranscriptionStep, Unavailable, WhisperConfig, downmix_resample, normalize_wav, parse_whisper_json,
+    transcribe, transcribe_with_steps,
 };
 
 fn fixture() -> PathBuf {
@@ -208,20 +208,32 @@ fn successful_run_parses_output_offsets_segments_and_cleans_temp_files() {
     let fx = fixture().display().to_string();
     let fx_win = fx.replace('/', "\\"); // cmd's `copy` rejects forward slashes
     let windows = format!(
-        "set \"OUT=\"\nset \"IN=\"\n:loop\nif \"%~1\"==\"\" goto done\n\
-         if \"%~1\"==\"-of\" set \"OUT=%~2\"\nif \"%~1\"==\"-f\" set \"IN=%~2\"\nshift\ngoto loop\n:done\n\
+        "if not \"%~1\"==\"-m\" exit /b 31\nif not \"%~3\"==\"-f\" exit /b 32\n\
+         if not \"%~5\"==\"-oj\" exit /b 33\nif not \"%~6\"==\"-of\" exit /b 34\n\
+         if not \"%~8\"==\"-l\" exit /b 35\nif not \"%~9\"==\"auto\" exit /b 36\n\
+         set \"IN=%~4\"\nset \"OUT=%~7\"\nshift\nif not \"%~9\"==\"\" exit /b 37\n\
          copy /Y \"%IN%\" \"@DIR@\\received.wav\" >nul\n> \"@DIR@\\input-path.txt\" echo %IN%\n\
          copy /Y \"{fx_win}\" \"%OUT%.json\" >nul\nexit /b 0"
     );
     let unix = format!(
-        "while [ $# -gt 0 ]; do case \"$1\" in -of) OUT=\"$2\";; -f) IN=\"$2\";; esac; shift; done\n\
-         cp \"$IN\" \"@DIR@/received.wav\"; printf '%s' \"$IN\" > \"@DIR@/input-path.txt\"\n\
-         cp \"{fx}\" \"$OUT.json\""
+        "[ \"$#\" = 9 ] && [ \"$1\" = -m ] && [ \"$3\" = -f ] && [ \"$5\" = -oj ] && \
+         [ \"$6\" = -of ] && [ \"$8\" = -l ] && [ \"$9\" = auto ] || exit 31\n\
+         cp \"$4\" \"@DIR@/received.wav\"; printf '%s' \"$4\" > \"@DIR@/input-path.txt\"\n\
+         cp \"{fx}\" \"$7.json\""
     );
     let (dir, config, request) = fake_setup(&windows, &unix);
 
-    let status = transcribe(Some(&config), &request).unwrap();
-
+    let mut steps = Vec::new();
+    let status = transcribe_with_steps(Some(&config), &request, |step| steps.push(step)).unwrap();
+    assert_eq!(
+        steps,
+        [
+            TranscriptionStep::CheckingInstallation,
+            TranscriptionStep::NormalizingAudio,
+            TranscriptionStep::RunningWhisper,
+            TranscriptionStep::ReadingOutput,
+        ]
+    );
     let mut expected = expected_fixture_transcript(2_500);
     for segment in &mut expected.segments {
         segment.source = AudioSource::Application;

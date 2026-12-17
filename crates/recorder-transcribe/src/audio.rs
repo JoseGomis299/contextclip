@@ -53,8 +53,17 @@ pub fn normalize_wav(input: &Path, output: &Path) -> Result<(), TranscribeError>
     if spec.sample_rate == 0 {
         return Err(TranscribeError::UnsupportedAudio("sample rate 0".to_owned()));
     }
-    let mono = downmix_resample(&samples, spec.channels, spec.sample_rate);
+    normalize_pcm(&samples, spec.channels, spec.sample_rate, output)
+}
 
+/// Shared normalized WAV format for file input and live PCM windows.
+pub(crate) fn normalize_pcm(
+    samples: &[f32],
+    channels: u16,
+    sample_rate: u32,
+    output: &Path,
+) -> Result<(), TranscribeError> {
+    let mono = downmix_resample(samples, channels, sample_rate);
     let out_spec = hound::WavSpec {
         channels: 1,
         sample_rate: WHISPER_SAMPLE_RATE,

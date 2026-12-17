@@ -55,10 +55,36 @@ request's media-time origin; text is trimmed and empty segments are dropped.
 A missing output, non-zero exit, or exceeding `WhisperConfig::timeout` is a typed
 error with the tail of whisper's stderr. Temporary files are removed afterwards.
 
+## Live preview
+
+`LiveWhisper` takes borrowed PCM from the recorder's already selected audio
+source. It does not open another audio device, upload anything, or write a
+transcript into the archive. `try_push` never waits: it copies into a single
+pending window while at most one other window is processed. If the worker
+falls behind, preview drops incoming packets; recording audio is unaffected.
+A gap, audio format change, or explicit pause boundary starts a fresh window.
+Exactly silent windows are skipped, and incomplete windows are not flushed
+on Stop. The latest result carries the original source and recording timestamps.
+A missing installation or failed attempt ends preview for that session rather
+than repeatedly relaunching the CLI.
+
+This is best-effort partial text during capture, **not native streaming**.
+The configured `whisper-cli` reloads the same local model for each roughly
+four-second window; model and hardware determine the delay. Preview limits
+Whisper to two threads and runs it at below-normal process priority on Windows.
+No alternate engine or new service is required. Stop cancels preview and its
+in-flight process; normal full-archive transcription runs independently with
+its existing settings and can recover words dropped or split by preview.
+
 ## Tests
 
 ```sh
 cargo test --manifest-path crates/recorder-transcribe/Cargo.toml
-# real whisper.cpp run (skips when the env vars are unset):
+# real whisper.cpp run (skips when the required env vars are unset):
 cargo test --manifest-path crates/recorder-transcribe/Cargo.toml -- --ignored
 ```
+
+To include the preview smoke test, also set `VIDEO_PROMPTING_TEST_SPEECH_WAV`
+to a synthetic 16 kHz, 16-bit mono WAV containing at least four seconds of
+speech. This test feeds PCM without opening a device and requires real text
+before cancelling the preview.

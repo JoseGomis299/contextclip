@@ -6,6 +6,7 @@
 //! unavailable instead of failing.
 
 mod audio;
+mod live;
 mod runner;
 mod whisper_json;
 
@@ -17,6 +18,7 @@ use std::time::Duration;
 pub use recorder_library::{AudioSource, Transcript, TranscriptSegment};
 
 pub use audio::{WHISPER_SAMPLE_RATE, downmix_resample, normalize_wav};
+pub use live::{LiveUpdate, LiveWhisper};
 pub use runner::{TranscriptionStep, transcribe, transcribe_with_steps};
 pub use whisper_json::parse_whisper_json;
 
