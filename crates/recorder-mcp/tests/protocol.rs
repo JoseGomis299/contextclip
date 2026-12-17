@@ -924,6 +924,219 @@ fn missing_video_file_on_video_recording_is_not_mislabeled_as_audio_only() {
 }
 
 #[test]
+fn get_frames_rejects_invalid_format_before_approval_and_advertises_format_schema() {
+    let root = TempRoot::new();
+    let (_library, id) = demo_library(root.path());
+    std::fs::write(recorder_library::RecordingPackage::new(root.path(), id).video(), b"mp4").unwrap();
+    let app = FakeApp::answering(Ok(true));
+
+    // Schema advertises optional format enum ["png", "jpeg"].
+    let replies = exchange(root.path(), &app, &[
+        initialize(),
+        initialized(),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
+    ]);
+    let tools = replies[1]["result"]["tools"].as_array().unwrap();
+    let get_frames_tool = tools.iter().find(|t| t["name"] == "get_frames").unwrap();
+    assert_eq!(
+        get_frames_tool["inputSchema"]["properties"]["format"]["enum"],
+        json!(["png", "jpeg"])
+    );
+
+    // Invalid format string or non-string is rejected before asking the user.
+    for bad in [Value::Null, json!("bmp"), json!("PNG"), json!(123)] {
+        let res = call(
+            root.path(),
+            &app,
+            "get_frames",
+            json!({"id": id.to_string(), "from_ms": 0, "to_ms": 5_000, "count": 1, "format": bad}),
+        );
+        assert_eq!(res["isError"], true, "format={bad}: {res}");
+        assert_eq!(text_of(&res), "`format` must be \"png\" or \"jpeg\"");
+    }
+    assert!(app.requests.borrow().is_empty(), "invalid format must fail before approval");
+}
+
+#[cfg(windows)]
+fn write_tiny_mp4(path: &Path) {
+    use windows::Win32::Media::MediaFoundation::*;
+    use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+    use windows::core::HSTRING;
+
+    let (width, height, fps) = (320u32, 180u32, 30u32);
+    let pack = |hi: u32, lo: u32| (u64::from(hi) << 32) | u64::from(lo);
+    unsafe {
+        let com = CoInitializeEx(None, COINIT_MULTITHREADED);
+        MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap();
+        let sink = MFCreateSinkWriterFromURL(&HSTRING::from(path.as_os_str()), None, None).unwrap();
+        let make_type = |subtype: &windows::core::GUID| {
+            let mt = MFCreateMediaType().unwrap();
+            mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).unwrap();
+            mt.SetGUID(&MF_MT_SUBTYPE, subtype).unwrap();
+            mt.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32).unwrap();
+            mt.SetUINT64(&MF_MT_FRAME_SIZE, pack(width, height)).unwrap();
+            mt.SetUINT64(&MF_MT_FRAME_RATE, pack(fps, 1)).unwrap();
+            mt.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack(1, 1)).unwrap();
+            mt
+        };
+        let out_type = make_type(&MFVideoFormat_H264);
+        out_type.SetUINT32(&MF_MT_AVG_BITRATE, 1_000_000).unwrap();
+        let stream = sink.AddStream(&out_type).unwrap();
+        let in_type = make_type(&MFVideoFormat_RGB32);
+        in_type.SetUINT32(&MF_MT_DEFAULT_STRIDE, width * 4).unwrap();
+        sink.SetInputMediaType(stream, &in_type, None).unwrap();
+        sink.BeginWriting().unwrap();
+
+        let len = (width * height * 4) as usize;
+        for frame in 0..30u32 {
+            let mut bgra = vec![0u8; len];
+            for (i, px) in bgra.chunks_exact_mut(4).enumerate() {
+                let (x, y) = ((i % width as usize) as u32, (i / width as usize) as u32);
+                px.copy_from_slice(&[(x + frame * 7) as u8, (y + frame * 3) as u8, (frame * 8) as u8, 255]);
+            }
+            let buffer = MFCreateMemoryBuffer(len as u32).unwrap();
+            let mut data = std::ptr::null_mut();
+            buffer.Lock(&mut data, None, None).unwrap();
+            std::ptr::copy_nonoverlapping(bgra.as_ptr(), data, len);
+            buffer.Unlock().unwrap();
+            buffer.SetCurrentLength(len as u32).unwrap();
+            let sample = MFCreateSample().unwrap();
+            sample.AddBuffer(&buffer).unwrap();
+            sample.SetSampleTime(i64::from(frame) * 10_000_000 / i64::from(fps)).unwrap();
+            sample.SetSampleDuration(10_000_000 / i64::from(fps)).unwrap();
+            sink.WriteSample(stream, &sample).unwrap();
+        }
+        sink.Finalize().unwrap();
+        drop(sink);
+        let _ = MFShutdown();
+        if com.is_ok() {
+            CoUninitialize();
+        }
+    }
+}
+
+#[cfg(windows)]
+fn decode_base64(input: &str) -> Vec<u8> {
+    let val = |b: u8| -> u8 {
+        match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => panic!("invalid base64 byte: {b}"),
+        }
+    };
+    let bytes = input.as_bytes();
+    assert_eq!(bytes.len() % 4, 0);
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    for chunk in bytes.chunks_exact(4) {
+        let pad = chunk.iter().rev().take_while(|&&b| b == b'=').count();
+        let n = (u32::from(val(chunk[0])) << 18)
+            | (u32::from(val(chunk[1])) << 12)
+            | if pad < 2 { u32::from(val(chunk[2])) << 6 } else { 0 }
+            | if pad < 1 { u32::from(val(chunk[3])) } else { 0 };
+        out.push((n >> 16) as u8);
+        if pad < 2 {
+            out.push((n >> 8) as u8);
+        }
+        if pad < 1 {
+            out.push(n as u8);
+        }
+    }
+    out
+}
+
+#[cfg(windows)]
+#[test]
+fn get_frames_returns_png_by_default_and_jpeg_when_requested() {
+    let root = TempRoot::new();
+    let library = Library::open(root.path()).unwrap();
+    let pkg = library
+        .create_recording(NewRecording {
+            title: "Format test".into(),
+            source: "Monitor 1".into(),
+            audio: vec![],
+        })
+        .unwrap();
+    write_tiny_mp4(&pkg.video());
+    library
+        .finalize(
+            pkg.id(),
+            Finalization {
+                duration: Duration::from_secs(1),
+                encoder: "test".into(),
+                frames_written: 30,
+                frames_dropped: 0,
+            },
+        )
+        .unwrap();
+    let id = pkg.id().to_string();
+    let app = FakeApp::answering(Ok(true));
+
+    // Default (omitting `format`) stays PNG.
+    let default_res = call(
+        root.path(),
+        &app,
+        "get_frames",
+        json!({"id": id, "from_ms": 0, "to_ms": 1_000, "count": 2}),
+    );
+    assert_eq!(default_res["isError"], false, "{default_res}");
+    let default_imgs: Vec<&Value> = default_res["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["type"] == "image")
+        .collect();
+    assert_eq!(default_imgs.len(), 2);
+    let mut png_bytes = 0usize;
+    for img in &default_imgs {
+        assert_eq!(img["mimeType"], "image/png");
+        let raw = decode_base64(img["data"].as_str().unwrap());
+        assert!(raw.starts_with(b"\x89PNG\r\n\x1a\n"));
+        png_bytes += raw.len();
+    }
+
+    // Explicit `format: "jpeg"` returns image/jpeg with valid JPEG bytes.
+    let jpeg_res = call(
+        root.path(),
+        &app,
+        "get_frames",
+        json!({"id": id, "from_ms": 0, "to_ms": 1_000, "count": 2, "format": "jpeg"}),
+    );
+    assert_eq!(jpeg_res["isError"], false, "{jpeg_res}");
+    let jpeg_imgs: Vec<&Value> = jpeg_res["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["type"] == "image")
+        .collect();
+    assert_eq!(jpeg_imgs.len(), 2);
+    let mut jpeg_bytes = 0usize;
+    for img in &jpeg_imgs {
+        assert_eq!(img["mimeType"], "image/jpeg");
+        let raw = decode_base64(img["data"].as_str().unwrap());
+        assert!(raw.starts_with(&[0xFF, 0xD8, 0xFF]));
+        jpeg_bytes += raw.len();
+    }
+    assert!(
+        jpeg_bytes < png_bytes,
+        "expected JPEG ({jpeg_bytes} bytes) smaller than PNG ({png_bytes} bytes)"
+    );
+
+    // Explicit `format: "png"` also succeeds with image/png.
+    let explicit_png = call(
+        root.path(),
+        &app,
+        "get_frames",
+        json!({"id": id, "from_ms": 0, "to_ms": 1_000, "count": 1, "format": "png"}),
+    );
+    assert_eq!(explicit_png["isError"], false, "{explicit_png}");
+    let img = explicit_png["content"].as_array().unwrap().iter().find(|c| c["type"] == "image").unwrap();
+    assert_eq!(img["mimeType"], "image/png");
+}
+
+#[test]
 #[ignore = "needs VIDEO_PROMPTING_SAMPLE_MP4 pointing at a real MP4"]
 fn extracts_png_frames_from_a_real_mp4() {
     let path = std::env::var_os("VIDEO_PROMPTING_SAMPLE_MP4").expect("set VIDEO_PROMPTING_SAMPLE_MP4");

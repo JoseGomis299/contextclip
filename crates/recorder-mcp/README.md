@@ -59,7 +59,7 @@ official Rust SDK (`rmcp`) needs Tokio for stdio. A loop over `serde_json` is ab
 | `search_recordings(query, limit?)` | no | hits: `recording_id`, `field` (`title`, `review_summary`, `key_moment`, `transcript`), `media_time_ms`. A `snippet` is included only for titles and reviews. |
 | `get_transcript(id, from_ms?, to_ms?)` | yes | segments overlapping `[from_ms, to_ms)`, ordered by start time, about 16 KB per page (see paging below) |
 | `get_screenshot(id, number)` | yes | an `image` block (base64 PNG) plus the media time and region |
-| `get_frames(id, from_ms, to_ms, count?)` | yes | 1–8 (default 4) frames at the centres of equal slices of the range, as PNG `image` blocks, at most 1280 px wide |
+| `get_frames(id, from_ms, to_ms, count?, format?)` | yes | 1–8 (default 4) frames at the centres of equal slices of the range, as PNG (default) or JPEG (`format: "jpeg"`, smaller on the test fixture; actual savings vary) `image` blocks, at most 1280 px wide |
 | `get_video(id)` | yes | a `resource_link` to the `file:///…/video.mp4` URI, never base64 |
 | `start_recording(description)` | app confirmation | `{accepted}`; capture starts only if the user accepts in the app |
 | `save_review(id, summary, key_moments?)` | no | appends one review (reviewer = client name) |

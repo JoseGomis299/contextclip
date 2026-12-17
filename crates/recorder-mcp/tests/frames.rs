@@ -3,7 +3,7 @@
 //! checked through the public `extract_frames` interface.
 #![cfg(windows)]
 
-use recorder_mcp::{MAX_FRAME_WIDTH, extract_frames, plan_frames};
+use recorder_mcp::{FrameFormat, MAX_FRAME_WIDTH, extract_frames, extract_frames_with_format, plan_frames};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use windows::Win32::Graphics::Imaging::*;
@@ -268,6 +268,51 @@ fn empty_duplicate_single_frame_and_missing_file_behave_cleanly() {
     assert_eq!(shown_frame(&single[0], TEST_MARKER, TEST_SIZE.0), frame_at(500, TEST_FPS));
 
     assert!(extract_frames(&dir.0.join("does-not-exist.mp4"), &[0]).is_err());
+}
+
+#[test]
+fn jpeg_frames_are_valid_accurate_and_smaller_than_png() {
+    let _mf = Mf::start();
+    let dir = TempDir::new("frames-jpeg");
+    let clip = dir.0.join("clip.mp4");
+    write_test_clip(&clip);
+
+    let times = [0, 500, 1_500, 2_500, 3_900, 500];
+    let pngs = extract_frames_with_format(&clip, &times, FrameFormat::Png).unwrap();
+    let default_pngs = extract_frames(&clip, &times).unwrap();
+    assert_eq!(pngs, default_pngs, "extract_frames must stay identical to FrameFormat::Png");
+
+    let jpegs = extract_frames_with_format(&clip, &times, FrameFormat::Jpeg).unwrap();
+    assert_eq!(jpegs.len(), times.len());
+
+    let expected: Vec<u32> = times.iter().map(|&t| frame_at(t, TEST_FPS)).collect();
+    let shown: Vec<u32> = jpegs
+        .iter()
+        .map(|jpg| {
+            assert!(jpg.starts_with(&[0xFF, 0xD8, 0xFF]), "missing JPEG SOI header");
+            let (w, h, _) = decode_png(jpg);
+            assert_eq!((w, h), TEST_SIZE);
+            shown_frame(jpg, TEST_MARKER, TEST_SIZE.0)
+        })
+        .collect();
+    assert_eq!(shown, expected);
+    assert_eq!(jpegs[1], jpegs[5], "duplicate timestamps reuse identical JPEG bytes");
+
+    let png_bytes: usize = pngs.iter().map(Vec::len).sum();
+    let jpeg_bytes: usize = jpegs.iter().map(Vec::len).sum();
+    eprintln!(
+        "JPEG vs PNG ({} frames {}x{}): PNG={} bytes, JPEG={} bytes ({:.2}x smaller)",
+        times.len(),
+        TEST_SIZE.0,
+        TEST_SIZE.1,
+        png_bytes,
+        jpeg_bytes,
+        png_bytes as f64 / jpeg_bytes as f64
+    );
+    assert!(
+        jpeg_bytes < png_bytes,
+        "expected JPEG ({jpeg_bytes} bytes) to be smaller than PNG ({png_bytes} bytes)"
+    );
 }
 
 fn spread(count: u64, duration_ms: u64) -> Vec<u64> {

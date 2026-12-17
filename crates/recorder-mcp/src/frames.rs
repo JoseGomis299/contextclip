@@ -1,6 +1,6 @@
 //! Still frames from a recording's `video.mp4` (Media Foundation source
 //! reader with DXVA D3D11 hardware NV12 decode and safe software fallbacks,
-//! parallel NV12-to-BGR conversion, and WIC PNG encoding).
+//! parallel NV12-to-BGR conversion, and WIC PNG/JPEG encoding).
 
 use std::path::Path;
 
@@ -8,6 +8,24 @@ use std::path::Path;
 pub const MAX_FRAMES: u64 = 8;
 /// Wider frames are scaled down (aspect kept) to bound image size.
 pub const MAX_FRAME_WIDTH: u32 = 1280;
+
+/// Output image format for extracted frames.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum FrameFormat {
+    #[default]
+    Png,
+    Jpeg,
+}
+
+impl FrameFormat {
+    /// MIME type reported in MCP `image` content blocks.
+    pub const fn mime_type(self) -> &'static str {
+        match self {
+            Self::Png => "image/png",
+            Self::Jpeg => "image/jpeg",
+        }
+    }
+}
 
 /// Media times (ms) of `count` frames evenly spread over `[from_ms, to_ms)`:
 /// the centre of each equal slice. The range must lie within `duration_ms`.
@@ -33,26 +51,35 @@ pub fn plan_frames(from_ms: u64, to_ms: u64, count: u64, duration_ms: u64) -> Re
 
 /// One PNG per requested media time, in order.
 pub fn extract_frames(video: &Path, times_ms: &[u64]) -> Result<Vec<Vec<u8>>, String> {
+    extract_frames_with_format(video, times_ms, FrameFormat::Png)
+}
+
+/// One encoded frame (PNG or JPEG) per requested media time, in order.
+pub fn extract_frames_with_format(
+    video: &Path,
+    times_ms: &[u64],
+    format: FrameFormat,
+) -> Result<Vec<Vec<u8>>, String> {
     #[cfg(windows)]
     {
         if times_ms.is_empty() {
             return Ok(Vec::new());
         }
-        media::extract(video, times_ms).map_err(|e| format!("frame extraction failed: {e}"))
+        media::extract(video, times_ms, format).map_err(|e| format!("frame extraction failed: {e}"))
     }
     #[cfg(not(windows))]
     {
-        let _ = (video, times_ms);
+        let _ = (video, times_ms, format);
         Err("frame extraction needs Windows Media Foundation".into())
     }
 }
 
 #[cfg(windows)]
 mod media {
-    use super::MAX_FRAME_WIDTH;
+    use super::{FrameFormat, MAX_FRAME_WIDTH};
     use std::mem::ManuallyDrop;
     use std::path::Path;
-    use std::sync::{Mutex, mpsc};
+    use std::sync::{Arc, Mutex, mpsc};
     use windows::Win32::Foundation::{E_FAIL, HGLOBAL, HMODULE};
     use windows::Win32::Graphics::Direct3D::{
         D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0,
@@ -66,16 +93,19 @@ mod media {
     use windows::Win32::Graphics::Imaging::*;
     use windows::Win32::Media::MediaFoundation::*;
     use windows::Win32::System::Com::StructuredStorage::{
-        CreateStreamOnHGlobal, PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0,
+        CreateStreamOnHGlobal, IPropertyBag2, PROPBAG2, PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0,
     };
     use windows::Win32::System::Com::{
         CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
         STREAM_SEEK_END, STREAM_SEEK_SET,
     };
-    use windows::Win32::System::Variant::VT_I8;
-    use windows::core::{GUID, HSTRING, Interface, Result};
+    use windows::Win32::System::Variant::{VT_I8, VT_R4};
+    use windows::core::{GUID, HRESULT, HSTRING, Interface, PWSTR, Result};
 
     const VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+
+    /// Default WIC JPEG quality (0.0..=1.0) for `FrameFormat::Jpeg`.
+    const JPEG_IMAGE_QUALITY: f32 = 0.85;
 
     /// Key frame interval assumed until seeks show a longer one: recordings
     /// have a key frame every second (recorder-capture).
@@ -100,6 +130,7 @@ mod media {
         SoftwareRgb32,
     }
 
+    #[cfg(test)]
     const DECODE_MODES: [DecodeMode; 3] = [
         DecodeMode::HardwareNv12,
         DecodeMode::SoftwareNv12,
@@ -229,26 +260,119 @@ mod media {
 
                 let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
                 self.context.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
-                let extracted = (|| {
-                    let pitch = validate_dxgi_mapped_nv12(mapped.pData.cast::<u8>(), mapped.RowPitch, desc.Width, desc.Height)?;
-                    let total_rows = (desc.Height as usize)
-                        .checked_add(desc.Height as usize / 2)
-                        .ok_or_else(|| windows::core::Error::from(E_FAIL))?;
-                    let total_bytes = pitch
-                        .checked_mul(total_rows)
-                        .ok_or_else(|| windows::core::Error::from(E_FAIL))?;
-                    let raw = std::slice::from_raw_parts(mapped.pData.cast::<u8>(), total_bytes);
-                    let tex_layout = Layout {
-                        width: desc.Width,
-                        height: desc.Height,
-                        stride: i32::try_from(pitch).unwrap_or(i32::MAX),
-                        crop: layout.crop,
-                        color: layout.color,
-                    };
-                    extract_nv12_planes(raw, pitch, &tex_layout)
-                })();
-                self.context.Unmap(staging, 0);
-                extracted
+                let _map_guard = D3d11MapGuard { context: &self.context, resource: staging, subresource: 0 };
+                let pitch = validate_dxgi_mapped_nv12(mapped.pData.cast::<u8>(), mapped.RowPitch, desc.Width, desc.Height)?;
+                let total_rows = (desc.Height as usize)
+                    .checked_add(desc.Height as usize / 2)
+                    .ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+                let total_bytes = pitch
+                    .checked_mul(total_rows)
+                    .ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+                let raw = std::slice::from_raw_parts(mapped.pData.cast::<u8>(), total_bytes);
+                let tex_layout = Layout {
+                    width: desc.Width,
+                    height: desc.Height,
+                    stride: i32::try_from(pitch).unwrap_or(i32::MAX),
+                    crop: layout.crop,
+                    color: layout.color,
+                };
+                extract_nv12_planes(raw, pitch, &tex_layout)
+            }
+        }
+    }
+
+    /// RAII guard ensuring `ID3D11DeviceContext::Unmap` runs even on early error or panic.
+    struct D3d11MapGuard<'a> {
+        context: &'a ID3D11DeviceContext,
+        resource: &'a ID3D11Texture2D,
+        subresource: u32,
+    }
+
+    impl Drop for D3d11MapGuard<'_> {
+        fn drop(&mut self) {
+            unsafe {
+                self.context.Unmap(self.resource, self.subresource);
+            }
+        }
+    }
+
+    /// RAII guard ensuring `IMF2DBuffer2::Unlock2D` runs even on early error or panic.
+    struct Buffer2D2LockGuard<'a> {
+        buffer: &'a IMF2DBuffer2,
+        unlocked: bool,
+    }
+
+    impl<'a> Buffer2D2LockGuard<'a> {
+        fn new(buffer: &'a IMF2DBuffer2) -> Self {
+            Self { buffer, unlocked: false }
+        }
+
+        unsafe fn unlock(mut self) -> Result<()> {
+            self.unlocked = true;
+            unsafe { self.buffer.Unlock2D() }
+        }
+    }
+
+    impl Drop for Buffer2D2LockGuard<'_> {
+        fn drop(&mut self) {
+            if !self.unlocked {
+                unsafe {
+                    let _ = self.buffer.Unlock2D();
+                }
+            }
+        }
+    }
+
+    /// RAII guard ensuring `IMF2DBuffer::Unlock2D` runs even on early error or panic.
+    struct Buffer2DLockGuard<'a> {
+        buffer: &'a IMF2DBuffer,
+        unlocked: bool,
+    }
+
+    impl<'a> Buffer2DLockGuard<'a> {
+        fn new(buffer: &'a IMF2DBuffer) -> Self {
+            Self { buffer, unlocked: false }
+        }
+
+        unsafe fn unlock(mut self) -> Result<()> {
+            self.unlocked = true;
+            unsafe { self.buffer.Unlock2D() }
+        }
+    }
+
+    impl Drop for Buffer2DLockGuard<'_> {
+        fn drop(&mut self) {
+            if !self.unlocked {
+                unsafe {
+                    let _ = self.buffer.Unlock2D();
+                }
+            }
+        }
+    }
+
+    /// RAII guard ensuring `IMFMediaBuffer::Unlock` runs even on early error or panic.
+    struct MediaBufferLockGuard<'a> {
+        buffer: &'a IMFMediaBuffer,
+        unlocked: bool,
+    }
+
+    impl<'a> MediaBufferLockGuard<'a> {
+        fn new(buffer: &'a IMFMediaBuffer) -> Self {
+            Self { buffer, unlocked: false }
+        }
+
+        unsafe fn unlock(mut self) -> Result<()> {
+            self.unlocked = true;
+            unsafe { self.buffer.Unlock() }
+        }
+    }
+
+    impl Drop for MediaBufferLockGuard<'_> {
+        fn drop(&mut self) {
+            if !self.unlocked {
+                unsafe {
+                    let _ = self.buffer.Unlock();
+                }
             }
         }
     }
@@ -314,11 +438,11 @@ mod media {
 
     type Encoded = (usize, Result<Vec<u8>>);
 
-    pub fn extract(video: &Path, times_ms: &[u64]) -> Result<Vec<Vec<u8>>> {
+    pub fn extract(video: &Path, times_ms: &[u64], format: FrameFormat) -> Result<Vec<Vec<u8>>> {
         unsafe {
             let com = CoInitializeEx(None, COINIT_MULTITHREADED);
             let result = MFStartup(MF_VERSION, MFSTARTUP_FULL).and_then(|()| {
-                let frames = read_frames(video, times_ms);
+                let frames = read_frames(video, times_ms, format);
                 let _ = MFShutdown();
                 frames
             });
@@ -327,6 +451,12 @@ mod media {
             }
             result
         }
+    }
+
+    /// Converts media time in milliseconds to Media Foundation 100-nanosecond
+    /// units, clamping safely below `i64::MAX` to avoid arithmetic overflow.
+    fn ms_to_hns(ms: u64) -> i64 {
+        i64::try_from(ms).unwrap_or(i64::MAX).min(i64::MAX / 10_000) * 10_000
     }
 
     /// Runs `attempt` across `modes` in order until one succeeds or returns a
@@ -346,12 +476,19 @@ mod media {
         Err(FallbackError::Retryable(last_err.expect("modes must be non-empty")))
     }
 
-    /// Mode order with `preferred` first, followed by the remaining fallback modes.
-    fn modes_preferring(preferred: DecodeMode) -> [DecodeMode; 3] {
-        match preferred {
+    /// Mode order with `preferred` first, omitting `HardwareNv12` when DXVA is
+    /// unavailable so software failures preserve the real Media Foundation error
+    /// instead of overwriting it with `"DXVA device unavailable"`.
+    fn decode_modes(preferred: DecodeMode, has_dxva: bool) -> Vec<DecodeMode> {
+        let ordered = match preferred {
             DecodeMode::HardwareNv12 => [DecodeMode::HardwareNv12, DecodeMode::SoftwareNv12, DecodeMode::SoftwareRgb32],
             DecodeMode::SoftwareNv12 => [DecodeMode::SoftwareNv12, DecodeMode::SoftwareRgb32, DecodeMode::HardwareNv12],
             DecodeMode::SoftwareRgb32 => [DecodeMode::SoftwareRgb32, DecodeMode::SoftwareNv12, DecodeMode::HardwareNv12],
+        };
+        if has_dxva {
+            ordered.into_iter().collect()
+        } else {
+            ordered.into_iter().filter(|&m| m != DecodeMode::HardwareNv12).collect()
         }
     }
 
@@ -450,7 +587,7 @@ mod media {
         decoder_threads: Option<u32>,
         first_time_ms: u64,
     ) -> Result<(IMFSourceReader, DecodeMode, Decoded, FramePixels)> {
-        let target = i64::try_from(first_time_ms).unwrap_or(i64::MAX / 10_000) * 10_000;
+        let target = ms_to_hns(first_time_ms);
         let ((reader, frame, pixels), mode) = try_modes_in_order(modes, |mode| unsafe {
             let reader = open_reader_with_mode(video, mode, dxva, decoder_threads)
                 .map_err(FallbackError::Retryable)?;
@@ -470,7 +607,7 @@ mod media {
         Ok((reader, mode, frame, pixels))
     }
 
-    unsafe fn read_frames(video: &Path, times_ms: &[u64]) -> Result<Vec<Vec<u8>>> {
+    unsafe fn read_frames(video: &Path, times_ms: &[u64], format: FrameFormat) -> Result<Vec<Vec<u8>>> {
         unsafe {
             let mut unique_times = times_ms.to_vec();
             unique_times.sort_unstable();
@@ -481,19 +618,25 @@ mod media {
                 return Err(windows::core::Error::new(E_FAIL, "video file not accessible"));
             }
 
-            // Best-effort shared DXVA D3D11 device; if unavailable, HardwareNv12
-            // cleanly falls back to SoftwareNv12 -> SoftwareRgb32.
+            // Best-effort shared DXVA D3D11 device; if unavailable, software
+            // modes run directly without retrying HardwareNv12.
             let dxva = DxvaContext::create().ok();
             let max_readers = if dxva.is_some() { MAX_DXVA_READERS } else { MAX_READERS };
             let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
             let chunks = partition_times(&unique_times, cpus.clamp(1, max_readers));
             let decoder_threads = Some((cpus / chunks.len()).clamp(1, 2) as u32);
+            let preferred = if dxva.is_some() {
+                DecodeMode::HardwareNv12
+            } else {
+                DecodeMode::SoftwareNv12
+            };
 
             // Single unique timestamp: decode and encode inline with zero thread overhead.
             if unique_times.len() == 1 {
+                let modes = decode_modes(preferred, dxva.is_some());
                 let (reader, _mode, _frame, pixels) = open_and_decode_first(
                     video,
-                    &DECODE_MODES,
+                    &modes,
                     dxva.as_ref(),
                     decoder_threads,
                     unique_times[0],
@@ -502,26 +645,24 @@ mod media {
                 drop(dxva);
                 let factory: IWICImagingFactory =
                     CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
-                let png = encode_frame_png(&factory, pixels)?;
-                return Ok(vec![png; times_ms.len()]);
+                let encoded = encode_frame(&factory, pixels, format)?;
+                return Ok(vec![encoded; times_ms.len()]);
             }
 
             let encoder_count = cpus.clamp(1, MAX_ENCODERS).min(unique_times.len()).max(1);
             let (jobs, queue) = mpsc::sync_channel::<Job>(encoder_count * 2);
-            let queue = Mutex::new(queue);
+            let queue = Arc::new(Mutex::new(queue));
             let (done, results) = mpsc::channel::<Encoded>();
             let dxva_ref = dxva.as_ref();
-            let preferred = if dxva_ref.is_some() {
-                DecodeMode::HardwareNv12
-            } else {
-                DecodeMode::SoftwareNv12
-            };
 
-            let unique_pngs = std::thread::scope(|scope| -> Result<Vec<Vec<u8>>> {
+            let unique_frames = std::thread::scope(|scope| -> Result<Vec<Vec<u8>>> {
                 for _ in 0..encoder_count {
-                    let (queue, done) = (&queue, done.clone());
-                    scope.spawn(move || encode_worker(queue, done));
+                    let (queue, done) = (Arc::clone(&queue), done.clone());
+                    scope.spawn(move || encode_worker(queue, done, format));
                 }
+                // Drop parent references so if every encoder exits/panics, the
+                // receiver closes immediately and `jobs.send` cannot deadlock.
+                drop(queue);
                 drop(done);
 
                 let mut reader_handles = Vec::with_capacity(chunks.len().saturating_sub(1));
@@ -551,11 +692,11 @@ mod media {
                 }
 
                 // All `jobs` senders are dropped now; drain every encoder response cleanly.
-                let mut pngs: Vec<Option<Vec<u8>>> = vec![None; unique_times.len()];
+                let mut frames: Vec<Option<Vec<u8>>> = vec![None; unique_times.len()];
                 let mut failed = None;
-                for (index, png) in results {
-                    match png {
-                        Ok(png) => pngs[index] = Some(png),
+                for (index, encoded) in results {
+                    match encoded {
+                        Ok(bytes) => frames[index] = Some(bytes),
                         Err(error) => failed = failed.or(Some(error)),
                     }
                 }
@@ -573,11 +714,11 @@ mod media {
                 let mut out: Vec<Vec<u8>> = Vec::with_capacity(unique_times.len());
                 for (index, repeat) in same.into_iter().enumerate() {
                     // A repeat always names an earlier, encoded unique index in the same chunk.
-                    let png = match repeat {
+                    let bytes = match repeat {
                         Some(earlier) => out[earlier].clone(),
-                        None => pngs[index].take().ok_or_else(|| windows::core::Error::from(E_FAIL))?,
+                        None => frames[index].take().ok_or_else(|| windows::core::Error::from(E_FAIL))?,
                     };
-                    out.push(png);
+                    out.push(bytes);
                 }
                 Ok(out)
             })?;
@@ -587,7 +728,7 @@ mod media {
             let mut out = Vec::with_capacity(times_ms.len());
             for &t in times_ms {
                 let idx = unique_times.binary_search(&t).expect("every requested time is in unique_times");
-                out.push(unique_pngs[idx].clone());
+                out.push(unique_frames[idx].clone());
             }
             Ok(out)
         }
@@ -614,7 +755,7 @@ mod media {
 
     /// Encodes jobs until the queue closes. Every job gets an answer, so
     /// decoders never block on a full queue.
-    fn encode_worker(queue: &Mutex<mpsc::Receiver<Job>>, done: mpsc::Sender<Encoded>) {
+    fn encode_worker(queue: Arc<Mutex<mpsc::Receiver<Job>>>, done: mpsc::Sender<Encoded>, format: FrameFormat) {
         unsafe {
             let com = CoInitializeEx(None, COINIT_MULTITHREADED);
             let factory: Result<IWICImagingFactory> =
@@ -622,8 +763,8 @@ mod media {
             loop {
                 let job = queue.lock().map_err(|_| ()).and_then(|queue| queue.recv().map_err(|_| ()));
                 let Ok(job) = job else { break };
-                let png = factory.clone().and_then(|factory| encode_frame_png(&factory, job.pixels));
-                let _ = done.send((job.index, png));
+                let encoded = factory.clone().and_then(|factory| encode_frame(&factory, job.pixels, format));
+                let _ = done.send((job.index, encoded));
             }
             drop(factory);
             if com.is_ok() {
@@ -633,8 +774,8 @@ mod media {
     }
 
     /// Opens a reader for this chunk, decodes and extracts the first frame with
-    /// full fallback across `DECODE_MODES` before queuing any job, and then
-    /// decodes the remaining timestamps in the chunk.
+    /// full fallback across available decode modes before queuing any job, and
+    /// then decodes the remaining timestamps in the chunk.
     unsafe fn decode_chunk_with_fallback(
         video: &Path,
         preferred: DecodeMode,
@@ -648,12 +789,12 @@ mod media {
             let Some((&first_time, rest)) = times_ms.split_first() else {
                 return Ok(Vec::new());
             };
-            let modes = modes_preferring(preferred);
+            let modes = decode_modes(preferred, dxva.is_some());
             let (reader, mode, first_frame, first_pixels) =
                 open_and_decode_first(video, &modes, dxva, decoder_threads, first_time)?;
 
             let mut same = Vec::with_capacity(times_ms.len());
-            let first_target = i64::try_from(first_time).unwrap_or(i64::MAX / 10_000) * 10_000;
+            let first_target = ms_to_hns(first_time);
             let mut key_interval = KEY_FRAME_INTERVAL_HNS.max(first_target - first_frame.first);
             let mut last = (first_frame.on_screen && !first_frame.end).then_some(Shown {
                 start: first_frame.start,
@@ -666,7 +807,7 @@ mod media {
 
             for (rest_i, &time) in rest.iter().enumerate() {
                 let index = offset + 1 + rest_i;
-                let target = i64::try_from(time).unwrap_or(i64::MAX / 10_000) * 10_000;
+                let target = ms_to_hns(time);
                 // The frame already returned is still on screen: same pixels.
                 if let Some(shown) = last.as_ref().filter(|s| (s.start..s.until).contains(&target)) {
                     same.push(Some(shown.png));
@@ -958,23 +1099,21 @@ mod media {
                     &mut buf_start,
                     &mut buf_len,
                 )?;
-                let extracted = (|| {
-                    let (pitch_u, avail) = validate_2d_lock(scanline, buf_start, buf_len, pitch)?;
-                    let raw = std::slice::from_raw_parts(scanline, avail);
-                    extract_nv12_planes(raw, pitch_u, layout)
-                })();
-                let unlock = planar2.Unlock2D();
-                return extracted.and_then(|frame| unlock.map(|()| frame));
+                let lock = Buffer2D2LockGuard::new(&planar2);
+                let (pitch_u, avail) = validate_2d_lock(scanline, buf_start, buf_len, pitch)?;
+                let raw = std::slice::from_raw_parts(scanline, avail);
+                let frame = extract_nv12_planes(raw, pitch_u, layout)?;
+                lock.unlock()?;
+                return Ok(frame);
             }
             let (mut start, mut length) = (std::ptr::null_mut(), 0u32);
             buffer.Lock(&mut start, None, Some(&mut length))?;
-            let extracted = (|| {
-                let pitch_u = validate_linear_lock(start, layout.stride)?;
-                let raw = std::slice::from_raw_parts(start, length as usize);
-                extract_nv12_planes(raw, pitch_u, layout)
-            })();
-            let unlock = buffer.Unlock();
-            extracted.and_then(|frame| unlock.map(|()| frame))
+            let lock = MediaBufferLockGuard::new(&buffer);
+            let pitch_u = validate_linear_lock(start, layout.stride)?;
+            let raw = std::slice::from_raw_parts(start, length as usize);
+            let frame = extract_nv12_planes(raw, pitch_u, layout)?;
+            lock.unlock()?;
+            Ok(frame)
         }
     }
 
@@ -1081,40 +1220,77 @@ mod media {
             if let Ok(planar) = buffer.cast::<IMF2DBuffer>() {
                 let (mut top, mut pitch) = (std::ptr::null_mut(), 0i32);
                 planar.Lock2D(&mut top, &mut pitch)?;
-                let copied = (|| {
-                    if top.is_null() || pitch == 0 || (pitch.unsigned_abs() as usize) < w * 4 {
-                        return Err(windows::core::Error::new(E_FAIL, "invalid BGRX 2D buffer"));
-                    }
-                    copy_rows(top, pitch as isize, &mut out);
-                    Ok(())
-                })();
-                let unlock = planar.Unlock2D();
-                copied.and(unlock)?;
+                let lock = Buffer2DLockGuard::new(&planar);
+                if top.is_null() || pitch == 0 || (pitch.unsigned_abs() as usize) < w * 4 {
+                    return Err(windows::core::Error::new(E_FAIL, "invalid BGRX 2D buffer"));
+                }
+                copy_rows(top, pitch as isize, &mut out);
+                lock.unlock()?;
             } else {
                 let (mut start, mut length) = (std::ptr::null_mut(), 0u32);
                 buffer.Lock(&mut start, None, Some(&mut length))?;
-                let copied = (|| {
-                    let span = stride.unsigned_abs() as usize;
-                    if start.is_null() || span < w * 4 || (length as usize) < span * h {
-                        return Err(windows::core::Error::new(E_FAIL, "video buffer smaller than its frame"));
-                    }
-                    let top = if stride < 0 { start.add(span * (h - 1)) } else { start };
-                    copy_rows(top, stride as isize, &mut out);
-                    Ok(())
-                })();
-                let unlock = buffer.Unlock();
-                copied.and(unlock)?;
+                let lock = MediaBufferLockGuard::new(&buffer);
+                let span = stride.unsigned_abs() as usize;
+                if start.is_null() || span < w * 4 || (length as usize) < span * h {
+                    return Err(windows::core::Error::new(E_FAIL, "video buffer smaller than its frame"));
+                }
+                let top = if stride < 0 { start.add(span * (h - 1)) } else { start };
+                copy_rows(top, stride as isize, &mut out);
+                lock.unlock()?;
             }
             Ok(out)
         }
     }
 
-    unsafe fn encode_frame_png(factory: &IWICImagingFactory, pixels: FramePixels) -> Result<Vec<u8>> {
+    #[repr(C)]
+    union VariantPayload {
+        flt_val: f32,
+        _align: u64,
+        _record: [*const std::ffi::c_void; 2],
+    }
+
+    /// Binary-compatible Win32 `VARIANT` carrying a `VT_R4` (`f32`) value,
+    /// avoiding an extra `Win32_System_Ole` dependency feature.
+    #[repr(C)]
+    struct VariantF32 {
+        vt: u16,
+        reserved: [u16; 3],
+        payload: VariantPayload,
+    }
+
+    /// Writes the WIC JPEG encoder `ImageQuality` property (`0.0..=1.0`) via
+    /// `IPropertyBag2::Write` (frozen COM vtable slot 4).
+    unsafe fn set_jpeg_quality(bag: &IPropertyBag2, quality: f32) -> Result<()> {
+        unsafe {
+            let mut name: Vec<u16> = "ImageQuality\0".encode_utf16().collect();
+            let prop = PROPBAG2 {
+                pstrName: PWSTR::from_raw(name.as_mut_ptr()),
+                ..Default::default()
+            };
+            let value = VariantF32 {
+                vt: VT_R4.0,
+                reserved: [0; 3],
+                payload: VariantPayload { flt_val: quality },
+            };
+            type WriteFn = unsafe extern "system" fn(
+                *mut std::ffi::c_void,
+                u32,
+                *const PROPBAG2,
+                *const VariantF32,
+            ) -> HRESULT;
+            let raw = bag.as_raw();
+            let vtable = *(raw as *const *const usize);
+            let write: WriteFn = std::mem::transmute(*vtable.add(4));
+            write(raw, 1, &prop, &value).ok()
+        }
+    }
+
+    unsafe fn encode_frame(factory: &IWICImagingFactory, pixels: FramePixels, format: FrameFormat) -> Result<Vec<u8>> {
         unsafe {
             match pixels {
                 FramePixels::Nv12(frame) => {
                     let bgr = nv12_to_bgr24(&frame);
-                    encode_bgr24_png(factory, frame.width, frame.height, &bgr)
+                    encode_bgr24(factory, frame.width, frame.height, &bgr, format, JPEG_IMAGE_QUALITY)
                 }
                 FramePixels::Bgrx { width, height, bytes } => {
                     // Drop the undefined fourth byte so both paths share the 24bpp BGR pipeline.
@@ -1122,13 +1298,20 @@ mod media {
                     for px in bytes.chunks_exact(4) {
                         bgr.extend_from_slice(&px[..3]);
                     }
-                    encode_bgr24_png(factory, width, height, &bgr)
+                    encode_bgr24(factory, width, height, &bgr, format, JPEG_IMAGE_QUALITY)
                 }
             }
         }
     }
 
-    unsafe fn encode_bgr24_png(factory: &IWICImagingFactory, width: u32, height: u32, bgr: &[u8]) -> Result<Vec<u8>> {
+    unsafe fn encode_bgr24(
+        factory: &IWICImagingFactory,
+        width: u32,
+        height: u32,
+        bgr: &[u8],
+        format: FrameFormat,
+        jpeg_quality: f32,
+    ) -> Result<Vec<u8>> {
         unsafe {
             let bitmap =
                 factory.CreateBitmapFromMemory(width, height, &GUID_WICPixelFormat24bppBGR, width * 3, bgr)?;
@@ -1146,15 +1329,24 @@ mod media {
             };
 
             let stream = CreateStreamOnHGlobal(HGLOBAL::default(), true)?;
-            let encoder = factory.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())?;
+            let container = match format {
+                FrameFormat::Png => &GUID_ContainerFormatPng,
+                FrameFormat::Jpeg => &GUID_ContainerFormatJpeg,
+            };
+            let encoder = factory.CreateEncoder(container, std::ptr::null())?;
             encoder.Initialize(&stream, WICBitmapEncoderNoCache)?;
             let (mut frame, mut options) = (None, None);
             encoder.CreateNewFrame(&mut frame, &mut options)?;
             let frame = frame.ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+            if format == FrameFormat::Jpeg {
+                if let Some(bag) = options.as_ref() {
+                    let _ = set_jpeg_quality(bag, jpeg_quality);
+                }
+            }
             frame.Initialize(options.as_ref())?;
             frame.SetSize(out_w, out_h)?;
-            let mut format = GUID_WICPixelFormat24bppBGR;
-            frame.SetPixelFormat(&mut format)?;
+            let mut pixel_format = GUID_WICPixelFormat24bppBGR;
+            frame.SetPixelFormat(&mut pixel_format)?;
             frame.WriteSource(&source, std::ptr::null())?;
             frame.Commit()?;
             encoder.Commit()?;
@@ -1162,11 +1354,11 @@ mod media {
             let mut size = 0u64;
             stream.Seek(0, STREAM_SEEK_END, Some(&mut size))?;
             stream.Seek(0, STREAM_SEEK_SET, None)?;
-            let mut png = vec![0u8; size as usize];
+            let mut encoded = vec![0u8; size as usize];
             let mut read = 0u32;
-            stream.Read(png.as_mut_ptr().cast(), size as u32, Some(&mut read)).ok()?;
-            png.truncate(read as usize);
-            Ok(png)
+            stream.Read(encoded.as_mut_ptr().cast(), size as u32, Some(&mut read)).ok()?;
+            encoded.truncate(read as usize);
+            Ok(encoded)
         }
     }
 
@@ -1396,7 +1588,7 @@ mod media {
                         eprintln!("HardwareNv12 DXGI GPU surface active: {is_dxgi}");
                     }
                     let pixels = extract_sample_pixels(&reader, &frame.sample, mode, dxva.as_ref()).unwrap();
-                    let png = encode_frame_png(&factory, pixels).unwrap();
+                    let png = encode_frame(&factory, pixels, FrameFormat::Png).unwrap();
                     assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
                     results.push((mode, png));
                 }
@@ -1411,6 +1603,157 @@ mod media {
                 let (_, reference) = &results[0];
                 for (mode, png) in &results[1..] {
                     assert_eq!(png, reference, "{mode:?} PNG bytes differ from {:?}", results[0].0);
+                }
+            }
+        }
+
+        #[test]
+        fn ms_to_hns_clamps_huge_timestamps_without_overflow() {
+            assert_eq!(ms_to_hns(0), 0);
+            assert_eq!(ms_to_hns(1_500), 15_000_000);
+            let max_safe_ms = (i64::MAX / 10_000) as u64;
+            let max_hns = (i64::MAX / 10_000) * 10_000;
+            assert_eq!(ms_to_hns(max_safe_ms), max_hns);
+            assert_eq!(ms_to_hns(max_safe_ms + 1), max_hns);
+            assert_eq!(ms_to_hns(i64::MAX as u64), max_hns);
+            assert_eq!(ms_to_hns(u64::MAX), max_hns);
+        }
+
+        #[test]
+        fn decode_modes_omits_hardware_when_dxva_unavailable_and_preserves_software_error() {
+            assert_eq!(
+                decode_modes(DecodeMode::HardwareNv12, true),
+                vec![DecodeMode::HardwareNv12, DecodeMode::SoftwareNv12, DecodeMode::SoftwareRgb32]
+            );
+            assert_eq!(
+                decode_modes(DecodeMode::SoftwareNv12, false),
+                vec![DecodeMode::SoftwareNv12, DecodeMode::SoftwareRgb32]
+            );
+            assert_eq!(
+                decode_modes(DecodeMode::HardwareNv12, false),
+                vec![DecodeMode::SoftwareNv12, DecodeMode::SoftwareRgb32]
+            );
+
+            // On a corrupt file with `dxva = None`, software modes fail with a
+            // real Media Foundation error — never "DXVA device unavailable".
+            struct TempFile(std::path::PathBuf);
+            impl Drop for TempFile {
+                fn drop(&mut self) {
+                    let _ = std::fs::remove_file(&self.0);
+                }
+            }
+            let corrupt = TempFile(
+                std::env::temp_dir().join(format!("recorder-mcp-corrupt-{}.mp4", std::process::id())),
+            );
+            std::fs::write(&corrupt.0, b"not a valid mp4 container").unwrap();
+
+            unsafe {
+                let com = CoInitializeEx(None, COINIT_MULTITHREADED);
+                MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap();
+                let modes = decode_modes(DecodeMode::SoftwareNv12, false);
+                let err = open_and_decode_first(&corrupt.0, &modes, None, Some(1), 0)
+                    .err()
+                    .expect("corrupt mp4 must fail");
+                let _ = MFShutdown();
+                if com.is_ok() {
+                    CoUninitialize();
+                }
+                assert!(
+                    !err.message().contains("DXVA device unavailable"),
+                    "real MF error was overwritten: {err}"
+                );
+            }
+        }
+
+        #[test]
+        fn jpeg_quality_property_is_applied_to_wic_encoder() {
+            // Verify Win32 VARIANT ABI layout matches target pointer width.
+            #[cfg(target_pointer_width = "64")]
+            assert_eq!(size_of::<VariantF32>(), 24);
+            #[cfg(target_pointer_width = "32")]
+            assert_eq!(size_of::<VariantF32>(), 16);
+            assert_eq!(align_of::<VariantF32>(), 8);
+
+            // Textured 256x256 BGR24 image with high-frequency detail so JPEG quality visibly changes size.
+            let (width, height) = (256u32, 256u32);
+            let mut bgr = Vec::with_capacity((width * height * 3) as usize);
+            for y in 0..height {
+                for x in 0..width {
+                    let b = ((x.wrapping_mul(37) ^ y.wrapping_mul(17)) & 0xFF) as u8;
+                    let g = ((x.wrapping_mul(13).wrapping_add(y.wrapping_mul(29))) & 0xFF) as u8;
+                    let r = ((x.wrapping_mul(7) ^ y.wrapping_mul(53)) & 0xFF) as u8;
+                    bgr.extend_from_slice(&[b, g, r]);
+                }
+            }
+
+            unsafe {
+                let com = CoInitializeEx(None, COINIT_MULTITHREADED);
+                let factory: IWICImagingFactory =
+                    CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).unwrap();
+
+                // Verify IPropertyBag2::Write returns Ok(()) directly.
+                let stream = CreateStreamOnHGlobal(HGLOBAL::default(), true).unwrap();
+                let encoder = factory.CreateEncoder(&GUID_ContainerFormatJpeg, std::ptr::null()).unwrap();
+                encoder.Initialize(&stream, WICBitmapEncoderNoCache).unwrap();
+                let (mut frame, mut options) = (None, None);
+                encoder.CreateNewFrame(&mut frame, &mut options).unwrap();
+                set_jpeg_quality(options.as_ref().expect("JPEG encoder provides IPropertyBag2"), JPEG_IMAGE_QUALITY)
+                    .expect("IPropertyBag2::Write ImageQuality must succeed");
+                drop(frame);
+                drop(options);
+                drop(encoder);
+                drop(stream);
+
+                let q_low = encode_bgr24(&factory, width, height, &bgr, FrameFormat::Jpeg, 0.15).unwrap();
+                let q_mid = encode_bgr24(&factory, width, height, &bgr, FrameFormat::Jpeg, JPEG_IMAGE_QUALITY).unwrap();
+                let q_high = encode_bgr24(&factory, width, height, &bgr, FrameFormat::Jpeg, 0.99).unwrap();
+                drop(factory);
+                if com.is_ok() {
+                    CoUninitialize();
+                }
+
+                for bytes in [&q_low, &q_mid, &q_high] {
+                    assert!(bytes.starts_with(&[0xFF, 0xD8, 0xFF]));
+                }
+                assert!(
+                    q_low.len() < q_mid.len() && q_mid.len() < q_high.len(),
+                    "expected q_low ({}) < q_mid ({}) < q_high ({})",
+                    q_low.len(),
+                    q_mid.len(),
+                    q_high.len()
+                );
+            }
+        }
+
+        #[test]
+        fn raii_media_buffer_lock_guard_unlocks_on_unwind() {
+            unsafe {
+                let com = CoInitializeEx(None, COINIT_MULTITHREADED);
+                MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap();
+                let buffer = MFCreate2DMediaBuffer(16, 16, MFVideoFormat_NV12.data1, false).unwrap();
+                let planar = buffer.cast::<IMF2DBuffer>().unwrap();
+                let (mut scanline, mut pitch) = (std::ptr::null_mut(), 0);
+
+                let mut ptr = std::ptr::null_mut();
+                buffer.Lock(&mut ptr, None, None).unwrap();
+                let guard = MediaBufferLockGuard::new(&buffer);
+                // Media Foundation forbids mixing Lock and Lock2D. Unlike a
+                // second Lock, this observes whether the first lock is still held.
+                assert!(planar.Lock2D(&mut scanline, &mut pitch).is_err());
+                let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    let _guard = guard;
+                    panic!("simulated panic while buffer is locked");
+                }));
+                assert!(unwound.is_err());
+
+                planar.Lock2D(&mut scanline, &mut pitch).unwrap();
+                planar.Unlock2D().unwrap();
+
+                drop(planar);
+                drop(buffer);
+                let _ = MFShutdown();
+                if com.is_ok() {
+                    CoUninitialize();
                 }
             }
         }

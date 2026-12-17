@@ -36,7 +36,7 @@ Use when inspecting Video Prompting recording folders directly on disk (without 
 ## Execution Steps
 
 1. Read metadata: duration, title/target, audio sources, screenshot list, transcript & events status, existing reviews.
-2. Plan the cheapest evidence: `get_transcript` pages, `get_events` pages, `get_screenshot`, then up to 8 `get_frames` per call around cues.
+2. Plan the cheapest evidence: `get_transcript` pages, `get_events` pages, `get_screenshot`, then up to 8 `get_frames` per call around cues (pass `format: "jpeg"` to reduce payload size; omit it for lossless PNG when detail matters).
 3. Correlate by media time: narration ↔ `events.json` clicks/keys ↔ frames ↔ screenshots. A static image with growing marks is a frozen-canvas explanation.
 4. Answer the user's question with timestamps (`mm:ss`) and the evidence used.
 5. If you reviewed the recording, call `save_review` with a 1–3 sentence summary and `key_moments` (`at_ms` + note).

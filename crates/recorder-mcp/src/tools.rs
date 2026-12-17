@@ -3,7 +3,7 @@
 use crate::RpcError;
 use crate::control::AppControl;
 use crate::control::{ControlRequest, ShareContent};
-use crate::frames::{extract_frames, plan_frames};
+use crate::frames::{FrameFormat, extract_frames_with_format, plan_frames};
 use recorder_library::{
     HitKind, InvalidRecordingId, KeyMoment, Library, LibraryError, NewReview, RecordingDetails, RecordingId,
     TranscriptSegment,
@@ -74,7 +74,7 @@ pub(crate) fn definitions() -> Value {
         tool("get_transcript", "Transcript segments overlapping [from_ms, to_ms). Needs the user's approval in the app for each call. Long ranges are cut; page with next_from_ms.", json!({"id": id, "from_ms": ms("Start, default 0"), "to_ms": ms("End (exclusive), default end of recording")}), &["id"]),
         tool("get_events", "Structured mouse clicks (button, x, y in source pixels) and pressed keys/shortcuts recorded during [from_ms, to_ms) on the pause-excluded media timeline (only recorded while input overlay is enabled; may omit intervals hidden for privacy). Needs the user's approval in the app for each call; page with next_from_ms.", json!({"id": id, "from_ms": ms("Start, default 0"), "to_ms": ms("End (exclusive), default end of recording")}), &["id"]),
         tool("get_screenshot", "One saved screenshot as a PNG image. Needs the user's approval in the app.", json!({"id": id, "number": {"type": "integer", "minimum": 1}}), &["id", "number"]),
-        tool("get_frames", "Up to 8 still frames evenly spread over [from_ms, to_ms) of the video, as PNG images (max 1280 px wide). Visual cues in frames: cyan/orange/violet rings = left/right/middle clicks, bottom chips = pressed keys/shortcuts, yellow line = cursor trail, static base + marks = frozen canvas. Needs the user's approval in the app.", json!({"id": id, "from_ms": ms("Start"), "to_ms": ms("End (exclusive)"), "count": {"type": "integer", "minimum": 1, "maximum": 8, "description": "Default 4"}}), &["id", "from_ms", "to_ms"]),
+        tool("get_frames", "Up to 8 still frames evenly spread over [from_ms, to_ms) of the video, as PNG (default) or JPEG images (max 1280 px wide). Pass format=\"jpeg\" for lighter/faster payloads (typically 5-10x smaller than PNG). Visual cues in frames: cyan/orange/violet rings = left/right/middle clicks, bottom chips = pressed keys/shortcuts, yellow line = cursor trail, static base + marks = frozen canvas. Needs the user's approval in the app.", json!({"id": id, "from_ms": ms("Start"), "to_ms": ms("End (exclusive)"), "count": {"type": "integer", "minimum": 1, "maximum": 8, "description": "Default 4"}, "format": {"type": "string", "enum": ["png", "jpeg"], "description": "Output image format: \"png\" (default, lossless) or \"jpeg\" (smaller/faster, ~5-10x lighter)"}}), &["id", "from_ms", "to_ms"]),
         tool("get_video", "A file link to the recording's video.mp4 (never inline; unavailable for audio-only recordings). Needs the user's approval in the app.", json!({"id": id}), &["id"]),
         tool("get_audio", "A file link to a recording's WAV audio track (narration.wav for microphone or system.wav for audio-only system capture; never inline). Needs the user's approval in the app.", json!({"id": id, "track": {"type": "string", "enum": ["microphone", "system"], "description": "Optional track to open; defaults to microphone (narration.wav) if present, else system (system.wav)"}}), &["id"]),
         tool("start_recording", "Ask the user, in the app, to start a new recording. Returns whether they accepted; capture never starts without their confirmation.", json!({"description": {"type": "string", "description": "What to record and why, shown to the user"}}), &["description"]),
@@ -151,7 +151,11 @@ fn text(text: impl Into<String>) -> Value {
 }
 
 fn png_image(png: &[u8]) -> Value {
-    json!({"type": "image", "data": base64(png), "mimeType": "image/png"})
+    encoded_image(png, FrameFormat::Png)
+}
+
+fn encoded_image(bytes: &[u8], format: FrameFormat) -> Value {
+    json!({"type": "image", "data": base64(bytes), "mimeType": format.mime_type()})
 }
 
 fn tool_error(message: &str) -> Value {
@@ -576,6 +580,12 @@ fn get_frames<C: AppControl>(cx: &Context<C>, args: &Value) -> Outcome {
         None | Some(Value::Null) => 4,
         Some(count) => count.as_u64().ok_or("`count` must be an integer from 1 to 8")?,
     };
+    let format = match args.get("format") {
+        None => FrameFormat::Png,
+        Some(Value::String(s)) if s == "png" => FrameFormat::Png,
+        Some(Value::String(s)) if s == "jpeg" => FrameFormat::Jpeg,
+        Some(_) => return Err("`format` must be \"png\" or \"jpeg\"".into()),
+    };
     let (_, details) = details(cx, id)?;
     if !details.has_video {
         return Err(if is_audio_only(&details) {
@@ -588,14 +598,14 @@ fn get_frames<C: AppControl>(cx: &Context<C>, args: &Value) -> Outcome {
     let times = plan_frames(from, to, count, duration)?;
     let scope = format!("{} frame(s) between {} and {}", times.len(), clock(from), clock(to));
     authorize(cx, &details, ShareContent::Frames, format!("{scope} of \"{}\"", details.metadata.title))?;
-    let pngs = extract_frames(&details.video, &times).map_err(|e| {
+    let frames = extract_frames_with_format(&details.video, &times, format).map_err(|e| {
         eprintln!("video-prompting-mcp: {e}");
         "the frames could not be extracted; details are in the server log".to_string()
     })?;
-    let mut content = Vec::with_capacity(pngs.len() * 2);
-    for (time, png) in times.iter().zip(&pngs) {
+    let mut content = Vec::with_capacity(frames.len() * 2);
+    for (time, bytes) in times.iter().zip(&frames) {
         content.push(text(format!("Frame at {} ({time} ms)", clock(*time))));
-        content.push(png_image(png));
+        content.push(encoded_image(bytes, format));
     }
     Ok(content_result(content))
 }

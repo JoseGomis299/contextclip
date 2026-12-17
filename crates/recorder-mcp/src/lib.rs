@@ -11,7 +11,7 @@ mod frames;
 mod tools;
 
 pub use control::{AppControl, ControlRequest, PIPE_NAME, PipeControl, ShareContent};
-pub use frames::{MAX_FRAME_WIDTH, MAX_FRAMES, extract_frames, plan_frames};
+pub use frames::{FrameFormat, MAX_FRAME_WIDTH, MAX_FRAMES, extract_frames, extract_frames_with_format, plan_frames};
 
 use serde_json::{Value, json};
 use std::cell::RefCell;
@@ -34,7 +34,7 @@ explicit user approval in the app on every call; request the smallest range that
 - Media time excludes pauses (e.g. 12 s recorded + 10 s paused + 3 s more = 00:15). Never convert timestamps to wall clock.\n\
 - Cheapest evidence order: read metadata first (note `media`: `\"video\"` or `\"audio\"`), then page `get_transcript` (microphone = user narration, application/system = recorded content) \
 and `get_events` (structured clicks & keystrokes on media time when available), then `get_screenshot` (user-selected regions at invocation time), \
-then `get_frames` (up to 8 PNGs around key cues); use `get_video` or `get_audio` (for audio-only or raw WAV tracks) only when transcript/frames cannot answer.\n\
+then `get_frames` (up to 8 PNGs or JPEGs around key cues; pass `format: \"jpeg\"` for lighter payloads); use `get_video` or `get_audio` (for audio-only or raw WAV tracks) only when transcript/frames cannot answer.\n\
 - Visual cues in frames: static base with growing marks = frozen-canvas explanation; fading yellow line = cursor trail; \
 expanding rings = clicks (cyan = left, orange = right, violet = middle); bottom-center dark chips = pressed keys and cyan-bordered shortcuts \
 (users can toggle capture off anytime with `Ctrl+Alt+K` or the toolbar for passwords, so missing chips/events do not mean no keys were pressed); \
@@ -271,7 +271,7 @@ fn prompts_get(params: &Value) -> Result<Value, RpcError> {
         "Review {target} following these steps:\n\
          1. Inspect metadata first (media type `video` or `audio`, duration, title, target, audio sources/files, screenshots, transcript status, events status, review count).\n\
          2. Request the cheapest approved evidence needed: page `get_transcript` and (for screen recordings when available) `get_events` to pinpoint exact spoken cues, clicks, and shortcuts on the pause-excluded media timeline.\n\
-         3. For video recordings, fetch relevant `get_screenshot` images and targeted `get_frames` (up to 8 PNGs per call) around key moments; use `get_video` or `get_audio` (for audio-only or raw WAV tracks) only if transcript/frames cannot answer. Never retry a declined approval.\n\
+         3. For video recordings, fetch relevant `get_screenshot` images and targeted `get_frames` (up to 8 PNG or JPEG frames per call; pass `format: \"jpeg\"` for lighter payloads) around key moments; use `get_video` or `get_audio` (for audio-only or raw WAV tracks) only if transcript/frames cannot answer. Never retry a declined approval.\n\
          4. Correlate narration, structured click/key events, screenshots, and on-frame cues (cyan=left click, orange=right, violet=middle, bottom keychips, frozen-canvas marks). Note that missing key events can mean the user toggled `Ctrl+Alt+K` off for privacy.\n\
          5. Answer clearly with `mm:ss` timestamps and inspected evidence, then call `save_review` once with a concise 1-3 sentence summary and `key_moments`."
     );
