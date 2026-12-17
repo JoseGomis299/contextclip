@@ -1,65 +1,90 @@
-//! Local WGC thumbnails only: no recorder, audio/video input device, or files.
+//! Multi-target local WGC live thumbnails: GPU-downscaled on an isolated
+//! worker D3D11/D2D1 device, viewport-culled, and strictly gated by
+//! `Admission` (no capture starts or returns pixels after Cancel, Start,
+//! close, timeout, or viewport revocation).
 
-use std::mem::{discriminant, size_of};
+use std::collections::{HashMap, HashSet};
+use std::mem::{ManuallyDrop, size_of};
 use std::sync::{
-    Arc,
+    Arc, Condvar, Mutex,
     atomic::{AtomicBool, AtomicU64, Ordering},
-    mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError},
+    mpsc::{self, Receiver, SyncSender, TryRecvError},
 };
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows::Foundation::{TimeSpan, TypedEventHandler};
 use windows::Graphics::{Capture::*, DirectX::{Direct3D11::IDirect3DDevice, DirectXPixelFormat}, SizeInt32};
-use windows::Win32::Foundation::{COLORREF, E_FAIL, HMODULE, HWND};
+use windows::Win32::Foundation::{E_FAIL, HMODULE, HWND};
 use windows::Win32::Graphics::{
-    Direct3D::D3D_DRIVER_TYPE_HARDWARE, Direct3D11::*, Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
-    Dxgi::{DXGI_ERROR_WAS_STILL_DRAWING, IDXGIDevice, Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC}}, Gdi::*,
+    Direct2D::{
+        Common::{D2D_RECT_F, D2D1_ALPHA_MODE_IGNORE, D2D1_PIXEL_FORMAT},
+        D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET,
+        D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+        D2D1_INTERPOLATION_MODE_LINEAR, D2D1CreateFactory, ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext,
+        ID2D1Factory1,
+    },
+    Direct3D::D3D_DRIVER_TYPE_HARDWARE,
+    Direct3D11::*,
+    Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
+    Dxgi::{
+        Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC},
+        DXGI_ERROR_WAS_STILL_DRAWING, IDXGIDevice, IDXGISurface,
+    },
+    Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO},
 };
 use windows::Win32::System::WinRT::{
     Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess},
-    Graphics::Capture::IGraphicsCaptureItemInterop, RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize,
+    Graphics::Capture::IGraphicsCaptureItemInterop,
+    RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize,
 };
-use windows::Win32::UI::Controls::DRAWITEMSTRUCT;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowDisplayAffinity, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    GetWindowDisplayAffinity, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
 };
-use windows::core::{Error, Interface, PCWSTR, Result, w};
+use windows::core::{Error, Interface, Result};
 
 use crate::sources::{Source, SourceKind};
 
-pub(super) const TICK_MS: u32 = 250;
+/// Target live-preview cadence (~30 FPS).
+pub(super) const TICK_MS: u32 = 33;
+/// Maximum simultaneous WGC capture streams (covers up to a 3x3 visible grid).
+pub(super) const MAX_VISIBLE_STREAMS: usize = 9;
+/// GPU downscale bounds for each card thumbnail (<= 360 KB per frame).
+const THUMB_MAX_W: i32 = 400;
+const THUMB_MAX_H: i32 = 226;
 
-#[derive(Clone, Copy)]
-enum Target {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Target {
     Display(isize),
     Window(isize, u32),
 }
 
 impl Target {
-    fn blocked(self) -> Option<Picture> {
-        // SAFETY: these are queries only. Invalid handles or a changed PID are not captured.
+    fn blocked(self) -> Option<PreviewStatus> {
+        // SAFETY: read-only Win32 queries; invalid handles or changed PIDs are never captured.
         unsafe {
             match self {
                 Self::Display(handle) => {
                     let mut monitor = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-                    (!GetMonitorInfoW(HMONITOR(handle as *mut _), &mut monitor).as_bool()).then_some(Picture::Unavailable)
+                    (!GetMonitorInfoW(HMONITOR(handle as *mut _), &mut monitor).as_bool())
+                        .then_some(PreviewStatus::Unavailable)
                 }
                 Self::Window(handle, pid) => {
                     let hwnd = HWND(handle as *mut _);
                     let mut actual_pid = 0;
                     if GetWindowThreadProcessId(hwnd, Some(&mut actual_pid)) == 0 || pid != actual_pid {
-                        return Some(Picture::Unavailable);
+                        return Some(PreviewStatus::Unavailable);
                     }
                     if IsIconic(hwnd).as_bool() {
-                        return Some(Picture::Minimized);
+                        return Some(PreviewStatus::Minimized);
                     }
                     let mut cloaked = 0u32;
                     let mut affinity = 0u32;
                     let hidden = !IsWindowVisible(hwnd).as_bool()
-                        || (DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&mut cloaked as *mut u32).cast(), 4).is_ok() && cloaked != 0)
+                        || (DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&mut cloaked as *mut u32).cast(), 4).is_ok()
+                            && cloaked != 0)
                         || (GetWindowDisplayAffinity(hwnd, &mut affinity).is_ok() && affinity != 0);
-                    hidden.then_some(Picture::Unavailable)
+                    hidden.then_some(PreviewStatus::Unavailable)
                 }
             }
         }
@@ -67,7 +92,7 @@ impl Target {
 
     fn item(self) -> Result<GraphicsCaptureItem> {
         let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
-        // SAFETY: WGC validates the handle and enforces the OS capture policy.
+        // SAFETY: WGC validates the handle and enforces OS capture policy.
         unsafe {
             match self {
                 Self::Display(handle) => interop.CreateForMonitor(HMONITOR(handle as *mut _)),
@@ -77,243 +102,383 @@ impl Target {
     }
 }
 
-struct Thumbnail {
-    width: i32,
-    height: i32,
-    bgra: Vec<u8>,
+#[derive(Clone, Debug)]
+pub(super) struct Thumbnail {
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) bgra: Vec<u8>,
 }
 
-enum Picture {
-    NoSelection,
-    AudioOnly,
-    Unavailable,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PreviewStatus {
+    Pending,
     Minimized,
-    Image(Thumbnail),
+    Unavailable,
+    AudioOnly,
 }
 
-impl Picture {
-    fn label(&self) -> PCWSTR {
-        match self {
-            Self::NoSelection => w!("Select a display or window to preview"),
-            Self::AudioOnly => w!("No preview for audio-only recording"),
-            Self::Unavailable => w!("Preview unavailable"),
-            Self::Minimized => w!("Preview unavailable: window is minimized"),
-            Self::Image(_) => w!("Live source thumbnail"),
-        }
-    }
+#[derive(Clone, Debug)]
+pub(super) enum CardPreview {
+    Status(PreviewStatus),
+    Image { frame: Thumbnail, generation: u64 },
 }
 
-type Job = (u64, Option<Target>);
+#[derive(Clone, Debug)]
+struct ViewportBatch {
+    revision: u64,
+    targets: Vec<(usize, Target)>,
+}
 
-/// Which preview job may still bind a capture or return pixels. Shared with the
-/// worker, which checks it at every WGC boundary; the UI never waits for it.
+enum WorkerEvent {
+    Status { revision: u64, source_index: usize, status: PreviewStatus },
+    Frame { revision: u64, source_index: usize, frame: Thumbnail },
+}
+
+/// Shared admission gate between the UI thread and the WGC preview worker.
+/// Checked before and after every WinRT boundary; the UI never joins the worker.
 pub(super) struct Admission {
     revision: AtomicU64,
     closed: AtomicBool,
     deadline: Instant,
+    wake: (Mutex<Option<ViewportBatch>>, Condvar),
 }
 
 impl Admission {
+    fn new(deadline: Instant) -> Self {
+        Self {
+            revision: AtomicU64::new(0),
+            closed: AtomicBool::new(false),
+            deadline,
+            wake: (Mutex::new(None), Condvar::new()),
+        }
+    }
+
+    fn is_open(&self) -> bool {
+        !self.closed.load(Ordering::SeqCst) && Instant::now() < self.deadline
+    }
+
     fn admits(&self, revision: u64) -> bool {
-        !self.closed.load(Ordering::SeqCst)
-            && self.revision.load(Ordering::SeqCst) == revision
-            && Instant::now() < self.deadline
+        self.is_open() && self.revision.load(Ordering::SeqCst) == revision
+    }
+
+    fn publish_viewport(&self, batch: ViewportBatch) {
+        if let Ok(mut slot) = self.wake.0.lock() {
+            *slot = Some(batch);
+        }
+        self.wake.1.notify_all();
+    }
+
+    fn revoke(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        self.wake.1.notify_all();
     }
 }
 
-pub(super) struct Preview {
-    job: Job,
-    picture: Picture,
+/// UI-thread handle to the background multi-stream WGC preview pool.
+pub(super) struct PreviewPool {
+    revision: u64,
+    active_signature: Vec<(usize, Target)>,
+    cards: HashMap<usize, CardPreview>,
+    next_generation: u64,
     admission: Arc<Admission>,
-    requests: Option<SyncSender<Job>>,
-    results: Receiver<Option<Picture>>,
-    // One job may be in flight, with one result slot. No backlog of frames or selections.
-    in_flight: Option<u64>,
-    sent: Option<u64>,
+    events: Receiver<WorkerEvent>,
 }
 
-impl Preview {
-    /// No job is admitted at or after the picker's `deadline`.
+impl PreviewPool {
+    /// Spawns the isolated preview worker. No job is admitted at or after `deadline`.
     pub(super) fn new(deadline: Instant) -> Self {
         Self::spawn(deadline, work)
     }
 
     fn spawn<W>(deadline: Instant, worker: W) -> Self
     where
-        W: FnOnce(Receiver<Job>, SyncSender<Option<Picture>>, Arc<Admission>) + Send + 'static,
+        W: FnOnce(Arc<Admission>, SyncSender<WorkerEvent>) + Send + 'static,
     {
-        let (requests, jobs) = mpsc::sync_channel(0);
-        let (pictures, results) = mpsc::sync_channel(1);
-        let admission = Arc::new(Admission { revision: AtomicU64::new(0), closed: AtomicBool::new(false), deadline });
+        let (tx, events) = mpsc::sync_channel(48);
+        let admission = Arc::new(Admission::new(deadline));
         let shared = Arc::clone(&admission);
-        let started = thread::Builder::new().name("setup-preview".into()).spawn(move || worker(jobs, pictures, shared));
+        let _ = thread::Builder::new()
+            .name("setup-preview".into())
+            .spawn(move || worker(shared, tx));
         Self {
-            job: (0, None), picture: Picture::NoSelection, admission, requests: started.ok().map(|_| requests),
-            results, in_flight: None, sent: None,
+            revision: 0,
+            active_signature: Vec::new(),
+            cards: HashMap::new(),
+            next_generation: 1,
+            admission,
+            events,
         }
     }
 
-    /// Permanently withdraws admission (Cancel, Start, close, timeout) without
-    /// waiting for the worker.
+    /// Permanently revokes admission (Cancel, Start, close, timeout) without
+    /// waiting for the worker thread.
     pub(super) fn revoke(&self) {
-        self.admission.closed.store(true, Ordering::SeqCst);
+        self.admission.revoke();
     }
 
-    pub(super) fn select(&mut self, source: Option<&Source>, picker_excluded: bool) -> PCWSTR {
-        let (target, picture) = match source.map(|source| (source.handle, &source.kind)) {
-            Some((handle, SourceKind::Monitor { .. })) if picker_excluded => (Some(Target::Display(handle)), Picture::Unavailable),
-            Some((handle, SourceKind::Window { process_id, .. })) => (Some(Target::Window(handle, *process_id)), Picture::Unavailable),
-            Some((_, SourceKind::AudioOnly { .. })) => (None, Picture::AudioOnly),
-            Some(_) => (None, Picture::Unavailable),
-            None => (None, Picture::NoSelection),
-        };
-        self.job = (self.job.0 + 1, target);
-        self.admission.revision.store(self.job.0, Ordering::SeqCst);
-        self.picture = picture;
-        self.picture.label()
-    }
-
-    pub(super) fn tick(&mut self) -> Option<PCWSTR> {
-        if self.admission.closed.load(Ordering::SeqCst) || Instant::now() >= self.admission.deadline {
-            // Closing the channel ends the worker and its stream; nothing waits for it.
-            self.requests = None;
-            return None;
+    /// Updates which visible source indices should stream live previews.
+    /// No-op if the visible target set is unchanged.
+    pub(super) fn set_visible(&mut self, sources: &[Source], visible_indices: &[usize], picker_excluded: bool) {
+        if !self.admission.is_open() {
+            return;
         }
-        let requests = self.requests.as_ref()?;
-        let mut changed = None;
-        if let Some(version) = self.in_flight {
-            match self.results.try_recv() {
-                Ok(result) => {
-                    self.in_flight = None;
-                    if version == self.job.0 && let Some(picture) = result {
-                        // Avoid repainting a static placeholder at the capture cadence.
-                        if discriminant(&self.picture) != discriminant(&picture) || matches!(picture, Picture::Image(_)) {
-                            self.picture = picture;
-                            changed = Some(self.picture.label());
-                        }
+        let mut next_targets = Vec::with_capacity(visible_indices.len().min(MAX_VISIBLE_STREAMS));
+        for &index in visible_indices {
+            let Some(source) = sources.get(index) else { continue };
+            match &source.kind {
+                SourceKind::Monitor { .. } if picker_excluded => {
+                    if next_targets.len() < MAX_VISIBLE_STREAMS {
+                        next_targets.push((index, Target::Display(source.handle)));
                     }
+                    self.cards.entry(index).or_insert(CardPreview::Status(PreviewStatus::Pending));
                 }
-                Err(TryRecvError::Empty) => return None,
-                Err(TryRecvError::Disconnected) => {
-                    self.requests = None;
-                    if self.job.1.is_some() {
-                        self.picture = Picture::Unavailable;
-                        return Some(self.picture.label());
+                SourceKind::Monitor { .. } => {
+                    // Never feed an unexcluded picker back into its own display preview.
+                    self.cards.insert(index, CardPreview::Status(PreviewStatus::Unavailable));
+                }
+                SourceKind::Window { process_id, .. } => {
+                    if next_targets.len() < MAX_VISIBLE_STREAMS {
+                        next_targets.push((index, Target::Window(source.handle, *process_id)));
                     }
-                    return None;
+                    self.cards.entry(index).or_insert(CardPreview::Status(PreviewStatus::Pending));
+                }
+                SourceKind::AudioOnly { .. } => {
+                    self.cards.insert(index, CardPreview::Status(PreviewStatus::AudioOnly));
                 }
             }
         }
-        if self.job.1.is_some() || self.sent.is_some_and(|version| version != self.job.0) {
-            match requests.try_send(self.job) {
-                Ok(()) => {
-                    self.in_flight = Some(self.job.0);
-                    self.sent = Some(self.job.0);
+        if next_targets == self.active_signature {
+            return;
+        }
+        let visible_set: HashSet<usize> = visible_indices.iter().copied().collect();
+        self.cards.retain(|idx, _| visible_set.contains(idx));
+        self.active_signature = next_targets.clone();
+        self.revision += 1;
+        self.admission.revision.store(self.revision, Ordering::SeqCst);
+        self.admission.publish_viewport(ViewportBatch {
+            revision: self.revision,
+            targets: next_targets,
+        });
+    }
+
+    /// Drains newly arrived GPU-downscaled thumbnails or status transitions.
+    /// Returns `true` when at least one card changed and the UI should repaint.
+    pub(super) fn poll_updates(&mut self) -> bool {
+        if !self.admission.is_open() {
+            return false;
+        }
+        let mut changed = false;
+        loop {
+            match self.events.try_recv() {
+                Ok(WorkerEvent::Frame { revision, source_index, frame }) => {
+                    if revision != self.revision {
+                        continue;
+                    }
+                    let generation = self.next_generation;
+                    self.next_generation += 1;
+                    self.cards.insert(source_index, CardPreview::Image { frame, generation });
+                    changed = true;
                 }
-                Err(TrySendError::Full(_)) => {}
-                Err(TrySendError::Disconnected(_)) => self.requests = None,
+                Ok(WorkerEvent::Status { revision, source_index, status }) => {
+                    if revision != self.revision {
+                        continue;
+                    }
+                    let same = matches!(
+                        self.cards.get(&source_index),
+                        Some(CardPreview::Status(existing)) if *existing == status
+                    );
+                    if !same {
+                        self.cards.insert(source_index, CardPreview::Status(status));
+                        changed = true;
+                    }
+                }
+                Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
             }
         }
         changed
     }
 
-    pub(super) fn draw(&self, item: &DRAWITEMSTRUCT) {
-        let rect = item.rcItem;
-        // SAFETY: the HDC and item are provided by WM_DRAWITEM. GDI only reads the thumbnail slice.
-        unsafe {
-            FillRect(item.hDC, &rect, GetSysColorBrush(COLOR_WINDOW));
-            if let Picture::Image(frame) = &self.picture {
-                let (width, height) = fit(frame.width, frame.height, rect.right - rect.left, rect.bottom - rect.top);
-                let x = rect.left + (rect.right - rect.left - width) / 2;
-                let y = rect.top + (rect.bottom - rect.top - height) / 2;
-                let info = BITMAPINFO { bmiHeader: BITMAPINFOHEADER {
-                    biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: frame.width, biHeight: -frame.height,
-                    biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default()
-                }, ..Default::default() };
-                StretchDIBits(item.hDC, x, y, width, height, 0, 0, frame.width, frame.height,
-                    Some(frame.bgra.as_ptr().cast()), &info, DIB_RGB_COLORS, SRCCOPY);
-            } else {
-                let mut text = [0; 96];
-                let len = GetWindowTextW(item.hwndItem, &mut text) as usize;
-                let background = SetBkMode(item.hDC, TRANSPARENT);
-                let foreground = SetTextColor(item.hDC, COLORREF(GetSysColor(COLOR_WINDOWTEXT)));
-                let mut text_rect = rect;
-                DrawTextW(item.hDC, &mut text[..len], &mut text_rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-                SetTextColor(item.hDC, foreground);
-                let _ = SetBkMode(item.hDC, BACKGROUND_MODE(background as u32));
-            }
-        }
+    pub(super) fn card(&self, source_index: usize) -> Option<&CardPreview> {
+        self.cards.get(&source_index)
     }
 }
 
-impl Drop for Preview {
-    /// WM_DESTROY backstop: revoke, then drop the request channel. The worker is never joined.
+impl Drop for PreviewPool {
+    /// WM_DESTROY backstop: revoke admission without joining the worker thread.
     fn drop(&mut self) {
         self.revoke();
     }
 }
 
-fn fit(width: i32, height: i32, max_width: i32, max_height: i32) -> (i32, i32) {
-    if max_width * height <= max_height * width {
-        (max_width, (max_width * height / width).max(1))
+pub(super) fn fit(width: i32, height: i32, max_width: i32, max_height: i32) -> (i32, i32) {
+    if width <= 0 || height <= 0 || max_width <= 0 || max_height <= 0 {
+        return (1, 1);
+    }
+    if i64::from(max_width) * i64::from(height) <= i64::from(max_height) * i64::from(width) {
+        (max_width, ((i64::from(max_width) * i64::from(height)) / i64::from(width)).max(1) as i32)
     } else {
-        ((max_height * width / height).max(1), max_height)
+        (((i64::from(max_height) * i64::from(width)) / i64::from(height)).max(1) as i32, max_height)
     }
 }
 
-fn work(jobs: Receiver<Job>, pictures: SyncSender<Option<Picture>>, admission: Arc<Admission>) {
+fn work(admission: Arc<Admission>, events: SyncSender<WorkerEvent>) {
     struct Apartment;
     impl Drop for Apartment {
         fn drop(&mut self) {
-            // SAFETY: paired with the successful RoInitialize on this thread.
+            // SAFETY: paired with the successful RoInitialize on this worker thread.
             unsafe { RoUninitialize() };
         }
     }
-    // SAFETY: this dedicated thread has not entered an apartment.
+    // SAFETY: dedicated worker thread entering MTA for WinRT WGC.
     if unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_err() {
         return;
     }
     let _apartment = Apartment;
-    // Dropped (streams first, then the device) before the apartment.
     let mut capture = Wgc { device: None };
-    serve(&mut capture, &admission, jobs, pictures);
+    serve(&mut capture, &admission, events, Duration::from_millis(u64::from(TICK_MS)));
 }
 
-/// The capture boundary used by the worker: WGC in the app, a fake in tests.
+/// Capture boundary used by the worker: WGC in production, fake in unit tests.
 trait Capture {
     type Item;
     type Stream;
-    /// HWND, PID, visibility, cloak and display-affinity checks.
-    fn blocked(&mut self, target: Target) -> Option<Picture>;
+
+    fn blocked(&mut self, target: Target) -> Option<PreviewStatus>;
     fn item(&mut self, target: Target) -> Result<Self::Item>;
-    /// Builds a stopped session; dropping the stream closes it.
     fn prepare(&mut self, item: Self::Item) -> Result<Self::Stream>;
     fn start(&mut self, stream: &mut Self::Stream) -> Result<()>;
     fn poll(&mut self, stream: &mut Self::Stream) -> Result<Poll>;
 }
 
-fn serve<C: Capture>(capture: &mut C, admission: &Admission, jobs: Receiver<Job>, pictures: SyncSender<Option<Picture>>) {
-    let mut version = None;
-    let mut stream = None;
-    for (revision, target) in jobs {
-        let picture = match target {
-            None => {
-                stream = None;
-                version = None;
-                None
+struct ActiveEntry<S> {
+    target: Target,
+    stream: Option<S>,
+    failed: bool,
+    last_status: Option<PreviewStatus>,
+}
+
+fn serve<C: Capture>(
+    capture: &mut C,
+    admission: &Admission,
+    events: SyncSender<WorkerEvent>,
+    tick: Duration,
+) {
+    let mut current_revision: u64 = 0;
+    let mut active_order: Vec<(usize, Target)> = Vec::new();
+    let mut entries: HashMap<usize, ActiveEntry<C::Stream>> = HashMap::new();
+
+    while admission.is_open() {
+        // Pull any newer viewport request without blocking.
+        let latest = admission
+            .wake
+            .0
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+
+        if let Some(batch) = latest {
+            current_revision = batch.revision;
+            active_order = batch.targets;
+            let keep: HashSet<(usize, Target)> = active_order.iter().copied().collect();
+            // Drop any stream no longer visible in the viewport immediately.
+            entries.retain(|&idx, entry| keep.contains(&(idx, entry.target)));
+            for &(idx, target) in &active_order {
+                entries.entry(idx).or_insert_with(|| ActiveEntry {
+                    target,
+                    stream: None,
+                    failed: false,
+                    last_status: None,
+                });
             }
-            Some(target) => Gate { admission, revision, target }.step(capture, &mut version, &mut stream),
-        };
-        if pictures.try_send(picture).is_err() {
-            break; // the dialog was destroyed
+        }
+
+        if !admission.is_open() {
+            break;
+        }
+
+        // Poll every currently visible target under strict admission checks.
+        if current_revision != 0 && admission.admits(current_revision) {
+            let mut disconnected = false;
+            for &(source_index, target) in &active_order {
+                if !admission.admits(current_revision) {
+                    break;
+                }
+                let Some(entry) = entries.get_mut(&source_index) else { continue };
+                let gate = Gate { admission, revision: current_revision, target };
+                match gate.step(capture, entry) {
+                    StepOutcome::Revoked => break,
+                    StepOutcome::NoChange => {}
+                    StepOutcome::Status(status) => {
+                        if entry.last_status != Some(status) {
+                            entry.last_status = Some(status);
+                            if matches!(
+                                events.try_send(WorkerEvent::Status {
+                                    revision: current_revision,
+                                    source_index,
+                                    status,
+                                }),
+                                Err(mpsc::TrySendError::Disconnected(_))
+                            ) {
+                                disconnected = true;
+                                break;
+                            }
+                        }
+                    }
+                    StepOutcome::Frame(frame) => {
+                        entry.last_status = None;
+                        if matches!(
+                            events.try_send(WorkerEvent::Frame {
+                                revision: current_revision,
+                                source_index,
+                                frame,
+                            }),
+                            Err(mpsc::TrySendError::Disconnected(_))
+                        ) {
+                            disconnected = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if disconnected {
+                break;
+            }
+        }
+
+        if !admission.is_open() {
+            break;
+        }
+
+        // Wait up to `tick`, waking immediately on revoke or a newer viewport batch.
+        if let Ok(guard) = admission.wake.0.lock() {
+            if guard.is_none() && admission.is_open() {
+                let wait = admission
+                    .deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(tick);
+                if wait.is_zero() {
+                    break;
+                }
+                let _ = admission.wake.1.wait_timeout(guard, wait);
+            }
         }
     }
+
+    // Explicitly drop every capture stream before exiting the MTA thread.
+    entries.clear();
+}
+
+enum StepOutcome {
+    Revoked,
+    NoChange,
+    Status(PreviewStatus),
+    Frame(Thumbnail),
 }
 
 enum Bind<S> {
     Bound(S),
     Failed,
-    Refused(Option<Picture>),
+    Refused(Option<PreviewStatus>),
 }
 
 struct Gate<'a> {
@@ -323,53 +488,57 @@ struct Gate<'a> {
 }
 
 impl Gate<'_> {
-    /// Binds on a new revision (once; a failed bind is not retried), then samples.
-    fn step<C: Capture>(&self, capture: &mut C, version: &mut Option<u64>, stream: &mut Option<C::Stream>) -> Option<Picture> {
+    fn step<C: Capture>(&self, capture: &mut C, entry: &mut ActiveEntry<C::Stream>) -> StepOutcome {
         if let Some(refused) = self.refuse(capture) {
-            *stream = None;
-            *version = None;
-            return refused;
+            entry.stream = None;
+            return match refused {
+                None => StepOutcome::Revoked,
+                Some(status) => StepOutcome::Status(status),
+            };
         }
-        if *version != Some(self.revision) {
-            drop(stream.take());
-            *version = Some(self.revision);
+        if entry.stream.is_none() {
+            if entry.failed {
+                return StepOutcome::NoChange;
+            }
             match self.bind(capture) {
-                Bind::Bound(bound) => *stream = Some(bound),
-                Bind::Failed => {}
-                Bind::Refused(refused) => {
-                    *version = None;
-                    return refused;
+                Bind::Bound(stream) => entry.stream = Some(stream),
+                Bind::Failed => {
+                    entry.failed = true;
+                    return StepOutcome::Status(PreviewStatus::Unavailable);
                 }
+                Bind::Refused(None) => return StepOutcome::Revoked,
+                Bind::Refused(Some(status)) => return StepOutcome::Status(status),
             }
         }
-        match stream.as_mut().map(|stream| capture.poll(stream)) {
-            Some(Ok(Poll::Static)) => None,
-            // Revalidate after sampling: a revoked or changed target never shows pixels.
+        match entry.stream.as_mut().map(|s| capture.poll(s)) {
+            Some(Ok(Poll::Static)) => StepOutcome::NoChange,
             Some(Ok(Poll::Image(frame))) => match self.refuse(capture) {
-                None => Some(Picture::Image(frame)),
-                Some(refused) => {
-                    *stream = None;
-                    *version = None;
-                    refused
+                None => StepOutcome::Frame(frame),
+                Some(None) => {
+                    entry.stream = None;
+                    StepOutcome::Revoked
+                }
+                Some(Some(status)) => {
+                    entry.stream = None;
+                    StepOutcome::Status(status)
                 }
             },
             Some(Ok(Poll::Resized)) => {
-                // Reopen for the new size on the next tick, never show old pixels.
-                *stream = None;
-                *version = None;
-                Some(Picture::Unavailable)
+                // Reopen at the new size on the next tick; never show stale pixels.
+                entry.stream = None;
+                StepOutcome::NoChange
             }
             _ => {
-                *stream = None;
-                Some(Picture::Unavailable)
+                entry.stream = None;
+                entry.failed = true;
+                StepOutcome::Status(PreviewStatus::Unavailable)
             }
         }
     }
 
-    /// `Some(None)` once Cancel, Start, close, the deadline or a newer selection
-    /// revoked this job; `Some(placeholder)` if the HWND, PID, visibility, cloak
-    /// or display affinity no longer qualify.
-    fn refuse<C: Capture>(&self, capture: &mut C) -> Option<Option<Picture>> {
+    /// `Some(None)` once Cancel, Start, close, deadline, or a newer revision revoked
+    /// this batch; `Some(Some(status))` if HWND/PID/visibility/cloak/affinity blocked it.
+    fn refuse<C: Capture>(&self, capture: &mut C) -> Option<Option<PreviewStatus>> {
         let blocked = capture.blocked(self.target);
         if !self.admission.admits(self.revision) {
             return Some(None);
@@ -377,15 +546,18 @@ impl Gate<'_> {
         blocked.map(Some)
     }
 
-    /// Called right after `refuse` passed. A WinRT call that was already admitted
-    /// cannot be preempted, so each is rechecked as soon as it returns and its
-    /// result is closed (dropped) before the next call if refused.
+    /// Rechecks admission after every non-preemptible WinRT boundary call and
+    /// drops intermediate objects immediately if refused.
     fn bind<C: Capture>(&self, capture: &mut C) -> Bind<C::Stream> {
-        let Ok(item) = capture.item(self.target) else { return Bind::Failed };
+        let Ok(item) = capture.item(self.target) else {
+            return Bind::Failed;
+        };
         if let Some(refused) = self.refuse(capture) {
             return Bind::Refused(refused);
         }
-        let Ok(mut stream) = capture.prepare(item) else { return Bind::Failed };
+        let Ok(mut stream) = capture.prepare(item) else {
+            return Bind::Failed;
+        };
         if let Some(refused) = self.refuse(capture) {
             return Bind::Refused(refused);
         }
@@ -407,7 +579,7 @@ impl Capture for Wgc {
     type Item = GraphicsCaptureItem;
     type Stream = Stream;
 
-    fn blocked(&mut self, target: Target) -> Option<Picture> {
+    fn blocked(&mut self, target: Target) -> Option<PreviewStatus> {
         target.blocked()
     }
 
@@ -438,20 +610,42 @@ struct Device {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     winrt: IDirect3DDevice,
+    _d2d_factory: ID2D1Factory1,
+    _d2d_device: ID2D1Device,
+    d2d_context: ID2D1DeviceContext,
 }
 
 impl Device {
     fn new() -> Result<Self> {
         let (mut device, mut context) = (None, None);
-        // SAFETY: all output pointers are writable locals; this context is worker-owned.
+        // SAFETY: worker-owned D3D11 + Direct2D device for GPU-filtered thumbnail downscaling.
         unsafe {
-            D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                None, D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut context))?;
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )?;
             let device = device.ok_or(E_FAIL)?;
             let context = context.ok_or(E_FAIL)?;
             let dxgi: IDXGIDevice = device.cast()?;
             let winrt = CreateDirect3D11DeviceFromDXGIDevice(&dxgi)?.cast()?;
-            Ok(Self { device, context, winrt })
+            let d2d_factory: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let d2d_device = d2d_factory.CreateDevice(&dxgi)?;
+            let d2d_context = d2d_device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
+            Ok(Self {
+                device,
+                context,
+                winrt,
+                _d2d_factory: d2d_factory,
+                _d2d_device: d2d_device,
+                d2d_context,
+            })
         }
     }
 }
@@ -462,7 +656,11 @@ struct Stream {
     closed_token: Option<i64>,
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
+    scaled_rt: ID3D11Texture2D,
+    scaled_bitmap: ID2D1Bitmap1,
     staging: ID3D11Texture2D,
+    thumb_width: i32,
+    thumb_height: i32,
     size: SizeInt32,
     pending_readback: bool,
 }
@@ -476,21 +674,68 @@ enum Poll {
 impl Stream {
     fn new(device: &Device, item: GraphicsCaptureItem) -> Result<Self> {
         let size = item.Size()?;
-        // Bound both GPU readback and sampling (one staging texture and one pool slot).
-        if size.Width <= 0 || size.Height <= 0 || i64::from(size.Width) * i64::from(size.Height) > 16_777_216 {
+        if size.Width <= 0 || size.Height <= 0 || i64::from(size.Width) * i64::from(size.Height) > 33_554_432 {
             return Err(E_FAIL.into());
         }
-        let desc = D3D11_TEXTURE2D_DESC {
-            Width: size.Width as u32, Height: size.Height as u32, MipLevels: 1, ArraySize: 1,
-            Format: DXGI_FORMAT_B8G8R8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Usage: D3D11_USAGE_STAGING, CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+        let (thumb_width, thumb_height) = fit(
+            size.Width,
+            size.Height,
+            size.Width.min(THUMB_MAX_W),
+            size.Height.min(THUMB_MAX_H),
+        );
+
+        let rt_desc = D3D11_TEXTURE2D_DESC {
+            Width: thumb_width as u32,
+            Height: thumb_height as u32,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
             ..Default::default()
         };
-        let mut staging = None;
-        // SAFETY: the descriptor is initialized and the out pointer is a writable local.
-        unsafe { device.device.CreateTexture2D(&desc, None, Some(&mut staging))? };
-        let staging = staging.ok_or(E_FAIL)?;
-        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&device.winrt, DirectXPixelFormat::B8G8R8A8UIntNormalized, 1, size)?;
+        let staging_desc = D3D11_TEXTURE2D_DESC {
+            Width: thumb_width as u32,
+            Height: thumb_height as u32,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_STAGING,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            ..Default::default()
+        };
+
+        let (scaled_rt, scaled_bitmap, staging) = unsafe {
+            let mut rt = None;
+            device.device.CreateTexture2D(&rt_desc, None, Some(&mut rt))?;
+            let rt = rt.ok_or(E_FAIL)?;
+            let rt_surface: IDXGISurface = rt.cast()?;
+            let target_props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_IGNORE,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                colorContext: ManuallyDrop::new(None),
+            };
+            let bmp = device
+                .d2d_context
+                .CreateBitmapFromDxgiSurface(&rt_surface, Some(&target_props))?;
+            let mut staging = None;
+            device.device.CreateTexture2D(&staging_desc, None, Some(&mut staging))?;
+            (rt, bmp, staging.ok_or(E_FAIL)?)
+        };
+
+        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
+            &device.winrt,
+            DirectXPixelFormat::B8G8R8A8UIntNormalized,
+            1,
+            size,
+        )?;
         let session = match pool.CreateCaptureSession(&item) {
             Ok(session) => session,
             Err(error) => {
@@ -500,7 +745,17 @@ impl Stream {
         };
         let closed = Arc::new(AtomicBool::new(false));
         let mut capture = Self {
-            item, closed: Arc::clone(&closed), closed_token: None, pool, session, staging, size,
+            item,
+            closed: Arc::clone(&closed),
+            closed_token: None,
+            pool,
+            session,
+            scaled_rt,
+            scaled_bitmap,
+            staging,
+            thumb_width,
+            thumb_height,
+            size,
             pending_readback: false,
         };
         capture.closed_token = Some(capture.item.Closed(&TypedEventHandler::new(move |_, _| {
@@ -508,8 +763,11 @@ impl Stream {
             Ok(())
         }))?);
         let _ = capture.session.SetIsCursorCaptureEnabled(false);
-        // Where Windows exposes it, bound the producer cadence as well as readback.
-        let _ = capture.session.SetMinUpdateInterval(TimeSpan { Duration: i64::from(TICK_MS) * 10_000 });
+        // Best-effort yellow capture border suppression on Windows 11.
+        let _ = capture.session.SetIsBorderRequired(false);
+        let _ = capture
+            .session
+            .SetMinUpdateInterval(TimeSpan { Duration: i64::from(TICK_MS) * 10_000 });
         Ok(capture)
     }
 
@@ -519,61 +777,97 @@ impl Stream {
         }
         if !self.pending_readback {
             let frame = match self.pool.TryGetNextFrame() {
-                // The Windows projection reports a null frame (nothing new) as Error::empty.
                 Err(error) if error.code() == Error::empty().code() => return Ok(Poll::Static),
                 result => result?,
             };
-            let staged = self.stage(device, &frame);
+            let staged = self.stage_downscaled(device, &frame);
             frame.Close()?;
             if !staged? {
                 return Ok(Poll::Resized);
             }
             self.pending_readback = true;
         }
-        self.sample(device)
+        self.read_thumbnail(device)
     }
 
-    fn stage(&self, device: &Device, frame: &Direct3D11CaptureFrame) -> Result<bool> {
+    /// Hardware-filters the full-resolution WGC frame down to the tiny thumbnail
+    /// render target on the GPU, then queues a <=360 KB copy to staging.
+    fn stage_downscaled(&self, device: &Device, frame: &Direct3D11CaptureFrame) -> Result<bool> {
         if frame.ContentSize()? != self.size {
             return Ok(false);
         }
-        let surface: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
-        // SAFETY: the frame and staging texture have the same size, format and device;
-        // only this worker uses the context. Submit the copy before polling the readback.
+        let surface_access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
+        // SAFETY: all textures and D2D bitmaps belong to this worker-owned device.
         unsafe {
-            let texture: ID3D11Texture2D = surface.GetInterface()?;
-            device.context.CopyResource(&self.staging, &texture);
+            let texture: ID3D11Texture2D = surface_access.GetInterface()?;
+            let dxgi_surface: IDXGISurface = texture.cast()?;
+            let src_props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_IGNORE,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+                colorContext: ManuallyDrop::new(None),
+            };
+            let src_bitmap = device
+                .d2d_context
+                .CreateBitmapFromDxgiSurface(&dxgi_surface, Some(&src_props))?;
+            let dst_rect = D2D_RECT_F {
+                left: 0.0,
+                top: 0.0,
+                right: self.thumb_width as f32,
+                bottom: self.thumb_height as f32,
+            };
+            device.d2d_context.SetTarget(&self.scaled_bitmap);
+            device.d2d_context.BeginDraw();
+            device.d2d_context.DrawBitmap(
+                &src_bitmap,
+                Some(&dst_rect),
+                1.0,
+                D2D1_INTERPOLATION_MODE_LINEAR,
+                None,
+                None,
+            );
+            let draw_result = device.d2d_context.EndDraw(None, None);
+            device.d2d_context.SetTarget(None);
+            draw_result?;
+            device.context.CopyResource(&self.staging, &self.scaled_rt);
             device.context.Flush();
         }
         Ok(true)
     }
 
-    fn sample(&mut self, device: &Device) -> Result<Poll> {
+    fn read_thumbnail(&mut self, device: &Device) -> Result<Poll> {
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-        let (source_width, source_height) = (self.size.Width as usize, self.size.Height as usize);
-        let (width, height) = fit(self.size.Width, self.size.Height, self.size.Width.min(320), self.size.Height.min(180));
-        let mut bgra = vec![0; width as usize * height as usize * 4];
-        // SAFETY: the staging texture belongs to this context. Every successful
-        // Map is followed by Unmap before polling another copy.
+        let width = self.thumb_width as usize;
+        let height = self.thumb_height as usize;
+        let row_bytes = width * 4;
+        let mut bgra = vec![0u8; row_bytes * height];
+        // SAFETY: staging belongs to this worker's immediate context; every Map is paired with Unmap.
         unsafe {
-            match device.context.Map(&self.staging, 0, D3D11_MAP_READ,
-                D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32, Some(&mut mapped))
-            {
+            match device.context.Map(
+                &self.staging,
+                0,
+                D3D11_MAP_READ,
+                D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32,
+                Some(&mut mapped),
+            ) {
                 Err(error) if error.code() == DXGI_ERROR_WAS_STILL_DRAWING => return Ok(Poll::Static),
                 result => result?,
             }
             self.pending_readback = false;
             let pitch = mapped.RowPitch as usize;
-            let valid = !mapped.pData.is_null() && pitch >= source_width * 4;
+            let valid = !mapped.pData.is_null() && pitch >= row_bytes;
             if valid {
-                let pixels = mapped.pData.cast::<u8>();
-                for y in 0..height as usize {
-                    let row = pixels.add((y * source_height / height as usize) * pitch);
-                    for x in 0..width as usize {
-                        let offset = (y * width as usize + x) * 4;
-                        let pixel = row.add((x * source_width / width as usize) * 4);
-                        std::ptr::copy_nonoverlapping(pixel, bgra.as_mut_ptr().add(offset), 4);
-                    }
+                let src = mapped.pData.cast::<u8>();
+                for y in 0..height {
+                    std::ptr::copy_nonoverlapping(
+                        src.add(y * pitch),
+                        bgra.as_mut_ptr().add(y * row_bytes),
+                        row_bytes,
+                    );
                 }
             }
             device.context.Unmap(&self.staging, 0);
@@ -581,7 +875,11 @@ impl Stream {
                 return Err(E_FAIL.into());
             }
         }
-        Ok(Poll::Image(Thumbnail { width, height, bgra }))
+        Ok(Poll::Image(Thumbnail {
+            width: self.thumb_width as u32,
+            height: self.thumb_height as u32,
+            bgra,
+        }))
     }
 }
 
@@ -597,9 +895,7 @@ impl Drop for Stream {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
     use std::sync::mpsc::{RecvTimeoutError, Sender};
-    use std::time::Duration;
 
     use crate::sources::ScreenRect;
 
@@ -622,10 +918,9 @@ mod tests {
     struct Shared {
         steps: Vec<Step>,
         pid: u32,
+        active_streams: usize,
     }
 
-    /// Records every boundary call; pauses once inside the chosen call, like a
-    /// WinRT call that cannot be preempted.
     struct Fake {
         shared: Arc<Mutex<Shared>>,
         pause: Option<(Step, Sender<()>, Receiver<()>)>,
@@ -637,8 +932,8 @@ mod tests {
             self.shared.lock().unwrap().steps.push(step);
             if self.pause.as_ref().is_some_and(|(at, ..)| *at == step) {
                 let (_, reached, release) = self.pause.take().unwrap();
-                reached.send(()).unwrap();
-                release.recv().unwrap();
+                let _ = reached.send(());
+                let _ = release.recv();
             }
         }
     }
@@ -647,7 +942,9 @@ mod tests {
 
     impl Drop for FakeStream {
         fn drop(&mut self) {
-            self.0.lock().unwrap().steps.push(Close);
+            let mut s = self.0.lock().unwrap();
+            s.active_streams = s.active_streams.saturating_sub(1);
+            s.steps.push(Close);
         }
     }
 
@@ -655,10 +952,14 @@ mod tests {
         type Item = ();
         type Stream = FakeStream;
 
-        fn blocked(&mut self, target: Target) -> Option<Picture> {
+        fn blocked(&mut self, target: Target) -> Option<PreviewStatus> {
             self.enter(Check);
             let pid = self.shared.lock().unwrap().pid;
-            (!matches!(target, Target::Window(_, expected) if expected == pid)).then_some(Picture::Unavailable)
+            match target {
+                Target::Window(_, expected) if expected == pid => None,
+                Target::Display(_) => None,
+                _ => Some(PreviewStatus::Unavailable),
+            }
         }
 
         fn item(&mut self, _target: Target) -> Result<()> {
@@ -668,6 +969,7 @@ mod tests {
 
         fn prepare(&mut self, (): ()) -> Result<FakeStream> {
             self.enter(Prepare);
+            self.shared.lock().unwrap().active_streams += 1;
             Ok(FakeStream(Arc::clone(&self.shared)))
         }
 
@@ -678,14 +980,16 @@ mod tests {
 
         fn poll(&mut self, _stream: &mut FakeStream) -> Result<Poll> {
             self.enter(Sample);
-            Ok(Poll::Image(Thumbnail { width: 1, height: 1, bgra: vec![0; 4] }))
+            Ok(Poll::Image(Thumbnail { width: 2, height: 2, bgra: vec![255; 16] }))
         }
     }
 
-    fn window() -> Source {
+    fn window_source(handle: isize) -> Source {
         Source {
-            handle: 1, name: "Fake window".into(), kind: SourceKind::Window { process_id: PID, process_name: None },
-            bounds: ScreenRect { x: 0, y: 0, width: 1, height: 1 },
+            handle,
+            name: format!("Window {handle}"),
+            kind: SourceKind::Window { process_id: PID, process_name: Some("app.exe".into()) },
+            bounds: ScreenRect { x: 0, y: 0, width: 1280, height: 720 },
         }
     }
 
@@ -694,7 +998,7 @@ mod tests {
     }
 
     struct Harness {
-        preview: Preview,
+        pool: PreviewPool,
         shared: Arc<Mutex<Shared>>,
         reached: Receiver<()>,
         release: Sender<()>,
@@ -702,133 +1006,145 @@ mod tests {
     }
 
     impl Harness {
-        fn new(pause: Step, deadline: Instant) -> Self {
-            let shared = Arc::new(Mutex::new(Shared { steps: Vec::new(), pid: PID }));
+        fn new(pause: Option<Step>, deadline: Instant) -> Self {
+            let shared = Arc::new(Mutex::new(Shared { steps: Vec::new(), pid: PID, active_streams: 0 }));
             let (reached_tx, reached) = mpsc::channel();
             let (release, release_rx) = mpsc::channel();
             let (alive_tx, alive) = mpsc::channel();
-            let mut fake = Fake { shared: Arc::clone(&shared), pause: Some((pause, reached_tx, release_rx)), _alive: alive_tx };
-            let preview = Preview::spawn(deadline, move |jobs, pictures, admission| serve(&mut fake, &admission, jobs, pictures));
-            Self { preview, shared, reached, release, alive }
-        }
-
-        /// Selects a capturable window and waits until the worker is paused in the chosen call.
-        fn start(&mut self) {
-            self.preview.select(Some(&window()), false);
-            let started = Instant::now();
-            while self.preview.in_flight.is_none() {
-                assert!(started.elapsed() < WAIT, "the worker never accepted the job");
-                assert!(self.preview.tick().is_none());
-                thread::sleep(Duration::from_millis(1));
-            }
-            self.reached.recv_timeout(WAIT).expect("the worker never reached the pause");
-        }
-
-        /// Releases the pause and returns the worker's own answer, before UI filtering.
-        fn resume(&mut self) -> Option<Picture> {
-            self.release.send(()).unwrap();
-            let result = self.preview.results.recv_timeout(WAIT).expect("the worker never answered");
-            self.preview.in_flight = None;
-            result
+            let mut fake = Fake {
+                shared: Arc::clone(&shared),
+                pause: pause.map(|step| (step, reached_tx, release_rx)),
+                _alive: alive_tx,
+            };
+            let pool = PreviewPool::spawn(deadline, move |admission, events| {
+                serve(&mut fake, &admission, events, Duration::from_millis(10));
+            });
+            Self { pool, shared, reached, release, alive }
         }
 
         fn steps(&self) -> Vec<Step> {
             self.shared.lock().unwrap().steps.clone()
         }
 
-        /// Once revoked the UI sends nothing more and the worker exits by itself; nobody joins it.
-        fn assert_worker_exits_without_image(&mut self) {
-            assert!(self.preview.tick().is_none());
-            assert!(!matches!(self.preview.picture, Picture::Image(_)));
+        fn wait_for_exit(&self) {
             assert_eq!(self.alive.recv_timeout(WAIT), Err(RecvTimeoutError::Disconnected));
-            assert_eq!(self.steps().iter().filter(|step| **step == Sample).count(), 0);
         }
     }
 
     #[test]
-    fn admitted_window_starts_capture_once_and_returns_an_image() {
-        let mut h = Harness::new(Check, far());
-        h.start();
-        assert!(matches!(h.resume(), Some(Picture::Image(_))));
-        assert_eq!(h.steps().iter().filter(|step| **step == Start).count(), 1);
-    }
+    fn admitted_visible_windows_stream_concurrently_and_evict_on_scroll() {
+        let mut h = Harness::new(None, far());
+        let sources = vec![window_source(1), window_source(2), window_source(3)];
+        h.pool.set_visible(&sources, &[0, 1], false);
 
-    #[test]
-    fn cancel_while_startup_is_paused_starts_no_capture_and_returns_no_image() {
-        let mut h = Harness::new(Check, far());
-        h.start();
-        h.preview.revoke();
-        assert!(h.resume().is_none());
-        assert_eq!(h.steps(), [Check]);
-        h.assert_worker_exits_without_image();
-    }
-
-    #[test]
-    fn reselect_while_startup_is_paused_starts_no_capture_and_returns_no_image() {
-        let mut h = Harness::new(Check, far());
-        h.start();
-        h.preview.select(None, false);
-        assert!(h.resume().is_none());
         let started = Instant::now();
-        while h.preview.sent != Some(2) || h.preview.in_flight.is_some() {
-            assert!(started.elapsed() < WAIT, "the new selection was never applied");
-            h.preview.tick();
-            thread::sleep(Duration::from_millis(1));
+        while !matches!(h.pool.card(0), Some(CardPreview::Image { .. }))
+            || !matches!(h.pool.card(1), Some(CardPreview::Image { .. }))
+        {
+            assert!(started.elapsed() < WAIT, "both visible cards must receive frames");
+            h.pool.poll_updates();
+            thread::sleep(Duration::from_millis(5));
         }
-        assert!(matches!(h.preview.picture, Picture::NoSelection));
-        assert_eq!(h.steps(), [Check]);
+        assert_eq!(h.shared.lock().unwrap().active_streams, 2);
+
+        // Scroll away from 0,1 to 2: streams 0 & 1 must close and 2 must stream.
+        h.pool.set_visible(&sources, &[2], false);
+        let started = Instant::now();
+        while !matches!(h.pool.card(2), Some(CardPreview::Image { .. }))
+            || h.shared.lock().unwrap().active_streams != 1
+        {
+            assert!(started.elapsed() < WAIT, "evicted streams must close");
+            h.pool.poll_updates();
+            thread::sleep(Duration::from_millis(5));
+        }
+        h.pool.revoke();
+        h.wait_for_exit();
+        assert_eq!(h.shared.lock().unwrap().active_streams, 0);
     }
 
     #[test]
-    fn deadline_while_startup_is_paused_starts_no_capture_and_returns_no_image() {
-        let deadline = Instant::now() + Duration::from_secs(1);
-        let mut h = Harness::new(Check, deadline);
-        h.start();
-        thread::sleep(deadline.saturating_duration_since(Instant::now()));
-        assert!(Instant::now() >= deadline);
-        assert!(h.resume().is_none());
+    fn cancel_while_startup_is_paused_starts_no_capture_and_exits() {
+        let mut h = Harness::new(Some(Check), far());
+        let sources = vec![window_source(1)];
+        h.pool.set_visible(&sources, &[0], false);
+        h.reached.recv_timeout(WAIT).expect("worker reached Check");
+        h.pool.revoke();
+        let _ = h.release.send(());
+        h.wait_for_exit();
+        assert!(!h.pool.poll_updates());
         assert_eq!(h.steps(), [Check]);
-        h.assert_worker_exits_without_image();
+        assert!(!matches!(h.pool.card(0), Some(CardPreview::Image { .. })));
     }
 
     #[test]
     fn cancel_during_item_creation_binds_nothing() {
-        let mut h = Harness::new(Item, far());
-        h.start();
-        h.preview.revoke();
-        assert!(h.resume().is_none());
+        let mut h = Harness::new(Some(Item), far());
+        let sources = vec![window_source(1)];
+        h.pool.set_visible(&sources, &[0], false);
+        h.reached.recv_timeout(WAIT).expect("worker reached Item");
+        h.pool.revoke();
+        let _ = h.release.send(());
+        h.wait_for_exit();
         assert_eq!(h.steps(), [Check, Item, Check]);
-        h.assert_worker_exits_without_image();
+        assert!(!matches!(h.pool.card(0), Some(CardPreview::Image { .. })));
     }
 
     #[test]
-    fn pid_change_before_binding_starts_no_capture() {
-        for (pause, expected) in [(Item, vec![Check, Item, Check]), (Prepare, vec![Check, Item, Check, Prepare, Check, Close])] {
-            let mut h = Harness::new(pause, far());
-            h.start();
-            h.shared.lock().unwrap().pid = PID + 1;
-            assert!(matches!(h.resume(), Some(Picture::Unavailable)), "{pause:?}");
-            assert_eq!(h.steps(), expected, "{pause:?}");
-        }
+    fn cancel_during_prepare_closes_unstarted_stream() {
+        let mut h = Harness::new(Some(Prepare), far());
+        let sources = vec![window_source(1)];
+        h.pool.set_visible(&sources, &[0], false);
+        h.reached.recv_timeout(WAIT).expect("worker reached Prepare");
+        h.pool.revoke();
+        let _ = h.release.send(());
+        h.wait_for_exit();
+        assert_eq!(h.steps(), [Check, Item, Check, Prepare, Check, Close]);
+        assert_eq!(h.shared.lock().unwrap().active_streams, 0);
     }
 
     #[test]
-    fn cancel_during_start_capture_closes_it_at_once_without_an_image() {
-        // A StartCapture already in progress cannot be preempted: it is closed right after it returns.
-        let mut h = Harness::new(Start, far());
-        h.start();
-        h.preview.revoke();
-        assert!(h.resume().is_none());
+    fn cancel_during_start_closes_stream_without_sampling() {
+        let mut h = Harness::new(Some(Start), far());
+        let sources = vec![window_source(1)];
+        h.pool.set_visible(&sources, &[0], false);
+        h.reached.recv_timeout(WAIT).expect("worker reached Start");
+        h.pool.revoke();
+        let _ = h.release.send(());
+        h.wait_for_exit();
         assert_eq!(h.steps(), [Check, Item, Check, Prepare, Check, Start, Check, Close]);
-        h.assert_worker_exits_without_image();
+        assert_eq!(h.shared.lock().unwrap().active_streams, 0);
     }
 
     #[test]
-    fn pid_change_before_returning_pixels_discards_the_image() {
-        let mut h = Harness::new(Sample, far());
-        h.start();
+    fn pid_change_during_sampling_discards_frame_and_marks_unavailable() {
+        let mut h = Harness::new(Some(Sample), far());
+        let sources = vec![window_source(1)];
+        h.pool.set_visible(&sources, &[0], false);
+        h.reached.recv_timeout(WAIT).expect("worker reached Sample");
         h.shared.lock().unwrap().pid = PID + 1;
-        assert!(matches!(h.resume(), Some(Picture::Unavailable)));
-        assert_eq!(h.steps(), [Check, Item, Check, Prepare, Check, Start, Check, Sample, Check, Close]);
+        let _ = h.release.send(());
+
+        let started = Instant::now();
+        while !matches!(h.pool.card(0), Some(CardPreview::Status(PreviewStatus::Unavailable))) {
+            assert!(started.elapsed() < WAIT, "PID change must mark card unavailable");
+            h.pool.poll_updates();
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!matches!(h.pool.card(0), Some(CardPreview::Image { .. })));
+        h.pool.revoke();
+        h.wait_for_exit();
+    }
+
+    #[test]
+    fn deadline_during_startup_stops_worker_without_sampling() {
+        let deadline = Instant::now() + Duration::from_millis(250);
+        let mut h = Harness::new(Some(Check), deadline);
+        let sources = vec![window_source(1)];
+        h.pool.set_visible(&sources, &[0], false);
+        h.reached.recv_timeout(WAIT).expect("worker reached Check");
+        thread::sleep(Duration::from_millis(300));
+        let _ = h.release.send(());
+        h.wait_for_exit();
+        assert_eq!(h.steps(), [Check]);
     }
 }

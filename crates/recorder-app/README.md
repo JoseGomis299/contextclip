@@ -83,24 +83,29 @@ decider); the pipe and dialogs in `src/win/control.rs`.
   naming the client, the content kind (transcript, a screenshot, video frames,
   the video file), the recording title and id, and the exact scope from the
   request's `detail` (time range, screenshot number, frame count).
-- **`request_recording` with `"mode": "setup"`** opens the Capture setup picker
-  directly, with no separate permission dialog. For a display or window,
-  microphone, application audio (window) or system audio (display), live
-  transcription, and saving the transcript are optional; on first run (no
-  saved choice) every option is checked except **Camera**. Later openings
-  restore the saved choice for the matching source, and **Start** saves the
-  new one; Cancel, Esc, the close button, and timeout do not start a
-  recording or save settings. Switching between display, window, and
-  audio-only choices keeps each option's own check. For audio only, choose
-  **Microphone**, **Microphone + System**, or **System**; those devices are
-  shown as fixed and camera is unavailable. Only **Start** begins capture.
-  The choices apply to this recording, not `config.toml`. The selected
-  display or window has a local
-  live thumbnail when Windows permits it. The preview is never saved or shared.
-  Minimized, unavailable and audio-only sources show a placeholder.
+- **`request_recording` with `"mode": "setup"`** opens the hardware-accelerated
+  Discord-style Capture setup picker directly, with no separate permission
+  dialog. Three top tabs (**Screens**, **Applications**, **Audio**) switch the
+  main grid between live-preview display cards, live-preview application window
+  cards (with app icons, titles, and process names), and audio-only mode cards.
+  All recording options live in the bottom dock: video quality (**Original**,
+  **1080p**, **720p**), microphone, system audio (Screens) or application audio
+  (Applications), camera overlay, **Live captions (Whisper)**, and **Save
+  transcript**. On first run (no saved choice) every option is checked except
+  **Camera overlay**. Later openings restore the saved choice for the matching
+  source, and **Start Recording** saves the new one; Cancel, Esc, the close
+  button, and timeout do not start a recording or save settings. Switching tabs
+  preserves each option's own check. For audio only, choose **Microphone**,
+  **Microphone + System**, or **System Audio**; video quality and camera are
+  hidden on that tab. Only **Start Recording** (or double-clicking a card)
+  begins capture. The choices apply to this recording, not `config.toml`.
+  Visible display and window cards stream local GPU-downscaled live previews
+  when Windows permits it (off-screen cards are culled and stopped while
+  scrolled away). Previews are never saved or shared; minimized and unavailable
+  windows show their app icon and status badge.
   **Original** uses `[video]` unchanged; **1080p** and **720p** cap the resolution
   for this recording only, without upscaling or overriding the configured
-  bitrate. Quality is disabled for audio-only choices.
+  bitrate.
   **Live transcription (local Whisper)** is checked by default for every
   choice. It follows one source that is already being recorded (the
   microphone when it opened, otherwise the recorded loopback), opens no extra

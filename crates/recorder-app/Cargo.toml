@@ -26,6 +26,7 @@ tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]
 recorder-capture = { path = "../recorder-capture" }
+windows-numerics = "0.2"
 windows = { version = "0.61", features = [
     "Foundation",
     "Graphics_Capture",
@@ -33,9 +34,13 @@ windows = { version = "0.61", features = [
     "Graphics_Imaging",
     "Storage_Streams",
     "Win32_Foundation",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_DirectWrite",
     "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
     "Win32_Media_MediaFoundation",
