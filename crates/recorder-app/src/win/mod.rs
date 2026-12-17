@@ -39,7 +39,7 @@ use recorder_library::{InputEventKind, MouseButtonKind};
 use crate::backend::{Frame, RecorderBackend};
 use crate::canvas::{Brush, CanvasKey, PALETTE_ORIGIN, PaletteItem, canvas_key, palette_hit, render_palette};
 use crate::config::{Action, Config};
-use crate::control::{Decision, OneAtATime, recording_prompt};
+use crate::control::{Decision, OneAtATime, RecordingMode, recording_prompt};
 use crate::controller::{Controller, Outcome, Phase, Refusal, Request};
 use crate::desktop;
 use crate::input_hud::{InputHudState, KeyToken, MouseButton, render_input_hud};
@@ -341,22 +341,48 @@ impl App {
         if self.controller.state().phase != Phase::Idle {
             return Decision::Failed(Refusal::AlreadyRecording.to_string());
         }
-        let Some(source) = self.controller.backend().selected_source().map(Source::label) else {
+        let requested_audio = match job.request.mode {
+            RecordingMode::Selected => None,
+            RecordingMode::AudioMic => Some(Source::audio_only(AudioOnlyMode::Microphone)),
+            RecordingMode::AudioMicAndSystem => Some(Source::audio_only(AudioOnlyMode::MicrophoneAndSystem)),
+            RecordingMode::AudioSystem => Some(Source::audio_only(AudioOnlyMode::System)),
+        };
+        let Some(source_label) = requested_audio
+            .as_ref()
+            .map(Source::label)
+            .or_else(|| self.controller.backend().selected_source().map(Source::label))
+        else {
             self.warn("An AI assistant asked to start recording, but no source is selected. Choose one under Source in the tray menu, then ask again.");
             return Decision::Failed("no recording source is selected in the app".into());
         };
-        let prompt = recording_prompt(&job.request, Some(&source));
-        let mut answer = Answer::No;
-        let result = self.controller.start_remote(&job.request.description, |_| {
-            answer = confirm_recording_request(&prompt, remaining);
-            answer == Answer::Yes
-        });
+        let prompt = recording_prompt(&job.request, Some(&source_label));
+        let previous_source = self.controller.backend().selected_source().cloned();
+        let answer = confirm_recording_request(&prompt, remaining);
+        if answer != Answer::Yes {
+            return if answer == Answer::TimedOut { Decision::TimedOut } else { Decision::Declined };
+        }
+        if let Some(audio_source) = requested_audio
+            && let Err(error) = self.controller.backend_mut().select_source(audio_source)
+        {
+            self.warn(&format!("Recording requested by an AI assistant did not start: {error}"));
+            return Decision::Failed(error.to_string());
+        }
+        let result = self.controller.start_remote(&job.request.description, |_| true);
+        if result.is_err()
+            && let Some(prev) = previous_source
+        {
+            let _ = self.controller.backend_mut().select_source(prev);
+        }
+        let state = self.controller.state();
+        if (!state.trail || state.audio_only) && self.trail.take().is_some() {
+            // SAFETY: the timer was set on our own window.
+            let _ = unsafe { KillTimer(Some(self.hwnd), TRAIL_TIMER) };
+        }
         self.sync_toolbar();
         self.sync_input_hud();
         self.tray.update(self.controller.state().phase, &self.controller.tooltip());
         match result {
             Ok(_) => Decision::Approved,
-            Err(Refusal::Declined) if answer == Answer::TimedOut => Decision::TimedOut,
             Err(Refusal::Declined) => Decision::Declined,
             Err(refusal) => {
                 self.warn(&format!("Recording requested by an AI assistant did not start: {refusal}"));

@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use recorder_app::control::{
-    Decider, Decision, MAX_REQUEST_BYTES, OneAtATime, Question, RecordingRequest, ShareContent, ShareRequest,
-    handle_line, recording_prompt, serve, share_prompt,
+    Decider, Decision, MAX_REQUEST_BYTES, OneAtATime, Question, RecordingMode, RecordingRequest, ShareContent,
+    ShareRequest, handle_line, recording_prompt, serve, share_prompt,
 };
 
 const ID: &str = "0123456789abcdef0123456789abcdef";
@@ -81,8 +81,35 @@ fn recording_request_asks_with_the_client_description() {
     assert_eq!(reply(RECORDING_LINE, &fake), "{\"id\":\"4242-2\",\"approved\":true}\n");
     assert_eq!(
         fake.asked(),
-        vec![Question::Recording(RecordingRequest { client: "pi".into(), description: "the checkout bug".into() })]
+        vec![Question::Recording(RecordingRequest {
+            client: "pi".into(),
+            description: "the checkout bug".into(),
+            mode: RecordingMode::Selected,
+        })]
     );
+}
+
+#[test]
+fn recording_request_accepts_optional_audio_only_modes_and_rejects_unknown_mode() {
+    let fake = Fake::new(Decision::Approved);
+    let line = r#"{"id":"m-1","type":"request_recording","client":"pi","description":"voice note","mode":"audio_mic"}"#;
+    assert_eq!(reply(line, &fake), "{\"id\":\"m-1\",\"approved\":true}\n");
+    assert_eq!(
+        fake.asked(),
+        vec![Question::Recording(RecordingRequest {
+            client: "pi".into(),
+            description: "voice note".into(),
+            mode: RecordingMode::AudioMic,
+        })]
+    );
+
+    let bad_fake = Fake::new(Decision::Approved);
+    let bad = r#"{"id":"m-2","type":"request_recording","client":"pi","description":"x","mode":"webcam"}"#;
+    assert_eq!(
+        reply(bad, &bad_fake),
+        "{\"id\":\"m-2\",\"approved\":false,\"error\":\"malformed request: `mode` must be selected, audio_mic, audio_mic_and_system or audio_system\"}\n"
+    );
+    assert!(bad_fake.asked().is_empty());
 }
 
 #[test]
@@ -246,7 +273,7 @@ fn prompts_neutralise_control_and_direction_characters() {
 
 #[test]
 fn recording_prompt_names_client_source_and_description() {
-    let request = RecordingRequest { client: "pi".into(), description: "the checkout bug".into() };
+    let request = RecordingRequest { client: "pi".into(), description: "the checkout bug".into(), mode: RecordingMode::Selected };
 
     assert_eq!(
         recording_prompt(&request, Some("Display 1 (1920x1080, primary)")),

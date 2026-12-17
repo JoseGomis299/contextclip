@@ -77,4 +77,20 @@ Point your MCP client to `target\release\video-prompting-mcp.exe` (stdio transpo
 - Every disclosure tool (`get_transcript`, `get_events`, `get_screenshot`, `get_frames`, `get_video`, `get_audio`) and `start_recording` requires explicit local approval in `video-prompting.exe` (Allow/Deny dialog defaulting to Deny, cancellable with `Esc`, auto-declined after 120 s, over a current-user-only local named pipe).
 - The MCP server is self-contained: it sends the full interpretation guide in `instructions` and exposes the `review_recording` MCP prompt (`prompts/list`, `prompts/get`). For direct disk inspection (without MCP) or clients that ignore MCP `instructions`, use [skills/interpret-recordings/SKILL.md](skills/interpret-recordings/SKILL.md).
 
+## Pi Extension (Record & Stage Into Chat Without Auto-Sending)
+
+[extensions/pi-video-prompting/index.ts](extensions/pi-video-prompting/index.ts) is a zero-dependency Pi / Gentle Shell extension that triggers audio-only or screen recordings via `/rec` (or `Alt+R`) and automatically stages the transcript, screenshots, and `events.json` into Pi's chat box **without sending** — ready to review or edit before pressing `Enter` (just like Codex voice dictation).
+
+Add it to `%USERPROFILE%\.gentle-shell\agent\settings.json` (or launch `pi -e C:\Users\joseg\GitHub\video-prompting\extensions\pi-video-prompting\index.ts`):
+
+```json
+{
+  "extensions": [
+    "C:/Users/joseg/GitHub/video-prompting/extensions/pi-video-prompting/index.ts"
+  ]
+}
+```
+
+See [extensions/pi-video-prompting/README.md](extensions/pi-video-prompting/README.md) for all subcommands (`/rec video|audio|audio+sys|system|attach [id]|ready|clear`).
+
 The feature specification and verification log are in [odd/tasks/windows-recorder.md](odd/tasks/windows-recorder.md).

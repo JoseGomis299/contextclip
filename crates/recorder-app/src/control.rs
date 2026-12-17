@@ -62,11 +62,24 @@ pub struct ShareRequest {
     pub detail: String,
 }
 
+/// Optional recording mode requested over the control pipe.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordingMode {
+    /// Use whichever source is currently selected in the app.
+    #[default]
+    Selected,
+    AudioMic,
+    AudioMicAndSystem,
+    AudioSystem,
+}
+
 /// May `client` start a recording? Nothing is captured unless the user accepts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecordingRequest {
     pub client: String,
     pub description: String,
+    pub mode: RecordingMode,
 }
 
 /// A validated request, to be put to the person at the desk.
@@ -214,7 +227,16 @@ fn parse(request: &Map<String, Value>) -> Result<Question, String> {
     }
     let client = required("client", MAX_CLIENT_CHARS)?;
     if kind == Some("request_recording") {
-        return Ok(Question::Recording(RecordingRequest { client, description: required("description", MAX_TEXT_CHARS)? }));
+        let mode = match request.get("mode") {
+            None | Some(Value::Null) => RecordingMode::Selected,
+            Some(value) => RecordingMode::deserialize(value)
+                .map_err(|_| "`mode` must be selected, audio_mic, audio_mic_and_system or audio_system".to_owned())?,
+        };
+        return Ok(Question::Recording(RecordingRequest {
+            client,
+            description: required("description", MAX_TEXT_CHARS)?,
+            mode,
+        }));
     }
     let recording_id = text("recording_id", 32)
         .ok()
