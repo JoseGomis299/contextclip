@@ -99,6 +99,7 @@ struct DragState {
 pub struct ToolbarState {
     placement: ToolbarPlacement,
     dragging: Option<DragState>,
+    drag_origin_rect: Option<ScreenRect>,
 }
 
 /// Pixel dimensions of the toolbar for a given orientation.
@@ -118,7 +119,7 @@ impl ToolbarState {
     pub fn new(work_area: ScreenRect) -> Self {
         let size = toolbar_size(Orientation::Horizontal);
         let offset = work_area.x + (work_area.width as i32 - size.width() as i32) / 2;
-        Self { placement: ToolbarPlacement::Docked { edge: DockEdge::Top, offset }, dragging: None }
+        Self { placement: ToolbarPlacement::Docked { edge: DockEdge::Top, offset }, dragging: None, drag_origin_rect: None }
     }
 
     pub fn placement(&self) -> ToolbarPlacement {
@@ -173,7 +174,26 @@ impl ToolbarState {
         let current = self.rect(work_area);
         let grab_x = (screen_x - current.x).clamp(0, current.width as i32 - 1);
         let grab_y = (screen_y - current.y).clamp(0, current.height as i32 - 1);
+        self.drag_origin_rect = Some(current);
         self.dragging = Some(DragState { grab_x, grab_y });
+    }
+
+    /// True if screen point `(x, y)` lies inside the toolbar's current `rect`
+    /// OR its pre-drag handle rect (so a fast drag within one timer tick never
+    /// leaks the handle-press click into the video click-ripple overlay).
+    pub fn covers_click(&self, current_rect: ScreenRect, x: i32, y: i32) -> bool {
+        let inside = |r: ScreenRect| {
+            x >= r.x && x < r.x + r.width as i32 && y >= r.y && y < r.y + r.height as i32
+        };
+        inside(current_rect) || self.drag_origin_rect.is_some_and(inside)
+    }
+
+    /// Clears the remembered pre-drag rect once dragging has finished and the
+    /// input HUD has drained pending events.
+    pub fn clear_settled_drag_origin(&mut self) {
+        if self.dragging.is_none() {
+            self.drag_origin_rect = None;
+        }
     }
 
     /// Updates position while dragging; floats horizontally under the cursor and
