@@ -187,14 +187,33 @@ pub struct RecordingReport {
 
 #[derive(Default)]
 struct Frames {
-    live: Option<Vec<u8>>,
-    frozen: Option<Vec<u8>>,
-    overlay: Option<RgbaLayer>,
+    live: Option<Arc<Vec<u8>>>,
+    frozen: Option<Arc<Vec<u8>>>,
+    overlay: Option<Arc<RgbaLayer>>,
+    /// Recycled live-frame buffer so `read_frame` avoids per-frame allocations
+    /// without ever holding the mutex during D3D staging copies or encoding.
+    spare: Option<Vec<u8>>,
 }
 
 impl Frames {
-    fn base(&self) -> Option<&Vec<u8>> {
-        self.frozen.as_ref().or(self.live.as_ref())
+    fn snapshot(&self) -> Option<(Arc<Vec<u8>>, Option<Arc<RgbaLayer>>)> {
+        let base = self.frozen.as_ref().or(self.live.as_ref())?;
+        Some((Arc::clone(base), self.overlay.as_ref().map(Arc::clone)))
+    }
+
+    fn take_spare(&mut self, byte_len: usize) -> Vec<u8> {
+        match self.spare.take() {
+            Some(buf) if buf.len() == byte_len => buf,
+            _ => vec![0; byte_len],
+        }
+    }
+
+    fn publish_live(&mut self, buf: Vec<u8>) {
+        if let Some(previous) = self.live.replace(Arc::new(buf)) {
+            if let Ok(reclaimed) = Arc::try_unwrap(previous) {
+                self.spare = Some(reclaimed);
+            }
+        }
     }
 }
 
@@ -285,7 +304,8 @@ impl Recorder {
     pub fn freeze(&self) -> Result<(), RecorderError> {
         let mut frames = self.shared.frames();
         if frames.frozen.is_none() {
-            frames.frozen = Some(frames.live.clone().ok_or(RecorderError::NoSourceFrame)?);
+            let live = frames.live.as_ref().ok_or(RecorderError::NoSourceFrame)?;
+            frames.frozen = Some(Arc::clone(live));
         }
         Ok(())
     }
@@ -299,19 +319,18 @@ impl Recorder {
         if let Some(layer) = &overlay {
             check_overlay(self.shared.size, layer)?;
         }
-        self.shared.frames().overlay = overlay;
+        self.shared.frames().overlay = overlay.map(Arc::new);
         Ok(())
     }
 
     /// Owned copy of the frame as it is being recorded now, at source size.
     pub fn latest_composed_frame(&self) -> Result<ComposedFrame, RecorderError> {
         let media_time = self.position();
-        let frames = self.shared.frames();
-        let mut bgra = frames.base().ok_or(RecorderError::NoSourceFrame)?.clone();
-        if let Some(overlay) = &frames.overlay {
+        let (base, overlay) = self.shared.frames().snapshot().ok_or(RecorderError::NoSourceFrame)?;
+        let mut bgra = (*base).clone();
+        if let Some(overlay) = overlay.as_deref() {
             blend_pixels(&mut bgra, overlay.pixels());
         }
-        drop(frames);
         make_opaque(&mut bgra);
         Ok(ComposedFrame { size: self.shared.size, bgra, media_time })
     }
@@ -440,11 +459,10 @@ fn encode(
             continue;
         }
         let Some(due) = pacer.poll(position) else { continue };
-        let frames = shared.frames();
-        let Some(base) = frames.base() else { continue };
-        let overlay = frames.overlay.as_ref().map(RgbaLayer::pixels);
+        let Some((base, overlay)) = shared.frames().snapshot() else { continue };
+        let overlay_px = overlay.as_deref().map(RgbaLayer::pixels);
         writer.write_video(due.pts, pacer.frame_duration(), |sample| {
-            compose_rows(sample, base, overlay, source_row, encoded_row);
+            compose_rows(sample, &base, overlay_px, source_row, encoded_row);
         })?;
         shared.written.fetch_add(1, Ordering::Relaxed);
         shared.dropped.fetch_add(due.skipped, Ordering::Relaxed);
@@ -488,11 +506,19 @@ impl Capture {
             }
             Ok(())
         }))?;
-        session.StartCapture()?;
-        Ok(Self { pool, session, token })
+        let capture = Self { pool, session, token };
+        capture.session.StartCapture()?;
+        Ok(capture)
     }
 
     fn stop(self) {
+        // Teardown happens in Drop so unwind and error paths close cleanly too.
+        drop(self);
+    }
+}
+
+impl Drop for Capture {
+    fn drop(&mut self) {
         let _ = self.session.Close();
         let _ = self.pool.RemoveFrameArrived(self.token);
         let _ = self.pool.Close();
@@ -515,9 +541,10 @@ fn read_frame(frame: &Direct3D11CaptureFrame, size: SizeInt32, context: &ID3D11D
         context.CopyResource(staging, &texture);
     }
     let mapped = Mapped::read(context, staging)?;
-    let mut frames = shared.frames();
-    let live = frames.live.get_or_insert_with(|| vec![0; row * rows]);
-    mapped.copy_rows(live, row)?;
+    let mut live = shared.frames().take_spare(row * rows);
+    mapped.copy_rows(&mut live, row)?;
+    drop(mapped);
+    shared.frames().publish_live(live);
     Ok(true)
 }
 
@@ -647,5 +674,30 @@ mod tests {
         let mapped = Mapped::read(&context, &staging).unwrap();
         let mut live = vec![0; 4096 * 2];
         assert!(mapped.copy_rows(&mut live, 4096).is_err(), "row longer than the mapped pitch");
+    }
+
+    #[test]
+    fn frames_snapshot_keeps_frozen_base_immutable_and_recycles_unshared_buffers() {
+        let mut frames = Frames::default();
+        frames.publish_live(vec![1; 16]);
+        let (snap1, _) = frames.snapshot().unwrap();
+        assert_eq!(snap1.as_slice(), &[1; 16]);
+
+        // Freeze shares the Arc without mutating when new live frames arrive.
+        frames.frozen = frames.live.as_ref().map(Arc::clone);
+        frames.publish_live(vec![2; 16]);
+        let (frozen_snap, _) = frames.snapshot().unwrap();
+        assert_eq!(frozen_snap.as_slice(), &[1; 16]);
+
+        // Unfreezing reveals the newer live frame, and releasing old frames recycles their buffer.
+        frames.frozen = None;
+        drop(snap1);
+        drop(frozen_snap);
+        let (live_snap, _) = frames.snapshot().unwrap();
+        assert_eq!(live_snap.as_slice(), &[2; 16]);
+        drop(live_snap);
+        frames.publish_live(vec![3; 16]);
+        assert!(frames.spare.is_some(), "unshared previous live buffer should be recycled into spare");
+        assert_eq!(frames.take_spare(16).len(), 16);
     }
 }
