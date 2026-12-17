@@ -7,15 +7,15 @@
 use std::cell::RefCell;
 use std::sync::mpsc::{self, Receiver, Sender};
 
-use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyState, GetKeyboardLayout, ToUnicodeEx, VK_CAPITAL, VK_CONTROL, VK_LCONTROL, VK_LWIN,
     VK_MENU, VK_RCONTROL, VK_RMENU, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GetForegroundWindow, GetWindowThreadProcessId, HHOOK, KBDLLHOOKSTRUCT, MSLLHOOKSTRUCT,
+    CallNextHookEx, GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId, HHOOK, KBDLLHOOKSTRUCT, MSLLHOOKSTRUCT,
     SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_MBUTTONDOWN, WM_RBUTTONDOWN, WM_SYSKEYDOWN,
+    WM_MBUTTONDOWN, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WindowFromPoint,
 };
 use windows::core::Result;
 
@@ -97,16 +97,32 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
         if let Some(button) = button && lparam.0 != 0 {
             // SAFETY: when `code >= 0`, Windows passes a valid MSLLHOOKSTRUCT pointer.
             let info = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
-            let event = RawInput::Click { x: info.pt.x, y: info.pt.y, button };
-            SINK.with(|cell| {
-                if let Some(tx) = cell.borrow().as_ref() {
-                    let _ = tx.send(event);
-                }
-            });
+            // SAFETY: this is a screen point supplied by the mouse hook.
+            let target = unsafe { WindowFromPoint(info.pt) };
+            queue_mouse_down(info.pt, button, target);
         }
     }
     // SAFETY: pass through to the next hook unconditionally.
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+fn queue_mouse_down(point: POINT, button: MouseButton, target: HWND) {
+    // Classify before enqueuing. The notice can be dismissed before the HUD drains the hook.
+    let mut name = [0u16; 64];
+    // SAFETY: this queries the window under the pointer into a valid stack buffer.
+    // The notice class is a static, null-terminated wide string.
+    let on_notice = !target.is_invalid() && unsafe {
+        let len = GetClassNameW(target, &mut name) as usize;
+        &name[..len] == super::screenshot_notice::CLASS.as_wide()
+    };
+    if on_notice {
+        return;
+    }
+    SINK.with(|cell| {
+        if let Some(tx) = cell.borrow().as_ref() {
+            let _ = tx.send(RawInput::Click { x: point.x, y: point.y, button });
+        }
+    });
 }
 
 unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -184,6 +200,38 @@ fn translate_unicode(vk: u32, scan_code: u32, shift: bool, altgr: bool) -> Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mouse_down_on_screenshot_notice_stays_out_of_hud_after_dismissal() {
+        use super::super::screenshot_notice::{CLASS, wndproc};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, RegisterClassW, WINDOW_EX_STYLE, WNDCLASSW, WS_POPUP,
+        };
+        use windows::core::{PCWSTR, w};
+
+        let point = POINT { x: 30, y: 40 };
+        // SAFETY: these synthetic windows are hidden and belong to this test thread.
+        unsafe {
+            let module = instance();
+            let class = WNDCLASSW { hInstance: module, lpszClassName: CLASS, lpfnWndProc: Some(wndproc), ..Default::default() };
+            assert_ne!(RegisterClassW(&class), 0);
+            let window = |class| CreateWindowExW(WINDOW_EX_STYLE::default(), class, PCWSTR::null(), WS_POPUP,
+                point.x, point.y, 100, 100, None, None, Some(module), None).unwrap();
+            let notice = window(CLASS);
+            let underlying = window(w!("STATIC"));
+            let (tx, rx) = mpsc::channel();
+            SINK.with(|cell| *cell.borrow_mut() = Some(tx));
+            queue_mouse_down(point, MouseButton::Left, notice);
+            DestroyWindow(notice).unwrap();
+            let after_dismissal = rx.try_recv();
+            queue_mouse_down(point, MouseButton::Left, underlying);
+            let after_real_click = rx.try_recv();
+            SINK.with(|cell| *cell.borrow_mut() = None);
+            DestroyWindow(underlying).unwrap();
+            assert!(matches!(after_dismissal, Err(mpsc::TryRecvError::Empty)), "{after_dismissal:?}");
+            assert!(matches!(after_real_click, Ok(RawInput::Click { x: 30, y: 40, button: MouseButton::Left })));
+        }
+    }
 
     #[test]
     fn keyboard_state_starts_clean_without_stale_modifiers() {
