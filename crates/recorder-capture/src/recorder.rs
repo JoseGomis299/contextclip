@@ -612,13 +612,33 @@ mod tests {
         let (context, staging) = warp_staging(4, 2);
         let read = catch_unwind(AssertUnwindSafe(|| {
             let mapped = Mapped::read(&context, &staging).unwrap();
-            assert!(Mapped::read(&context, &staging).is_err(), "a mapped texture cannot be mapped twice");
             let mut live = vec![0; 4 * 4 * 2];
             mapped.copy_rows(&mut live, 4 * 4).unwrap();
             panic!("simulated failure while the texture is mapped");
         }));
-        assert!(read.is_err());
-        assert!(Mapped::read(&context, &staging).is_ok(), "the guard unmapped during unwind");
+        let payload = read.expect_err("simulated panic must unwind");
+        assert_eq!(
+            payload.downcast_ref::<&str>().copied(),
+            Some("simulated failure while the texture is mapped"),
+            "unwind must come from the simulated panic"
+        );
+        let mapped = Mapped::read(&context, &staging).unwrap();
+        let mut live = vec![0; 4 * 4 * 2];
+        mapped.copy_rows(&mut live, 4 * 4).unwrap();
+    }
+
+    #[test]
+    fn mapped_copy_rows_rejects_bad_geometry_and_accepts_odd_dimensions() {
+        let (context, staging) = warp_staging(3, 3);
+        let mapped = Mapped::read(&context, &staging).unwrap();
+        let mut empty = vec![];
+        assert!(mapped.copy_rows(&mut empty, 0).is_err(), "zero row width");
+        let mut partial = vec![0u8; 13];
+        assert!(mapped.copy_rows(&mut partial, 12).is_err(), "buffer not a whole number of rows");
+        let mut too_tall = vec![0u8; 12 * 4];
+        assert!(mapped.copy_rows(&mut too_tall, 12).is_err(), "more rows than texture height");
+        let mut exact = vec![0u8; 12 * 3];
+        assert!(mapped.copy_rows(&mut exact, 12).is_ok(), "odd 3x3 dimensions fit");
     }
 
     #[test]

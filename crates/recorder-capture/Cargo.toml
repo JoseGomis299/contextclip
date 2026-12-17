@@ -4,8 +4,6 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 
-[workspace]
-
 [dependencies]
 recorder-session = { path = "../recorder-session" }
 # windows 0.61 moved WinRT async types (AsyncStatus, IAsyncOperation) here.

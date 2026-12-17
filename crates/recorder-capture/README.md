@@ -70,7 +70,7 @@ and freed by a guard.
 
 ## Verified on this host (Intel GPU, 2560x1600 monitor, debug build)
 
-- 34 unit tests: overlay blend in BGRA order, layer/size validation, even-size
+- 32 unit tests: overlay blend in BGRA order, layer/size validation, even-size
   cropping, pitched-row copy without padding reads, composition into
   uninitialized samples, Unmap/Unlock on unwind (WARP device, MF 2D buffer),
   encoder kind classification, 100 ns conversion, frame pacing, the S6
