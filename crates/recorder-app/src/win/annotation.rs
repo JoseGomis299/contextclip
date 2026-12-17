@@ -1,29 +1,41 @@
 //! Retained presentation of the frozen canvas, and hover tips shared with the toolbar.
 
-use recorder_interaction::{PixelRect, RgbaLayer};
+use recorder_interaction::{PixelRect, PreviewPoint, RgbaLayer};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::UI::Controls::{
     ICC_WIN95_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, TOOLTIPS_CLASSW, TTF_TRACK, TTF_TRANSPARENT,
     TTM_ADDTOOLW, TTM_TRACKACTIVATE, TTM_TRACKPOSITION, TTM_UPDATETIPTEXTW, TTS_ALWAYSTIP, TTS_NOPREFIX, TTTOOLINFOW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, GetCursorPos, SendMessageW, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
+    CreateWindowExW, DestroyWindow, GetCursorPos, GetForegroundWindow, SendMessageW, SetWindowDisplayAffinity,
+    WDA_EXCLUDEFROMCAPTURE,
     WINDOW_STYLE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{Error, PCWSTR, PWSTR, Result};
 
-use crate::canvas::{Board, bounding};
+use crate::canvas::{Board, BoardAction, bounding};
+use crate::canvas_controls::{PaletteItem, PanelGrid, PanelView};
 use crate::config::Config;
 use crate::session::Frame;
-use crate::win::layered::{Dib, Overlay};
+use crate::sources::ScreenRect;
+use crate::toolbar::ToolbarState;
+use crate::win::layered::{Dib, Kind, Overlay};
 
 /// The canvas window: a [`Board`] presented through a retained DIB.
 pub(super) struct Canvas {
     pub(super) tip: Option<HoverTip>, // Destroy before the owning overlay.
     pub(super) overlay: Overlay,
     pub(super) board: Board,
+    panel: Option<Panel>,
     dib: Dib,
     needs_full_present: bool,
+}
+
+/// A nonactivating sibling window so controls can sit below the pencil
+/// even when the recorded source is a small or maximized window elsewhere.
+struct Panel {
+    overlay: Overlay,
+    shown: Option<(ScreenRect, PanelGrid, PanelView)>,
 }
 
 impl Canvas {
@@ -33,6 +45,7 @@ impl Canvas {
             tip: None,
             overlay,
             board: Board::new(frame, size),
+            panel: None,
             dib: Dib::new(size, None)?,
             needs_full_present: true,
         };
@@ -66,11 +79,73 @@ impl Canvas {
         self.board.take_recording_update()
     }
 
-    /// Shows or hides the hover tip for the control under the pointer.
-    pub(super) fn update_tip(&mut self, config: &Config) {
-        if let Some(tip) = self.tip.as_mut() {
-            tip.set(self.board.tooltip(config).as_deref());
+    pub(super) fn present_panel(
+        &mut self, area: ScreenRect, toolbar: Option<(&ToolbarState, ScreenRect)>,
+    ) -> Result<()> {
+        let grid = PanelGrid::new(area);
+        let view = self.board.panel();
+        let bounds = grid.bounds(area, toolbar, view);
+        if self.panel.is_none() {
+            self.panel = Some(Panel { overlay: Overlay::create(Kind::Toolbar, bounds)?, shown: None });
         }
+        let panel = self.panel.as_mut().expect("panel prepared");
+        if !panel.shown.is_some_and(|(old, _, picture)| old == bounds && picture == view) {
+            panel.overlay.set_bounds(bounds);
+            panel.overlay.present_layer(&grid.render(view))?;
+            panel.shown = Some((bounds, grid, view));
+        }
+        Ok(())
+    }
+
+    pub(super) fn hide_panel(&mut self, config: &Config) {
+        self.panel = None;
+        self.board.hover_control(None);
+        self.update_tip(config);
+    }
+
+    pub(super) fn panel_hwnd(&self) -> Option<HWND> {
+        self.panel.as_ref().map(|panel| panel.overlay.hwnd())
+    }
+
+    pub(super) fn panel_dirty(&self) -> bool {
+        self.panel.as_ref().and_then(|panel| panel.shown)
+            .is_none_or(|(_, _, last)| last != self.board.panel())
+    }
+
+    pub(super) fn panel_covers(&self, x: i32, y: i32) -> bool {
+        self.panel.as_ref().and_then(|panel| panel.shown).is_some_and(|(r, _, _)| r.contains(x, y))
+    }
+
+    pub(super) fn panel_hit(&self, at: PreviewPoint) -> Option<PaletteItem> {
+        let (_, grid, view) = self.panel.as_ref()?.shown?;
+        grid.hit(view, at)
+    }
+
+    pub(super) fn press_panel(&mut self, at: PreviewPoint) -> BoardAction {
+        let press = self.panel.as_ref().and_then(|panel| panel.shown)
+            .and_then(|(_, grid, view)| grid.press(view, at));
+        press.map_or(BoardAction::Keep, |press| self.board.press_panel(press))
+    }
+
+    /// Show the hover tip under the pointer, or anchor a focused RGB channel's
+    /// value to its slider so keyboard adjustments don't depend on the pointer.
+    pub(super) fn update_tip(&mut self, config: &Config) {
+        let Some(tip) = self.tip.as_mut() else { return };
+        let Some((bounds, grid, view)) = self.panel.as_ref().and_then(|panel| panel.shown) else {
+            tip.set(None);
+            return;
+        };
+        let focused_item = view.focus_tip_item();
+        // SAFETY: query only; a tooltip must never acquire keyboard focus.
+        if focused_item.is_some() && unsafe { GetForegroundWindow() } != self.overlay.hwnd() {
+            tip.set(None);
+            return;
+        }
+        let anchor = focused_item.and_then(|focused| {
+            let (_, rect) = grid.items(view).find(|(item, _)| *item == focused)?;
+            Some(POINT { x: bounds.x + rect.x as i32, y: bounds.y + (rect.y + rect.height) as i32 })
+        });
+        tip.set_at(view.tooltip(config).as_deref(), anchor);
     }
 }
 
@@ -118,19 +193,28 @@ impl HoverTip {
     }
 
     pub(super) fn set(&mut self, text: Option<&str>) {
+        self.set_at(text, None);
+    }
+
+    fn set_at(&mut self, text: Option<&str>, anchor: Option<POINT>) {
         if let Some(text) = text {
-            if self.visible && self.text.iter().copied().eq(text.encode_utf16().chain([0])) {
+            let unchanged = self.visible && self.text.iter().copied().eq(text.encode_utf16().chain([0]));
+            if unchanged && anchor.is_none() { return; }
+            let mut cursor = anchor.unwrap_or_default();
+            // SAFETY: `cursor` is a valid out parameter when no anchor has been supplied.
+            if anchor.is_none() && unsafe { GetCursorPos(&mut cursor) }.is_err() {
                 return;
             }
-            let mut cursor = POINT::default();
-            // SAFETY: `cursor` is a valid out parameter.
-            if unsafe { GetCursorPos(&mut cursor) }.is_err() {
+            // The common-control message takes signed 16-bit screen coordinates.
+            let pos = LPARAM((u32::from(cursor.x as u16) | (u32::from(cursor.y as u16) << 16)) as isize);
+            if unchanged {
+                // The focused slider can move with the toolbar without changing its value.
+                // SAFETY: synchronous send to the live tooltip.
+                unsafe { SendMessageW(self.hwnd, TTM_TRACKPOSITION, None, Some(pos)) };
                 return;
             }
             let mut wide: Vec<_> = text.encode_utf16().chain([0]).collect();
             self.tool.lpszText = PWSTR(wide.as_mut_ptr());
-            // The common-control message takes signed 16-bit screen coordinates.
-            let pos = LPARAM((u32::from(cursor.x as u16) | (u32::from(cursor.y as u16) << 16)) as isize);
             // SAFETY: synchronous sends to our popup. Both old and new strings live through the update.
             unsafe {
                 SendMessageW(self.hwnd, TTM_UPDATETIPTEXTW, None, Some(self.tool_param()));

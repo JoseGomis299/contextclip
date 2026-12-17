@@ -19,20 +19,20 @@ use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetCapture, GetKeyState, HOT_KEY_MODIFIERS, MOD_NOREPEAT, RegisterHotKey, ReleaseCapture, SetCapture, TME_LEAVE,
-    TRACKMOUSEEVENT, TrackMouseEvent, UnregisterHotKey, VIRTUAL_KEY, VK_CONTROL, VK_ESCAPE, VK_RETURN, VK_SHIFT,
+    TRACKMOUSEEVENT, TrackMouseEvent, UnregisterHotKey, VIRTUAL_KEY, VK_CONTROL, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CS_DBLCLKS, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
-    GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowRect, IDC_ARROW, IDC_CROSS, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS,
+    GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics, HWND_TOPMOST, IDC_ARROW, IDC_CROSS, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS,
     IDC_SIZENWSE, IDC_SIZEWE, KillTimer, LoadCursorW, MA_NOACTIVATE, MENU_ITEM_FLAGS, MF_CHECKED, MF_GRAYED,
     MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, PostQuitMessage, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SetCursor,
-    SetForegroundWindow, SetTimer, TPM_RETURNCMD, TrackPopupMenu, TranslateMessage, WM_APP, WM_CAPTURECHANGED,
+    SetForegroundWindow, SetTimer, SetWindowPos, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, TPM_RETURNCMD, TrackPopupMenu, TranslateMessage, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED,
     WM_CONTEXTMENU, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
     WM_MOUSEMOVE, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP, WM_CHAR, WM_KEYUP,
     WM_MOUSEWHEEL,
@@ -42,11 +42,12 @@ use windows::core::{Error, PCWSTR, Result, w};
 use recorder_interaction::{PreviewPoint, PreviewRect, Size, render_trail};
 
 use crate::camera::{CameraFrame, CameraHit, CameraLayerPool, render_camera_window_into};
-use crate::canvas::{canvas_char, canvas_shortcut, close_hit, palette_hit};
+use crate::canvas::{BoardAction, CanvasKey, canvas_char, canvas_shortcut};
+use crate::canvas_controls::PanelGrid;
 use crate::config::{Action, Config};
 use crate::control::{Decision, OneAtATime, RecordingMode, recording_prompt};
 use crate::desktop;
-use crate::input_hud::render_input_hud;
+use crate::input_hud::{KeyToken, render_input_hud};
 use crate::mapping::SourceMapping;
 use crate::media::WindowsMedia;
 use crate::overlay_workspace::{
@@ -416,7 +417,7 @@ impl App {
             match msg {
                 WM_HOTKEY => {
                     if wparam.0 == CAMERA_ESC_HOTKEY as usize {
-                        self.exit_camera_fullscreen();
+                        self.route_camera_hotkey();
                     } else {
                         let action = *Action::ALL.get(wparam.0.wrapping_sub(1))?;
                         match request_for(action) {
@@ -442,6 +443,8 @@ impl App {
             return self.toolbar_input(hwnd, msg, wparam, lparam);
         } else if self.camera.as_ref().is_some_and(|cam| cam.overlay.hwnd() == hwnd) {
             return self.camera_input(hwnd, msg, wparam, lparam);
+        } else if self.canvas.as_ref().and_then(Canvas::panel_hwnd) == Some(hwnd) {
+            return self.panel_input(hwnd, msg, wparam, lparam);
         } else if self.canvas.as_ref().is_some_and(|canvas| canvas.overlay.hwnd() == hwnd) {
             return self.canvas_input(hwnd, msg, wparam, lparam).then_some(LRESULT(0));
         } else if self.picker.as_ref().is_some_and(|picker| picker.overlay.hwnd() == hwnd) {
@@ -574,7 +577,7 @@ impl App {
             // the controls still exist so a close click cannot leak into the live picture.
             self.tick_input_hud();
         }
-        if matches!(request, Request::Screenshot | Request::ToggleFreeze | Request::TogglePause | Request::ToggleRecording) {
+        if matches!(request, Request::Screenshot | Request::TogglePause | Request::ToggleRecording) {
             self.flush_canvas_marks();
         }
         match self.session.handle(request) {
@@ -599,6 +602,9 @@ impl App {
         }
         if plan.close_canvas {
             self.close_canvas();
+            if plan.toolbar != LifecycleAction::Close {
+                self.place_toolbar();
+            }
         }
         if plan.close_picker {
             self.close_picker();
@@ -976,7 +982,7 @@ impl App {
         let Some(cam) = self.camera.as_mut() else { return };
         if enable && !cam.esc_hotkey_registered {
             // SAFETY: registered on our own shell HWND and unregistered on fullscreen exit / camera close.
-            if unsafe { RegisterHotKey(Some(self.hwnd), CAMERA_ESC_HOTKEY, HOT_KEY_MODIFIERS(0), VK_ESCAPE.0 as u32) }
+            if unsafe { RegisterHotKey(Some(self.hwnd), CAMERA_ESC_HOTKEY, MOD_NOREPEAT, VK_ESCAPE.0 as u32) }
                 .is_ok()
             {
                 cam.esc_hotkey_registered = true;
@@ -985,6 +991,21 @@ impl App {
             // SAFETY: matches our `RegisterHotKey` above.
             let _ = unsafe { UnregisterHotKey(Some(self.hwnd), CAMERA_ESC_HOTKEY) };
             cam.esc_hotkey_registered = false;
+        }
+    }
+
+    // The existing fullscreen camera registration can intercept Escape before
+    // WM_KEYDOWN. Give it to the interactive window that actually has focus.
+    fn route_camera_hotkey(&mut self) {
+        // SAFETY: this reads the current foreground window without activating anything.
+        let foreground = unsafe { GetForegroundWindow() };
+        let escape = WPARAM(VK_ESCAPE.0 as usize);
+        if self.picker.as_ref().is_some_and(|picker| picker.overlay.hwnd() == foreground) {
+            self.picker_input(foreground, WM_KEYDOWN, escape, LPARAM(0));
+        } else if self.canvas.as_ref().is_some_and(|canvas| canvas.overlay.hwnd() == foreground) {
+            self.canvas_input(foreground, WM_KEYDOWN, escape, LPARAM(0));
+        } else {
+            self.exit_camera_fullscreen();
         }
     }
 
@@ -1151,6 +1172,23 @@ impl App {
         }
     }
 
+    fn toolbar_area(&self, x: i32, y: i32) -> ScreenRect {
+        let area = self.work_area_for(x, y);
+        if self.canvas.is_some() { PanelGrid::new(area).toolbar_area(area) } else { area }
+    }
+
+    fn place_toolbar(&mut self) {
+        if let Some(tb) = self.overlays.toolbar.as_ref() {
+            let rect = tb.rect;
+            let area = self.toolbar_area(rect.x + rect.width as i32 / 2, rect.y + rect.height as i32 / 2);
+            if let (Some(tb), Some(native)) = (self.overlays.toolbar.as_mut(), self.toolbar.as_mut()) {
+                tb.rect = tb.state.rect(area);
+                native.overlay.set_bounds(tb.rect);
+            }
+        }
+        self.redraw_toolbar();
+    }
+
     fn close_toolbar(&mut self) {
         self.overlays.close_toolbar();
         self.toolbar = None;
@@ -1176,6 +1214,7 @@ impl App {
         if let Err(error) = toolbar.overlay.present_layer(&layer) {
             log(&format!("toolbar draw failed: {error}"));
         }
+        self.refresh_canvas_panel();
     }
 
     fn toolbar_input(&mut self, hwnd: HWND, msg: u32, _wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
@@ -1188,7 +1227,7 @@ impl App {
                     let mut pt = POINT::default();
                     // SAFETY: writes into a local POINT.
                     let _ = unsafe { GetCursorPos(&mut pt) };
-                    let area = self.work_area_for(pt.x, pt.y);
+                    let area = self.toolbar_area(pt.x, pt.y);
                     if let Some(tb) = self.overlays.toolbar.as_mut() {
                         tb.state.begin_drag(pt.x, pt.y, area);
                         tb.hovered = None;
@@ -1206,10 +1245,11 @@ impl App {
             WM_MOUSEMOVE => {
                 let dragging = self.overlays.toolbar.as_ref().is_some_and(|tb| tb.state.is_dragging());
                 if dragging {
+                    if self.canvas.is_some() { self.tick_input_hud(); }
                     let mut pt = POINT::default();
                     // SAFETY: writes into a local POINT.
                     let _ = unsafe { GetCursorPos(&mut pt) };
-                    let area = self.work_area_for(pt.x, pt.y);
+                    let area = self.toolbar_area(pt.x, pt.y);
                     if let (Some(tb_ws), Some(tb)) = (self.overlays.toolbar.as_mut(), self.toolbar.as_mut()) {
                         let rect = tb_ws.state.drag_to(pt.x, pt.y, area);
                         tb_ws.rect = rect;
@@ -1246,7 +1286,7 @@ impl App {
                     let mut pt = POINT::default();
                     // SAFETY: writes into a local POINT.
                     let _ = unsafe { GetCursorPos(&mut pt) };
-                    let area = self.work_area_for(pt.x, pt.y);
+                    let area = self.toolbar_area(pt.x, pt.y);
                     if let (Some(tb_ws), Some(tb)) = (self.overlays.toolbar.as_mut(), self.toolbar.as_mut()) {
                         let rect = tb_ws.state.end_drag(pt.x, pt.y, area);
                         tb_ws.rect = rect;
@@ -1295,34 +1335,26 @@ impl App {
 
     fn tick_input_hud(&mut self) {
         let Some(hud) = self.input_hud.as_mut() else { return };
+        // Escape is a UI action in the focused canvas, not part of the recording HUD.
+        // SAFETY: reads the foreground window without changing focus.
+        let canvas_focused = self.canvas.as_ref().is_some_and(|canvas| {
+            canvas.overlay.hwnd() == unsafe { GetForegroundWindow() }
+        });
         let drained: Vec<WorkspaceInput> = hud
             .hooks
             .drain()
             .into_iter()
-            .map(|raw| match raw {
-                RawInput::Click { x, y, button } => WorkspaceInput::Click { x, y, button },
-                RawInput::Key(token) => WorkspaceInput::Key(token),
+            .filter_map(|raw| match raw {
+                RawInput::Click { x, y, button } => Some(WorkspaceInput::Click { x, y, button }),
+                RawInput::Key(KeyToken::Special(label)) if canvas_focused && label == "Esc" => None,
+                RawInput::Key(token) => Some(WorkspaceInput::Key(token)),
             })
             .collect();
         let now = Instant::now();
         let screen = self.screen;
         let session = &mut self.session;
         let canvas = self.canvas.as_ref();
-        let mut canvas_bounds: Option<Option<RECT>> = None;
-        let mut canvas_controls_hit = |x: i32, y: i32| {
-            let bounds = *canvas_bounds.get_or_insert_with(|| {
-                let c = canvas?;
-                let mut rect = RECT::default();
-                // SAFETY: the canvas window is live; rect is a writable out parameter.
-                unsafe { GetWindowRect(c.overlay.hwnd(), &mut rect) }.ok()?;
-                Some(rect)
-            });
-            bounds.is_some_and(|b| {
-                (b.left..b.right).contains(&x)
-                    && (b.top..b.bottom).contains(&y)
-                    && (close_hit(x - b.left, y - b.top) || palette_hit(x - b.left, y - b.top).is_some())
-            })
-        };
+        let mut canvas_controls_hit = |x, y| canvas.is_some_and(|canvas| canvas.panel_covers(x, y));
         let mut video: Option<SourceMapping> = None;
         let mut to_frame = |x: i32, y: i32| {
             video.get_or_insert_with(|| source_mapping(session, screen)).to_frame(x, y)
@@ -1360,13 +1392,48 @@ impl App {
         match started {
             Ok(mut canvas) => {
                 canvas.tip = hover_tip(canvas.overlay.hwnd());
-                canvas.overlay.focus();
                 self.canvas = Some(canvas);
                 self.overlays.canvas_open = true;
+                self.place_toolbar();
+                if let Some(picker) = self.picker.as_ref() {
+                    raise_overlay(picker.overlay.hwnd());
+                } else {
+                    self.focus_canvas();
+                }
             }
             Err(error) => {
                 self.fail_overlay(OverlayKind::Canvas, &format!("cannot show canvas: {error}"));
             }
+        }
+    }
+
+    fn refresh_canvas_panel(&mut self) {
+        if self.canvas.is_none() || self.picker.is_some() { return; }
+        let toolbar = self.overlays.toolbar.as_ref();
+        let base = toolbar.map_or_else(|| self.mapping().bounds(), |toolbar| toolbar.rect);
+        let area = self.work_area_for(base.x + base.width as i32 / 2, base.y + base.height as i32 / 2);
+        let canvas = self.canvas.as_mut().expect("canvas active");
+        if let Err(error) = canvas.present_panel(area, toolbar.map(|tb| (&tb.state, tb.rect))) {
+            log(&format!("drawing panel failed: {error}"));
+        }
+        canvas.update_tip(&self.config);
+    }
+
+    fn raise_canvas_controls(&self) {
+        if self.picker.is_some() { return; }
+        if let Some(toolbar) = self.toolbar.as_ref() {
+            raise_overlay(toolbar.overlay.hwnd());
+        }
+        if let Some(panel) = self.canvas.as_ref().and_then(Canvas::panel_hwnd) {
+            raise_overlay(panel);
+        }
+    }
+
+    fn focus_canvas(&mut self) {
+        if let Some(canvas) = self.canvas.as_ref() {
+            canvas.overlay.focus();
+            self.refresh_canvas_panel();
+            self.raise_canvas_controls();
         }
     }
 
@@ -1389,33 +1456,95 @@ impl App {
         }
     }
 
+    fn finish_control(&mut self, action: BoardAction) {
+        match action {
+            BoardAction::Close => self.request(Request::ToggleFreeze),
+            BoardAction::MarksChanged => {
+                self.present_canvas();
+                self.flush_canvas_marks();
+            }
+            BoardAction::Keep => self.present_canvas(),
+        }
+    }
+
+    fn panel_input(&mut self, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
+        let at = point(lparam);
+        match msg {
+            WM_MOUSEACTIVATE => return Some(LRESULT(MA_NOACTIVATE as isize)),
+            WM_LBUTTONDOWN => {
+                // Drain before a choice can remove its dropdown from hit-testing.
+                self.tick_input_hud();
+                self.focus_canvas();
+                let action = self.canvas.as_mut()?.press_panel(at);
+                self.finish_control(action);
+            }
+            WM_MOUSEMOVE => {
+                track_mouse_leave(hwnd);
+                let canvas = self.canvas.as_mut()?;
+                let item = canvas.panel_hit(at);
+                if item.is_none() {
+                    canvas.board.hover(None);
+                }
+                canvas.board.hover_control(item);
+                self.present_canvas();
+            }
+            WM_MOUSELEAVE => {
+                self.canvas.as_mut()?.board.hover_control(None);
+                self.refresh_canvas_panel();
+            }
+            WM_MOUSEWHEEL => {
+                self.canvas.as_mut()?.board.wheel(i32::from((wparam.0 >> 16) as u16 as i16));
+                self.refresh_canvas_panel();
+            }
+            _ => return None,
+        }
+        Some(LRESULT(0))
+    }
+
+    fn present_canvas(&mut self) {
+        if let Some(canvas) = self.canvas.as_mut()
+            && let Err(error) = canvas.present()
+        {
+            log(&format!("canvas draw failed: {error}"));
+        }
+        if self.canvas.as_ref().is_some_and(Canvas::panel_dirty) {
+            self.refresh_canvas_panel();
+        }
+    }
+
     fn canvas_input(&mut self, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> bool {
         let at = point(lparam);
-        if msg == WM_LBUTTONDOWN && close_hit(at.x, at.y) {
-            self.request(Request::ToggleFreeze);
-            return true;
+        if msg == WM_ACTIVATE {
+            if wparam.0 & 0xFFFF != 0 {
+                self.raise_canvas_controls();
+            } else if let Some(tip) = self.canvas.as_mut().and_then(|canvas| canvas.tip.as_mut()) {
+                tip.set(None);
+            }
+            return false;
         }
-
+        if (msg == WM_LBUTTONDOWN || msg == WM_KEYDOWN)
+            && self.canvas.as_ref().is_some_and(|canvas| canvas.board.panel().menu.is_some())
+        {
+            self.tick_input_hud();
+        }
         let Some(canvas) = self.canvas.as_mut() else { return false };
         // Mouse messages carry the modifier state; key messages read it.
         let shift = wparam.0 & MK_SHIFT != 0;
         // SAFETY: reads keyboard state; no preconditions.
         let down = |key: VIRTUAL_KEY| unsafe { GetKeyState(i32::from(key.0)) } < 0;
+        let repeat = (lparam.0 as u32 & (1 << 30)) != 0;
         let mut flush = false;
         match msg {
-            WM_LBUTTONDOWN => match palette_hit(at.x, at.y) {
-                Some(item) => flush = canvas.board.press_item(item),
-                None => {
-                    // SAFETY: capture and ownership check on our UI thread.
-                    unsafe {
-                        SetCapture(hwnd);
-                        if GetCapture() == hwnd {
-                            canvas.board.begin(at, shift);
-                        }
+            WM_LBUTTONDOWN => {
+                // SAFETY: capture and ownership check on our UI thread.
+                unsafe {
+                    SetCapture(hwnd);
+                    if GetCapture() == hwnd {
+                        canvas.board.begin(at, shift);
                     }
                 }
-            },
-            WM_MOUSEMOVE if wparam.0 & MK_LBUTTON != 0 => canvas.board.drag(at, shift),
+            }
+            WM_MOUSEMOVE if wparam.0 & MK_LBUTTON != 0 && unsafe { GetCapture() } == hwnd => canvas.board.drag(at, shift),
             WM_MOUSEMOVE => {
                 track_mouse_leave(hwnd);
                 canvas.board.hover(Some(at));
@@ -1438,37 +1567,38 @@ impl App {
             // Each notch steps the size; the high word is the signed delta.
             WM_MOUSEWHEEL => canvas.board.wheel(i32::from((wparam.0 >> 16) as u16 as i16)),
             WM_KEYDOWN | WM_KEYUP if wparam.0 == usize::from(VK_SHIFT.0) => canvas.board.set_shift(msg == WM_KEYDOWN),
+            WM_KEYDOWN if wparam.0 == usize::from(VK_TAB.0) && !down(VK_CONTROL) => {
+                canvas.board.focus_control(down(VK_SHIFT));
+            }
+            WM_KEYDOWN if [VK_LEFT.0, VK_RIGHT.0].contains(&(wparam.0 as u16)) && !down(VK_CONTROL) => {
+                let step = if wparam.0 == usize::from(VK_LEFT.0) { -1 } else { 1 };
+                if !canvas.board.step_channel(step) { return false; }
+            }
+            WM_KEYDOWN if [VK_RETURN.0, VK_SPACE.0].contains(&(wparam.0 as u16)) && !down(VK_CONTROL) => {
+                if !repeat {
+                    let action = canvas.board.activate_control();
+                    self.finish_control(action);
+                }
+                return true;
+            }
             WM_KEYDOWN => {
                 let Some(key) = canvas_shortcut(wparam.0 as u32, down(VK_CONTROL), down(VK_SHIFT)) else { return false };
+                if key == CanvasKey::Escape {
+                    if !repeat {
+                        let action = canvas.board.escape();
+                        self.finish_control(action);
+                    }
+                    return true;
+                }
                 flush = canvas.board.key(key);
             }
             WM_CHAR => {
                 let Some(key) = char::from_u32(wparam.0 as u32).and_then(canvas_char) else { return false };
                 flush = canvas.board.key(key);
             }
-            WM_SETCURSOR => {
-                // Arrow over the controls; the class crosshair marks the ring centre elsewhere.
-                let (mut cursor, mut bounds) = (POINT::default(), RECT::default());
-                // SAFETY: valid out parameters; the canvas window is live on this thread.
-                let located = unsafe { GetCursorPos(&mut cursor).is_ok() && GetWindowRect(hwnd, &mut bounds).is_ok() };
-                let (x, y) = (cursor.x - bounds.left, cursor.y - bounds.top);
-                if !located || !(close_hit(x, y) || palette_hit(x, y).is_some()) {
-                    return false;
-                }
-                // SAFETY: loading a system cursor and setting it during `WM_SETCURSOR`.
-                unsafe {
-                    if let Ok(arrow) = LoadCursorW(None, IDC_ARROW) {
-                        let _ = SetCursor(Some(arrow));
-                    }
-                }
-                return true;
-            }
             _ => return false,
         }
-        canvas.update_tip(&self.config);
-        if let Err(error) = canvas.present() {
-            log(&format!("canvas draw failed: {error}"));
-        }
+        self.present_canvas();
         if flush {
             self.flush_canvas_marks();
         }
@@ -1492,6 +1622,12 @@ impl App {
                 let needs_full_present = result.is_err();
                 if let Err(error) = result {
                     log(&format!("picker draw failed: {error}"));
+                }
+                if self.canvas.is_some() {
+                    self.tick_input_hud();
+                    if let Some(canvas) = self.canvas.as_mut() {
+                        canvas.hide_panel(&self.config);
+                    }
                 }
                 overlay.focus();
                 self.picker = Some(Picker { overlay, session, dib, needs_full_present });
@@ -1547,6 +1683,7 @@ impl App {
             PickerStep::Confirmed(capture) => {
                 self.overlays.picker_open = false;
                 drop(overlay);
+                self.focus_canvas();
                 match self.session.save_screenshot_with_pixels(capture) {
                     Ok((size, pixels)) => {
                         log("screenshot saved");
@@ -1565,11 +1702,18 @@ impl App {
             }
             PickerStep::Cancelled => {
                 self.overlays.picker_open = false;
+                drop(overlay);
+                self.focus_canvas();
                 log("screenshot cancelled");
             }
         }
         true
     }
+}
+
+fn raise_overlay(hwnd: HWND) {
+    // SAFETY: live app-owned overlay; this adjusts only z-order, never activation.
+    let _ = unsafe { SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE) };
 }
 
 impl Drop for App {

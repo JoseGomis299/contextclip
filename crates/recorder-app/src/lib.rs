@@ -6,6 +6,7 @@
 pub mod audio_mix;
 pub mod camera;
 pub mod canvas;
+pub mod canvas_controls;
 pub mod config;
 pub mod control;
 #[cfg(windows)]

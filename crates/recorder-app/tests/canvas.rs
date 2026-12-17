@@ -1,15 +1,276 @@
 use std::time::Duration;
 
 use recorder_app::canvas::{
-    Board, Brush, CanvasKey, PALETTE, PALETTE_ORIGIN, PaletteItem, SIZES, ToolKind, brush_ring, canvas_char, canvas_key,
-    canvas_shortcut, close_hit, close_tooltip, palette_hit, palette_items, render_palette,
+    Board, BoardAction, Brush, CanvasKey, PALETTE, SIZES, ToolKind, brush_ring, canvas_char, canvas_key,
+    canvas_shortcut,
 };
+use recorder_app::canvas_controls::{PaletteItem, PanelGrid, PanelPress, RgbChannel};
 use recorder_app::config::Config;
 use recorder_app::pixels::{
     canvas_window_damage, compose_canvas_region, compose_canvas_window, compose_picker_window, update_picker_window,
 };
 use recorder_app::picker::{PickerEvent, PickerSession, PickerStep};
-use recorder_interaction::{ComposedFrame, FramePoint, Mark, PixelRect, PreviewPoint, PreviewRect, RgbaLayer, Size, Tool, render_marks};
+use recorder_app::sources::ScreenRect;
+use recorder_app::toolbar::{DockEdge, ToolbarItem, ToolbarPlacement, ToolbarState};
+use recorder_interaction::{Color, ComposedFrame, FramePoint, Mark, PixelRect, PreviewPoint, PreviewRect, RgbaLayer, Size, Tool, render_marks};
+
+fn panel_area() -> ScreenRect {
+    ScreenRect { x: 0, y: 0, width: 800, height: 600 }
+}
+
+fn panel_items(board: &Board, grid: PanelGrid) -> Vec<PaletteItem> {
+    grid.items(board.panel()).map(|(item, _)| item).collect()
+}
+
+#[test]
+fn drawing_escape_dismisses_one_dropdown_then_requests_the_same_close_as_x() {
+    assert_eq!(canvas_shortcut(0x1B, false, false), Some(CanvasKey::Escape));
+    assert_eq!(canvas_shortcut(0x1B, true, false), None);
+    let frame = board_frame(200, 150);
+    let mut board = Board::new(frame.clone(), frame.size);
+    board.begin(at(40, 50), false);
+    board.release(None, false);
+    let before = board.take_recording_update().unwrap().unwrap();
+    let grid = PanelGrid::new(panel_area());
+    for trigger in [PaletteItem::Brush, PaletteItem::Size, PaletteItem::Ink, PaletteItem::Shapes] {
+        assert_eq!(board.press_item(trigger), BoardAction::Keep);
+        assert!(panel_items(&board, grid).ends_with(trigger.options()));
+        assert_eq!(board.escape(), BoardAction::Keep);
+        assert!(!panel_items(&board, grid).ends_with(trigger.options()));
+        assert_eq!(board.canvas().layer(), &before);
+        assert_eq!(board.take_recording_update(), None, "Escape did not enqueue a new frame layer");
+    }
+    assert_eq!(board.escape(), BoardAction::Close);
+    assert_eq!(board.press_item(PaletteItem::Close), BoardAction::Close);
+    assert_eq!(board.take_recording_update(), None);
+}
+
+#[test]
+fn drawing_panel_selects_each_brush_shape_and_color_through_its_dropdown() {
+    use PaletteItem::*;
+    let frame = board_frame(320, 200);
+    let mut board = Board::new(frame.clone(), frame.size);
+    let grid = PanelGrid::new(panel_area());
+    let primary = [Brush, Size, Ink, Shapes, Tool(ToolKind::Eraser), Undo, Redo, Clear, Close];
+    assert_eq!(panel_items(&board, grid), primary);
+    assert_eq!(board.press_item(Tool(ToolKind::Highlighter)), BoardAction::Keep);
+    assert_eq!(board.brush().kind(), ToolKind::Pen, "hidden tool cannot be activated");
+    for (trigger, options) in [
+        (Brush, vec![Tool(ToolKind::Pen), Tool(ToolKind::Highlighter)]),
+        (Shapes, vec![Tool(ToolKind::Line), Tool(ToolKind::Arrow), Tool(ToolKind::Rectangle), Tool(ToolKind::Ellipse)]),
+        (Ink, (0..PALETTE.len()).map(Color).collect()),
+    ] {
+        for option in &options {
+            assert_eq!(board.press_item(trigger), BoardAction::Keep);
+            let mut shown = [primary.as_slice(), options.as_slice()].concat();
+            if trigger == Ink { shown.push(CustomInk); }
+            assert_eq!(panel_items(&board, grid), shown);
+            let (_, rect) = grid.items(board.panel()).find(|(item, _)| item == option).unwrap();
+            let chosen = grid.hit(board.panel(), at(rect.x as i32 + 3, rect.y as i32 + 3)).unwrap();
+            assert_eq!(chosen, *option);
+            assert_eq!(board.press_item(chosen), BoardAction::Keep);
+            assert_eq!(panel_items(&board, grid), primary);
+            match chosen {
+                Tool(kind) => assert_eq!(board.brush().kind(), kind),
+                Color(i) => assert_eq!(board.brush().ink(), Some(PALETTE[i])),
+                _ => unreachable!(),
+            }
+            assert_eq!(board.take_recording_update(), None);
+        }
+    }
+    assert_eq!(board.press_item(Tool(ToolKind::Eraser)), BoardAction::Keep);
+    assert_eq!(board.brush().kind(), ToolKind::Eraser);
+    assert_eq!(board.press_item(Size), BoardAction::Keep);
+    assert_eq!(board.press_item(Larger), BoardAction::Keep);
+    assert_eq!(board.brush().size(), 32);
+    assert_eq!(board.press_item(Smaller), BoardAction::Keep);
+    assert_eq!(board.brush().size(), 24);
+    assert_eq!(panel_items(&board, grid), [primary.as_slice(), &[Smaller, Larger]].concat());
+    assert_eq!(board.take_recording_update(), None);
+    assert!(board.canvas().marks().is_empty());
+}
+
+#[test]
+fn drawing_custom_color_can_be_selected_in_the_color_dropdown() {
+    let frame = board_frame(320, 200);
+    let mut board = Board::new(frame.clone(), frame.size);
+    let grid = PanelGrid::new(panel_area());
+    let config = Config::default();
+    board.press_item(PaletteItem::Ink);
+    let custom = panel_items(&board, grid).into_iter()
+        .find(|item| item.tooltip(board.brush(), &config) == "Choose a custom color")
+        .expect("the color dropdown offers a custom color control alongside the presets");
+    let rect_for = |board: &Board, item| grid.items(board.panel()).find(|(found, _)| *found == item).unwrap().1;
+    let click = |board: &mut Board, item, right| {
+        let r = rect_for(board, item);
+        let x = if right { r.x + r.width - 1 } else { r.x };
+        let press = grid.press(board.panel(), at(x as i32, (r.y + r.height / 2) as i32)).unwrap();
+        assert_eq!(board.press_panel(press), BoardAction::Keep);
+    };
+    assert_eq!(board.press_panel(PanelPress::Channel(RgbChannel::Red, 100)), BoardAction::Keep);
+    assert_eq!(board.brush().ink(), Some(PALETTE[0]), "a hidden channel cannot edit the color");
+    assert!(!board.step_channel(1));
+    click(&mut board, custom, false);
+    let tips: Vec<_> = panel_items(&board, grid).into_iter()
+        .map(|item| item.tooltip(board.brush(), &config)).collect();
+    for channel in ["Red:", "Green:", "Blue:"] {
+        assert!(tips.iter().any(|tip| tip.starts_with(channel)), "missing {channel} control");
+    }
+    click(&mut board, PaletteItem::Channel(RgbChannel::Red), false);
+    assert!(board.step_channel(-1));
+    assert_eq!(board.brush().ink().unwrap().r, 0, "red clamps at zero");
+    assert!(board.step_channel(1));
+    click(&mut board, PaletteItem::Channel(RgbChannel::Green), true);
+    assert!(board.step_channel(1));
+    assert_eq!(board.brush().ink().unwrap().g, 255, "green clamps at 255");
+    assert!(board.step_channel(-1));
+    board.focus_control(false);
+    assert!(board.step_channel(1));
+    let expected = Color { r: 1, g: 254, b: 41 };
+    assert_eq!(board.brush().ink(), Some(expected));
+    assert_eq!(board.panel().tooltip(&config).as_deref(), Some("Blue: 41 · click the slider or use Left/Right"));
+    let r = rect_for(&board, PaletteItem::Ink);
+    let active = grid.render(board.panel()).pixel(r.x + r.width / 2, r.y + r.height / 2);
+    assert_eq!(active, Some([expected.r, expected.g, expected.b, 255]));
+    assert_eq!(board.take_recording_update(), None);
+    assert!(board.canvas().marks().is_empty());
+
+    assert_eq!(board.escape(), BoardAction::Keep);
+    assert!(!board.step_channel(1));
+    assert_eq!(board.activate_control(), BoardAction::Keep, "Escape restores focus to the color trigger");
+    board.focus_control(true);
+    assert_eq!(board.activate_control(), BoardAction::Keep, "the custom control opens by keyboard as well");
+    assert!(panel_items(&board, grid).contains(&PaletteItem::Channel(RgbChannel::Red)));
+    assert_eq!(board.brush().ink(), Some(expected));
+    assert_eq!(board.escape(), BoardAction::Keep);
+    assert_eq!(board.escape(), BoardAction::Close);
+
+    board.begin(at(40, 50), false);
+    board.release(None, false);
+    let recorded = board.take_recording_update().unwrap().unwrap();
+    assert_eq!(recorded.pixel(40, 50), active, "the active swatch and recorded mark use identical RGB");
+    assert!(!board.key(canvas_shortcut(u32::from(b'4'), false, false).unwrap()));
+    assert_eq!(board.brush().ink(), Some(PALETTE[3]));
+    assert_eq!(board.take_recording_update(), None, "changing colors doesn't recolor an existing mark");
+    assert_eq!(board.canvas().layer().pixel(40, 50), active);
+}
+
+#[test]
+fn drawing_custom_color_preserves_preset_positions_and_key_bindings() {
+    let frame = board_frame(320, 200);
+    let mut board = Board::new(frame.clone(), frame.size);
+    board.press_item(PaletteItem::Ink);
+    for (area, x, y, step, button) in [
+        (panel_area(), 81, 42, 39, 36),
+        (ScreenRect { width: 324, ..panel_area() }, 81, 81, 39, 36),
+        (ScreenRect { width: 640, height: 360, ..panel_area() }, 54, 28, 26, 24),
+    ] {
+        let grid = PanelGrid::new(area);
+        let bounds = grid.bounds(area, None, board.panel());
+        assert_eq!(bounds.height, y + button + (step - button), "custom entry needs no extra row here");
+        for (i, color) in PALETTE.into_iter().enumerate() {
+            let item = PaletteItem::Color(i);
+            let (_, rect) = grid.items(board.panel()).find(|(found, _)| *found == item).unwrap();
+            assert_eq!(rect, PixelRect { x: x + i as u32 * step, y, width: button, height: button });
+            assert_eq!(grid.hit(board.panel(), at(rect.x as i32, rect.y as i32)), Some(item));
+            for key in [u32::from(b'1') + i as u32, 0x61 + i as u32] {
+                assert!(!board.key(canvas_shortcut(key, false, false).unwrap()));
+                assert_eq!(board.brush().ink(), Some(color));
+                assert_eq!(board.take_recording_update(), None);
+            }
+        }
+    }
+}
+
+#[test]
+fn drawing_panel_tab_focus_is_visible_and_returns_to_the_trigger() {
+    let frame = board_frame(320, 200);
+    let mut board = Board::new(frame.clone(), frame.size);
+    let grid = PanelGrid::new(panel_area());
+    let (brush, rect) = grid.items(board.panel()).next().unwrap();
+    assert_eq!(brush, PaletteItem::Brush);
+    let unfocused = grid.render(board.panel()).pixel(rect.x, rect.y);
+    board.focus_control(false);
+    let focused = grid.render(board.panel()).pixel(rect.x, rect.y);
+    assert_ne!(unfocused, focused);
+    board.activate_control();
+    board.focus_control(false);
+    board.activate_control();
+    assert_eq!(board.brush().kind(), ToolKind::Highlighter);
+    assert_eq!(grid.render(board.panel()).pixel(rect.x, rect.y), focused);
+    board.focus_control(true);
+    assert_eq!(board.activate_control(), BoardAction::Close);
+    assert_eq!(board.take_recording_update(), None);
+}
+
+#[test]
+fn drawing_panel_stays_below_the_pencil_and_reflows_inside_the_work_area() {
+    let frame = board_frame(320, 200);
+    let mut board = Board::new(frame.clone(), frame.size);
+    let area = ScreenRect { x: -1100, y: -100, width: 930, height: 550 };
+    let narrow = ScreenRect { width: 324, ..area };
+    let vertical = ScreenRect { width: 190, ..area };
+    let short = ScreenRect { width: 640, height: 360, ..area };
+    for (area, placement) in [
+        (area, ToolbarPlacement::Docked { edge: DockEdge::Top, offset: area.x }),
+        (narrow, ToolbarPlacement::Docked { edge: DockEdge::Bottom, offset: area.x + 123 }),
+        (vertical, ToolbarPlacement::Docked { edge: DockEdge::Left, offset: area.y + 250 }),
+        (vertical, ToolbarPlacement::Docked { edge: DockEdge::Right, offset: area.y + 250 }),
+        (short, ToolbarPlacement::Docked { edge: DockEdge::Right, offset: area.y + 250 }),
+        (narrow, ToolbarPlacement::Floating { x: area.x + 80, y: area.y + 510 }),
+    ] {
+        let grid = PanelGrid::new(area);
+        let mut toolbar = ToolbarState::new(area);
+        toolbar.set_placement(placement);
+        let bar = toolbar.rect(grid.toolbar_area(area));
+        let (_, pencil) = toolbar.items().find(|(item, _)| *item == ToolbarItem::FreezeCanvas).unwrap();
+        let pointer = |r: PixelRect| at((r.x + r.width / 2) as i32, (r.y + r.height / 2) as i32);
+        let before = grid.bounds(area, Some((&toolbar, bar)), board.panel());
+        for trigger in [PaletteItem::Ink, PaletteItem::CustomInk] {
+            board.press_item(trigger);
+            let panel = grid.bounds(area, Some((&toolbar, bar)), board.panel());
+            assert_eq!((panel.x, panel.y), (before.x, before.y));
+            assert!(panel.y >= bar.y + bar.height as i32);
+            for r in [bar, panel] {
+                assert!(r.x >= area.x && r.y >= area.y);
+                assert!(r.x + r.width as i32 <= area.x + area.width as i32);
+                assert!(r.y + r.height as i32 <= area.y + area.height as i32);
+            }
+            let items: Vec<_> = grid.items(board.panel()).collect();
+            let paint = grid.render(board.panel());
+            assert_eq!((paint.size().width(), paint.size().height()), (panel.width, panel.height));
+            for (item, rect) in items {
+                assert!(rect.width >= 24 && rect.height >= 24);
+                assert!(rect.x + rect.width <= panel.width && rect.y + rect.height <= panel.height);
+                assert_eq!(grid.hit(board.panel(), pointer(rect)), Some(item));
+                assert_ne!(paint.pixel(rect.x, rect.y), None);
+            }
+            let brush = pointer(grid.items(board.panel()).next().unwrap().1);
+            let penc = bar.x + pointer(pencil).x;
+            if penc - brush.x >= area.x && penc - brush.x + panel.width as i32 <= area.x + area.width as i32 {
+                assert_eq!(panel.x + brush.x, penc);
+            }
+        }
+        assert_eq!(toolbar.placement(), placement);
+        board.escape();
+    }
+
+    let grid = PanelGrid::new(short);
+    let room = grid.toolbar_area(short);
+    let mut toolbar = ToolbarState::new(short);
+    let start = toolbar.rect(room);
+    toolbar.begin_drag(start.x + 10, start.y + 10, room);
+    board.press_item(PaletteItem::Ink);
+    for bar in [
+        toolbar.drag_to(start.x + 10, short.y + short.height as i32 - 1, room),
+        toolbar.end_drag(start.x + 10, short.y + short.height as i32 - 1, room),
+    ] {
+        let panel = grid.bounds(short, Some((&toolbar, bar)), board.panel());
+        assert!(panel.y >= bar.y + bar.height as i32);
+        assert!(panel.y + panel.height as i32 <= short.y + short.height as i32);
+    }
+    assert_eq!(toolbar.dock_edge(), Some(DockEdge::Bottom));
+}
 
 #[test]
 fn canvas_keys_select_tools_colours_and_undo() {
@@ -34,50 +295,6 @@ fn brush_applies_keys_and_builds_tools() {
     assert_eq!(brush.tool(), Tool::Arrow { color: PALETTE[3], width: 4 });
     brush.apply(CanvasKey::Tool(ToolKind::Eraser));
     assert_eq!(brush.tool(), Tool::Eraser { width: 24 });
-}
-
-#[test]
-fn palette_offers_every_tool_colour_size_and_history_action_with_its_shortcut() {
-    let tips = [
-        "Draw freehand (P)",
-        "Highlight with translucent ink (H)",
-        "Draw a straight line (L) · hold Shift to snap to 45°",
-        "Draw an arrow (A) · hold Shift to snap to 45°",
-        "Draw a rectangle outline (R) · hold Shift for a square",
-        "Draw an ellipse outline (O) · hold Shift for a circle",
-        "Erase marks (E)",
-        "Undo the last mark (Ctrl+Z)",
-        "Redo (Ctrl+Y or Ctrl+Shift+Z)",
-        "Clear all marks (Delete) · Ctrl+Z brings them back",
-        "Select ink color (1)", "Select ink color (2)", "Select ink color (3)", "Select ink color (4)",
-        "Select ink color (5)", "Select ink color (6)",
-        "Thinner stroke ([ or -, or scroll down)",
-        "Stroke size: 4 px ([ ] or the mouse wheel)",
-        "Thicker stroke (] or +, or scroll up)",
-    ];
-    let brush = Brush::default();
-    let items: Vec<_> = palette_items().collect();
-    assert_eq!(items.len(), tips.len());
-    let palette = render_palette(&brush).size();
-    let (ox, oy) = PALETTE_ORIGIN;
-    for (index, ((item, rect), tip)) in items.iter().zip(tips).enumerate() {
-        let centre = (rect.x + rect.width / 2, rect.y + rect.height / 2);
-        assert_eq!(palette_hit(centre.0 as i32, centre.1 as i32), Some(*item));
-        assert!(!close_hit(centre.0 as i32, centre.1 as i32));
-        assert_eq!(item.tooltip(&brush), tip);
-        assert!(rect.width >= 24 && rect.height >= 24, "{item:?} is a usable target");
-        assert!(rect.x >= ox && rect.y >= oy && rect.x + rect.width <= ox + palette.width() && rect.y + rect.height <= oy + palette.height());
-        for (other, other_rect) in &items[index + 1..] {
-            let apart = rect.x + rect.width <= other_rect.x || other_rect.x + other_rect.width <= rect.x
-                || rect.y + rect.height <= other_rect.y || other_rect.y + other_rect.height <= rect.y;
-            assert!(apart, "{item:?} overlaps {other:?}");
-        }
-    }
-    for kind in ToolKind::ALL {
-        assert!(items.iter().any(|(item, _)| *item == PaletteItem::Tool(kind)), "{kind:?} missing");
-    }
-    assert!(palette.width() <= 560 && palette.height() <= 90, "compact: {palette:?}");
-    assert_eq!(palette_hit(1000, 1000), None);
 }
 
 #[test]
@@ -154,26 +371,15 @@ fn brush_sizes_step_through_presets_clamp_and_stay_per_tool_family() {
 #[test]
 fn size_tooltip_names_the_active_tool_family_and_its_current_size() {
     let mut brush = Brush::default();
+    let config = Config::default();
     brush.apply(CanvasKey::Tool(ToolKind::Eraser));
-    assert_eq!(PaletteItem::Size.tooltip(&brush), "Eraser size: 24 px ([ ] or the mouse wheel)");
-    assert_eq!(PaletteItem::Smaller.tooltip(&brush), "Smaller eraser ([ or -, or scroll down)");
-    assert_eq!(PaletteItem::Larger.tooltip(&brush), "Larger eraser (] or +, or scroll up)");
+    assert_eq!(PaletteItem::Size.tooltip(&brush, &config), "Eraser size: 24 px · click to adjust ([ ] or the mouse wheel)");
+    assert_eq!(PaletteItem::Smaller.tooltip(&brush, &config), "Smaller eraser ([ or -, or scroll down)");
+    assert_eq!(PaletteItem::Larger.tooltip(&brush, &config), "Larger eraser (] or +, or scroll up)");
     brush.apply(CanvasKey::Tool(ToolKind::Highlighter));
     brush.apply(CanvasKey::Larger);
-    assert_eq!(PaletteItem::Size.tooltip(&brush), "Highlighter size: 32 px ([ ] or the mouse wheel)");
-    assert_eq!(PaletteItem::Smaller.tooltip(&brush), "Thinner highlighter ([ or -, or scroll down)");
-}
-
-#[test]
-fn drawing_palette_has_a_visible_distinct_close_action_and_the_freeze_binding() {
-    let (x, y) = PALETTE_ORIGIN;
-    assert!(close_hit(x as i32 + 20, y as i32 + 20));
-    assert!(!close_hit(x as i32 - 1, y as i32 + 20));
-    assert!(!close_hit(x as i32 + 40, y as i32 + 20));
-    assert_eq!(palette_hit(x as i32 + 20, y as i32 + 20), None);
-    assert_eq!(render_palette(&Brush::default()).pixel(20, 20), Some([255, 255, 255, 255]));
-    let config = Config::parse("[shortcuts]\nfreeze_canvas = \"Alt+F4\"").unwrap();
-    assert_eq!(close_tooltip(&config), "Close drawing and discard marks (Alt+F4)");
+    assert_eq!(PaletteItem::Size.tooltip(&brush, &config), "Highlighter size: 32 px · click to adjust ([ ] or the mouse wheel)");
+    assert_eq!(PaletteItem::Smaller.tooltip(&brush, &config), "Thinner highlighter ([ or -, or scroll down)");
 }
 
 #[test]
@@ -471,17 +677,13 @@ fn ring_follows_the_pointer_and_size_but_never_reaches_the_recording() {
     assert_eq!(board.ring().unwrap(), &brush_ring(FramePoint { x: 210, y: 150 }, 24, None, board.canvas().base().size, screen).unwrap());
     window.sync(&mut board);
 
-    // Over the palette the ring hides and the tooltip explains the control.
-    let (item, rect) = palette_items().find(|(item, _)| *item == PaletteItem::Redo).unwrap();
-    board.hover(Some(PreviewPoint { x: (rect.x + 5) as i32, y: (rect.y + 5) as i32 }));
+    // Entering the detached panel hides the drawing ring and exposes its hover tip.
+    board.hover_control(Some(PaletteItem::Redo));
     assert!(board.ring().is_none());
-    assert_eq!(board.tooltip(&Config::default()), Some(item.tooltip(board.brush())));
+    assert_eq!(board.panel().tooltip(&Config::default()).as_deref(), Some("Redo (Ctrl+Y or Ctrl+Shift+Z)"));
     window.sync(&mut board);
-    board.hover(Some(PreviewPoint { x: PALETTE_ORIGIN.0 as i32 + 20, y: PALETTE_ORIGIN.1 as i32 + 20 }));
-    assert_eq!(board.tooltip(&Config::default()), Some(close_tooltip(&Config::default())));
-    board.hover(None);
-    assert!(board.ring().is_none() && board.tooltip(&Config::default()).is_none());
-    window.sync(&mut board);
+    board.hover_control(None);
+    assert!(board.ring().is_none() && board.panel().tooltip(&Config::default()).is_none());
 
     // Nothing drawn: the ring alone never produces a recording update.
     assert_eq!(board.take_recording_update(), None);
@@ -542,8 +744,8 @@ fn board_damage_keeps_the_retained_window_exact_through_every_tool_and_action() 
             board.key(key);
             window.sync(&mut board);
         }
-        for (item, rect) in palette_items() {
-            board.hover(Some(at((rect.x + 3) as i32, (rect.y + 3) as i32)));
+        for item in [PaletteItem::Undo, PaletteItem::Redo, PaletteItem::Clear] {
+            board.hover_control(Some(item));
             window.sync(&mut board);
             board.press_item(item);
             window.sync(&mut board);
@@ -563,13 +765,13 @@ fn history_actions_report_when_the_recording_must_update_now() {
     assert!(board.take_recording_update().unwrap().is_some());
     assert!(board.key(CanvasKey::Clear));
     assert_eq!(board.take_recording_update(), Some(None), "a cleared canvas records no ink");
-    assert!(board.press_item(PaletteItem::Undo));
+    assert_eq!(board.press_item(PaletteItem::Undo), BoardAction::MarksChanged);
     assert!(board.take_recording_update().unwrap().is_some());
-    assert!(board.press_item(PaletteItem::Redo));
+    assert_eq!(board.press_item(PaletteItem::Redo), BoardAction::MarksChanged);
     assert_eq!(board.take_recording_update(), Some(None));
     assert!(!board.key(CanvasKey::Redo), "nothing left to redo");
     assert!(!board.key(CanvasKey::Larger));
-    assert!(!board.press_item(PaletteItem::Size));
+    assert_eq!(board.press_item(PaletteItem::Size), BoardAction::Keep);
 }
 
 #[test]

@@ -2,14 +2,12 @@
 //! board that turns pointer and key input into marks and window damage.
 
 use recorder_interaction::{
-    Color, FramePoint, FrozenCanvas, Mark, PixelRect, PreviewPoint, PreviewRect, RgbaLayer, Size, Tool, brush_covers,
-    render_marks,
+    Color, FramePoint, FrozenCanvas, PixelRect, PreviewPoint, PreviewRect, RgbaLayer, Size, Tool, brush_covers,
 };
 
-use crate::config::Config;
-use crate::pixels::{blend_over, canvas_window_damage, compose_canvas_region_with, to_frame};
+use crate::pixels::{canvas_window_damage, compose_canvas_region_with, to_frame};
 use crate::session::Frame;
-use crate::toolbar::close_drawing_tooltip;
+use crate::canvas_controls::{PanelPress, PanelView, PaletteItem, RgbChannel};
 
 /// Colours on keys 1–6.
 pub const PALETTE: [Color; 6] = [
@@ -68,6 +66,7 @@ impl ToolKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CanvasKey {
     Tool(ToolKind),
+    Escape,
     /// Index into [`PALETTE`].
     Color(usize),
     Undo,
@@ -85,7 +84,7 @@ pub fn canvas_key(virtual_key: u32, ctrl: bool) -> Option<CanvasKey> {
 
 /// Maps a key press in the canvas window: P, H, L, A, R, O, E for tools,
 /// 1–6 (also numpad) for colours, Delete to clear, Ctrl+Z to undo and
-/// Ctrl+Y or Ctrl+Shift+Z to redo. Size keys arrive as characters
+/// Ctrl+Y or Ctrl+Shift+Z to redo and Esc to dismiss. Size keys arrive as characters
 /// ([`canvas_char`]). Alt combinations never reach here, so the global
 /// Ctrl+Alt shortcuts stay free.
 pub fn canvas_shortcut(virtual_key: u32, ctrl: bool, shift: bool) -> Option<CanvasKey> {
@@ -96,6 +95,7 @@ pub fn canvas_shortcut(virtual_key: u32, ctrl: bool, shift: bool) -> Option<Canv
         (0x5A, true) => Some(CanvasKey::Undo),
         (0x59, true) => Some(CanvasKey::Redo),
         (_, true) => None,
+        (0x1B, false) if !shift => Some(CanvasKey::Escape),
         (DELETE, false) => Some(CanvasKey::Clear),
         (0x31..=0x36, false) => Some(CanvasKey::Color((virtual_key - 0x31) as usize)),
         (NUMPAD_1..=0x66, false) => Some(CanvasKey::Color((virtual_key - NUMPAD_1) as usize)),
@@ -117,13 +117,15 @@ pub fn canvas_char(ch: char) -> Option<CanvasKey> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Brush {
     kind: ToolKind,
-    color: usize,
+    color: Color,
+    brush_type: ToolKind,
+    shape: ToolKind,
     sizes: [u32; 3],
 }
 
 impl Default for Brush {
     fn default() -> Self {
-        Self { kind: ToolKind::Pen, color: 0, sizes: DEFAULT_SIZES }
+        Self { kind: ToolKind::Pen, color: PALETTE[0], brush_type: ToolKind::Pen, shape: ToolKind::Rectangle, sizes: DEFAULT_SIZES }
     }
 }
 
@@ -137,9 +139,22 @@ impl Brush {
         self.sizes[self.kind.family()]
     }
 
+    pub(crate) fn brush_type(&self) -> ToolKind { self.brush_type }
+
+    pub(crate) fn shape(&self) -> ToolKind { self.shape }
+
+    pub(crate) fn color(&self) -> Color { self.color }
+
     /// The ink colour, `None` for the eraser.
     pub fn ink(&self) -> Option<Color> {
-        (self.kind != ToolKind::Eraser).then_some(PALETTE[self.color])
+        (self.kind != ToolKind::Eraser).then_some(self.color)
+    }
+
+    fn set_ink(&mut self, color: Color) {
+        self.color = color;
+        if self.kind == ToolKind::Eraser {
+            self.apply(CanvasKey::Tool(ToolKind::Pen));
+        }
     }
 
     /// Steps the selected tool's size through [`SIZES`], clamping at the ends.
@@ -153,13 +168,15 @@ impl Brush {
     /// A colour chosen while erasing switches back to the pen.
     pub fn apply(&mut self, key: CanvasKey) {
         match key {
-            CanvasKey::Tool(kind) => self.kind = kind,
-            CanvasKey::Color(index) if index < PALETTE.len() => {
-                self.color = index;
-                if self.kind == ToolKind::Eraser {
-                    self.kind = ToolKind::Pen;
+            CanvasKey::Tool(kind) => {
+                self.kind = kind;
+                match kind {
+                    ToolKind::Pen | ToolKind::Highlighter => self.brush_type = kind,
+                    ToolKind::Eraser => {},
+                    _ => self.shape = kind,
                 }
             }
+            CanvasKey::Color(index) if index < PALETTE.len() => self.set_ink(PALETTE[index]),
             CanvasKey::Smaller => self.resize(-1),
             CanvasKey::Larger => self.resize(1),
             _ => {}
@@ -167,7 +184,7 @@ impl Brush {
     }
 
     pub fn tool(&self) -> Tool {
-        let (color, width) = (PALETTE[self.color], self.size());
+        let (color, width) = (self.color, self.size());
         match self.kind {
             ToolKind::Pen => Tool::Pen { color, width },
             ToolKind::Highlighter => Tool::Highlighter { color, width },
@@ -179,268 +196,20 @@ impl Brush {
         }
     }
 
-    fn at_smallest(&self) -> bool {
+    pub(crate) fn at_smallest(&self) -> bool {
         self.size() <= SIZES[0]
     }
 
-    fn at_largest(&self) -> bool {
+    pub(crate) fn at_largest(&self) -> bool {
         self.size() >= SIZES[SIZES.len() - 1]
     }
 
     /// What the size controls change, for tooltips: (noun, thinner, thicker).
-    fn size_words(&self) -> (&'static str, &'static str, &'static str) {
+    pub(crate) fn size_words(&self) -> (&'static str, &'static str, &'static str) {
         match self.kind.family() {
             1 => ("highlighter", "Thinner", "Thicker"),
             2 => ("eraser", "Smaller", "Larger"),
             _ => ("stroke", "Thinner", "Thicker"),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PaletteItem {
-    Tool(ToolKind),
-    Color(usize),
-    Smaller,
-    /// Shows the current size; hovering explains how to change it.
-    Size,
-    Larger,
-    Undo,
-    Redo,
-    Clear,
-}
-
-impl PaletteItem {
-    /// What the control does and its shortcut, for the hover tip.
-    pub fn tooltip(self, brush: &Brush) -> String {
-        let (noun, thinner, thicker) = brush.size_words();
-        match self {
-            Self::Tool(ToolKind::Pen) => "Draw freehand (P)".into(),
-            Self::Tool(ToolKind::Highlighter) => "Highlight with translucent ink (H)".into(),
-            Self::Tool(ToolKind::Line) => "Draw a straight line (L) · hold Shift to snap to 45°".into(),
-            Self::Tool(ToolKind::Arrow) => "Draw an arrow (A) · hold Shift to snap to 45°".into(),
-            Self::Tool(ToolKind::Rectangle) => "Draw a rectangle outline (R) · hold Shift for a square".into(),
-            Self::Tool(ToolKind::Ellipse) => "Draw an ellipse outline (O) · hold Shift for a circle".into(),
-            Self::Tool(ToolKind::Eraser) => "Erase marks (E)".into(),
-            Self::Color(index) => format!("Select ink color ({})", index + 1),
-            Self::Smaller => format!("{thinner} {noun} ([ or -, or scroll down)"),
-            Self::Size => {
-                let mut name = noun.to_string();
-                name[..1].make_ascii_uppercase();
-                format!("{name} size: {} px ([ ] or the mouse wheel)", brush.size())
-            }
-            Self::Larger => format!("{thicker} {noun} (] or +, or scroll up)"),
-            Self::Undo => "Undo the last mark (Ctrl+Z)".into(),
-            Self::Redo => "Redo (Ctrl+Y or Ctrl+Shift+Z)".into(),
-            Self::Clear => "Clear all marks (Delete) · Ctrl+Z brings them back".into(),
-        }
-    }
-}
-
-/// Top-left corner of the palette in window pixels.
-pub const PALETTE_ORIGIN: (u32, u32) = (16, 16);
-const BUTTON: u32 = 40;
-const STEP: u32 = 46;
-/// Extra space between groups of related buttons.
-const GAP: u32 = 10;
-const ROW: u32 = 46;
-const TOOLS_X: u32 = STEP + GAP;
-const ACTIONS_X: u32 = TOOLS_X + ToolKind::ALL.len() as u32 * STEP + GAP;
-const SIZE_X: u32 = TOOLS_X + PALETTE.len() as u32 * STEP + GAP;
-const PALETTE_WIDTH: u32 = ACTIONS_X + 2 * STEP + BUTTON;
-const PALETTE_HEIGHT: u32 = ROW + BUTTON;
-
-/// Each control and its top-left corner inside the palette. The top row holds
-/// close, the tools, then history; the second row colours, then size.
-fn layout() -> impl Iterator<Item = (PaletteItem, u32, u32)> {
-    let tools = ToolKind::ALL.into_iter().enumerate().map(|(i, kind)| (PaletteItem::Tool(kind), TOOLS_X + i as u32 * STEP, 0));
-    let history = [PaletteItem::Undo, PaletteItem::Redo, PaletteItem::Clear].into_iter().enumerate()
-        .map(|(i, item)| (item, ACTIONS_X + i as u32 * STEP, 0));
-    let colors = (0..PALETTE.len()).map(|i| (PaletteItem::Color(i), TOOLS_X + i as u32 * STEP, ROW));
-    let size = [PaletteItem::Smaller, PaletteItem::Size, PaletteItem::Larger].into_iter().enumerate()
-        .map(|(i, item)| (item, SIZE_X + i as u32 * STEP, ROW));
-    tools.chain(history).chain(colors).chain(size)
-}
-
-fn window_rect(x: u32, y: u32) -> PixelRect {
-    PixelRect { x: PALETTE_ORIGIN.0 + x, y: PALETTE_ORIGIN.1 + y, width: BUTTON, height: BUTTON }
-}
-
-fn contains(r: PixelRect, x: i32, y: i32) -> bool {
-    (i64::from(r.x)..i64::from(r.x + r.width)).contains(&i64::from(x))
-        && (i64::from(r.y)..i64::from(r.y + r.height)).contains(&i64::from(y))
-}
-
-/// Palette controls and their window rectangles, after the close button.
-pub fn palette_items() -> impl Iterator<Item = (PaletteItem, PixelRect)> {
-    layout().map(|(item, x, y)| (item, window_rect(x, y)))
-}
-
-/// The palette control under a window pixel.
-pub fn palette_hit(x: i32, y: i32) -> Option<PaletteItem> {
-    palette_items().find(|(_, r)| contains(*r, x, y)).map(|(item, _)| item)
-}
-
-/// Close is first so it remains visible even on narrow captures.
-pub fn close_hit(x: i32, y: i32) -> bool {
-    contains(window_rect(0, 0), x, y)
-}
-
-pub fn close_tooltip(config: &Config) -> String {
-    close_drawing_tooltip(config)
-}
-
-/// Everything the palette picture depends on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PaletteView {
-    pub brush: Brush,
-    pub can_undo: bool,
-    pub can_redo: bool,
-    pub can_clear: bool,
-    pub hovered: Option<PaletteItem>,
-}
-
-impl PaletteView {
-    fn enabled(&self, item: PaletteItem) -> bool {
-        match item {
-            PaletteItem::Undo => self.can_undo,
-            PaletteItem::Redo => self.can_redo,
-            PaletteItem::Clear => self.can_clear,
-            PaletteItem::Smaller => !self.brush.at_smallest(),
-            PaletteItem::Larger => !self.brush.at_largest(),
-            _ => true,
-        }
-    }
-
-    fn selected(&self, item: PaletteItem) -> bool {
-        item == PaletteItem::Tool(self.brush.kind) || item == PaletteItem::Color(self.brush.color)
-    }
-}
-
-/// The palette strip with nothing to undo, to draw at [`PALETTE_ORIGIN`], highlighting `brush`.
-pub fn render_palette(brush: &Brush) -> RgbaLayer {
-    render_palette_view(&PaletteView { brush: *brush, can_undo: false, can_redo: false, can_clear: false, hovered: None })
-}
-
-/// The palette strip: selected tool and colour outlined, unavailable actions
-/// dimmed, the hovered control lighter.
-pub fn render_palette_view(view: &PaletteView) -> RgbaLayer {
-    let size = Size::new(PALETTE_WIDTH, PALETTE_HEIGHT).expect("non-empty");
-    let stride = size.width() as usize;
-    let mut background = vec![0u8; stride * size.height() as usize * 4];
-    let mut fill = |left: u32, top: u32, rgba: [u8; 4], outline: bool| {
-        for y in 0..BUTTON {
-            for x in 0..BUTTON {
-                let edge = x < 3 || y < 3 || x >= BUTTON - 3 || y >= BUTTON - 3;
-                let i = ((top + y) as usize * stride + (left + x) as usize) * 4;
-                background[i..i + 4].copy_from_slice(if outline && edge { &[255; 4] } else { &rgba });
-            }
-        }
-    };
-    fill(0, 0, [155, 32, 40, 250], false);
-    let mut icons = close_icon(BUTTON / 2);
-    for (item, left, top) in layout() {
-        let enabled = view.enabled(item);
-        let rgba = if enabled && view.hovered == Some(item) { [74, 74, 80, 245] } else { [45, 45, 48, 235] };
-        fill(left, top, rgba, view.selected(item));
-        icons.extend(icon(item, left, top, view, enabled));
-    }
-    if let Some((_, left, top)) = layout().find(|(item, ..)| *item == PaletteItem::Size) {
-        draw_number(&mut background, stride, left, top + 5, view.brush.size());
-    }
-    let background = RgbaLayer::from_pixels(size, background).expect("sized");
-    blend_over(&background, &render_marks(&icons, size))
-}
-
-fn close_icon(c: u32) -> Vec<Mark> {
-    let white = Color { r: 255, g: 255, b: 255 };
-    let at = |x: u32, y: u32| FramePoint { x, y };
-    vec![
-        Mark::Pen { color: white, width: 4, points: vec![at(c - 8, 12), at(c + 8, 28)] },
-        Mark::Pen { color: white, width: 4, points: vec![at(c + 8, 12), at(c - 8, 28)] },
-    ]
-}
-
-fn icon(item: PaletteItem, left: u32, top: u32, view: &PaletteView, enabled: bool) -> Vec<Mark> {
-    let white = if enabled { Color { r: 255, g: 255, b: 255 } } else { Color { r: 105, g: 105, b: 110 } };
-    let at = |x: u32, y: u32| FramePoint { x: left + x, y: top + y };
-    let (c, m) = (BUTTON / 2, BUTTON / 2);
-    match item {
-        PaletteItem::Tool(ToolKind::Pen) => {
-            vec![Mark::Pen { color: white, width: 4, points: vec![at(c - 10, 28), at(c - 3, 14), at(c + 3, 26), at(c + 10, 12)] }]
-        }
-        PaletteItem::Tool(ToolKind::Highlighter) => vec![Mark::Highlighter {
-            color: Color { r: 255, g: 210, b: 0 }, width: 12, points: vec![at(c - 9, m + 7), at(c + 9, m - 7)],
-        }],
-        PaletteItem::Tool(ToolKind::Line) => vec![Mark::Line { color: white, width: 3, from: at(c - 11, m + 9), to: at(c + 11, m - 9) }],
-        PaletteItem::Tool(ToolKind::Arrow) => vec![Mark::Arrow { color: white, width: 3, from: at(c - 11, 29), to: at(c + 11, 11) }],
-        PaletteItem::Tool(ToolKind::Rectangle) => {
-            vec![Mark::Rectangle { color: white, width: 2, from: at(c - 11, m - 8), to: at(c + 11, m + 8) }]
-        }
-        PaletteItem::Tool(ToolKind::Ellipse) => {
-            vec![Mark::Ellipse { color: white, width: 2, from: at(c - 12, m - 8), to: at(c + 12, m + 8) }]
-        }
-        PaletteItem::Tool(ToolKind::Eraser) => {
-            vec![Mark::Pen { color: Color { r: 255, g: 170, b: 190 }, width: 12, points: vec![at(c - 7, m), at(c + 7, m)] }]
-        }
-        PaletteItem::Color(n) => vec![Mark::Pen { color: PALETTE[n], width: 22, points: vec![at(c, m)] }],
-        PaletteItem::Smaller => vec![Mark::Line { color: white, width: 4, from: at(c - 9, m), to: at(c + 9, m) }],
-        PaletteItem::Larger => vec![
-            Mark::Line { color: white, width: 4, from: at(c - 9, m), to: at(c + 9, m) },
-            Mark::Line { color: white, width: 4, from: at(c, m - 9), to: at(c, m + 9) },
-        ],
-        PaletteItem::Size => {
-            // A dot preview under the number, capped to fit the button.
-            let color = view.brush.ink().unwrap_or(Color { r: 255, g: 255, b: 255 });
-            vec![Mark::Pen { color, width: view.brush.size().clamp(2, 12), points: vec![at(c, 28)] }]
-        }
-        PaletteItem::Undo => vec![Mark::Arrow { color: white, width: 3, from: at(c + 11, m), to: at(c - 11, m) }],
-        PaletteItem::Redo => vec![Mark::Arrow { color: white, width: 3, from: at(c - 11, m), to: at(c + 11, m) }],
-        PaletteItem::Clear => vec![
-            Mark::Rectangle { color: white, width: 2, from: at(c - 7, m - 4), to: at(c + 7, m + 11) },
-            Mark::Line { color: white, width: 3, from: at(c - 11, m - 8), to: at(c + 11, m - 8) },
-            Mark::Line { color: white, width: 2, from: at(c - 3, m - 12), to: at(c + 3, m - 12) },
-        ],
-    }
-}
-
-/// 3×5 digit glyphs, top row first, leftmost column in bit 2.
-const DIGITS: [[u8; 5]; 10] = [
-    [0b111, 0b101, 0b101, 0b101, 0b111],
-    [0b010, 0b110, 0b010, 0b010, 0b111],
-    [0b111, 0b001, 0b111, 0b100, 0b111],
-    [0b111, 0b001, 0b111, 0b001, 0b111],
-    [0b101, 0b101, 0b111, 0b001, 0b001],
-    [0b111, 0b100, 0b111, 0b001, 0b111],
-    [0b111, 0b100, 0b111, 0b101, 0b111],
-    [0b111, 0b001, 0b001, 0b001, 0b001],
-    [0b111, 0b101, 0b111, 0b101, 0b111],
-    [0b111, 0b101, 0b111, 0b001, 0b111],
-];
-
-/// Draws `value` in white, doubled glyphs, centred in the button at `left`.
-fn draw_number(pixels: &mut [u8], stride: usize, left: u32, top: u32, value: u32) {
-    const SCALE: u32 = 2;
-    let text = value.to_string();
-    let advance = 4 * SCALE;
-    let width = text.len() as u32 * advance - SCALE;
-    let start = left + BUTTON.saturating_sub(width) / 2;
-    for (n, digit) in text.bytes().enumerate() {
-        let glyph = DIGITS[usize::from(digit - b'0')];
-        for (row, bits) in glyph.iter().enumerate() {
-            for col in 0..3 {
-                if bits & (0b100 >> col) == 0 {
-                    continue;
-                }
-                for dy in 0..SCALE {
-                    for dx in 0..SCALE {
-                        let x = start + n as u32 * advance + col * SCALE + dx;
-                        let y = top + row as u32 * SCALE + dy;
-                        let i = (y as usize * stride + x as usize) * 4;
-                        pixels[i..i + 4].copy_from_slice(&[255; 4]);
-                    }
-                }
-            }
         }
     }
 }
@@ -512,19 +281,27 @@ const MAX_WINDOW_REGIONS: usize = 512;
 /// Mouse wheel units per notch.
 const WHEEL_NOTCH: i32 = 120;
 
-/// The frozen canvas with its brush, palette and ring, as one window shows
+/// What the shell must do after a canvas control gesture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BoardAction {
+    Keep,
+    MarksChanged,
+    Close,
+}
+
+/// The frozen canvas with its brush, controls and ring, as one window shows
 /// them. Input methods record which window pixels changed; the window
 /// recomposes only those ([`Board::take_damage`], [`Board::compose`]).
 pub struct Board {
     canvas: FrozenCanvas<Vec<u8>>,
     brush: Brush,
-    view: PaletteView,
-    palette: RgbaLayer,
+    empty_layer: RgbaLayer,
+    menu: Option<PaletteItem>,
+    hovered: Option<PaletteItem>,
+    focused: Option<PaletteItem>,
     screen: Size,
     pointer: Option<PreviewPoint>,
     pressed: bool,
-    over_close: bool,
-    hovered: Option<PaletteItem>,
     ring: Option<Ring>,
     ring_key: Option<(FramePoint, u32, Option<Color>)>,
     shift: bool,
@@ -538,17 +315,16 @@ impl Board {
     /// first damage is the whole window.
     pub fn new(frame: Frame, screen: Size) -> Self {
         let brush = Brush::default();
-        let view = PaletteView { brush, can_undo: false, can_redo: false, can_clear: false, hovered: None };
         Self {
             canvas: FrozenCanvas::new(frame, PreviewRect::new(0, 0, screen)),
             brush,
-            palette: render_palette_view(&view),
-            view,
+            empty_layer: RgbaLayer::new(Size::new(1, 1).expect("non-empty")),
+            menu: None,
+            hovered: None,
+            focused: None,
             screen,
             pointer: None,
             pressed: false,
-            over_close: false,
-            hovered: None,
             ring: None,
             ring_key: None,
             shift: false,
@@ -573,6 +349,8 @@ impl Board {
 
     /// Starts a mark with the current brush at a pointer press.
     pub fn begin(&mut self, at: PreviewPoint, shift: bool) {
+        self.dismiss_menu();
+        self.focused = None;
         self.pressed = true;
         self.shift = shift;
         self.pointer = Some(at);
@@ -626,19 +404,116 @@ impl Board {
         }
     }
 
-    /// A palette click. Returns whether the marks changed and the recording
-    /// should take them now.
-    pub fn press_item(&mut self, item: PaletteItem) -> bool {
-        match item {
-            PaletteItem::Tool(kind) => self.key(CanvasKey::Tool(kind)),
-            PaletteItem::Color(index) => self.key(CanvasKey::Color(index)),
-            PaletteItem::Smaller => self.key(CanvasKey::Smaller),
-            PaletteItem::Larger => self.key(CanvasKey::Larger),
-            PaletteItem::Size => false,
-            PaletteItem::Undo => self.key(CanvasKey::Undo),
-            PaletteItem::Redo => self.key(CanvasKey::Redo),
-            PaletteItem::Clear => self.key(CanvasKey::Clear),
+    pub fn panel(&self) -> PanelView {
+        PanelView {
+            brush: self.brush, can_undo: self.canvas.can_undo(), can_redo: self.canvas.can_redo(),
+            can_clear: self.canvas.can_clear(), menu: self.menu, hovered: self.hovered, focused: self.focused,
         }
+    }
+
+    pub fn hover_control(&mut self, item: Option<PaletteItem>) {
+        self.hovered = item;
+        if item.is_some() {
+            self.hover(None);
+        }
+    }
+
+    pub fn focus_control(&mut self, reverse: bool) {
+        let items = self.menu.map_or(PaletteItem::PRIMARY.as_slice(), PaletteItem::options);
+        let index = items.iter().position(|&item| self.focused == Some(item));
+        let next = match index {
+            Some(i) if reverse => (i + items.len() - 1) % items.len(),
+            Some(i) => (i + 1) % items.len(),
+            None if reverse => items.len() - 1,
+            None => 0,
+        };
+        self.focused = Some(items[next]);
+        if self.menu == Some(PaletteItem::CustomInk) {
+            self.hovered = None;
+        }
+    }
+
+    pub fn press_panel(&mut self, press: PanelPress) -> BoardAction {
+        match press {
+            PanelPress::Item(item) => self.press_item(item),
+            PanelPress::Channel(channel, value) => {
+                self.set_channel(channel, value);
+                BoardAction::Keep
+            }
+        }
+    }
+
+    /// Arrow keys edit only the focused, visible RGB channel.
+    pub fn step_channel(&mut self, step: i8) -> bool {
+        let Some(PaletteItem::Channel(channel)) = self.focused else { return false };
+        self.hovered = None;
+        self.set_channel(channel, channel.value(self.brush.color()).saturating_add_signed(step))
+    }
+
+    fn set_channel(&mut self, channel: RgbChannel, value: u8) -> bool {
+        if self.menu != Some(PaletteItem::CustomInk) { return false; }
+        self.focused = Some(PaletteItem::Channel(channel));
+        self.brush.set_ink(channel.with_value(self.brush.color(), value));
+        self.sync();
+        true
+    }
+
+    pub fn activate_control(&mut self) -> BoardAction {
+        self.focused.map_or(BoardAction::Keep, |item| self.press_item(item))
+    }
+
+    pub fn press_item(&mut self, item: PaletteItem) -> BoardAction {
+        if !self.panel().contains(item) {
+            return BoardAction::Keep;
+        }
+        self.focused = Some(item);
+        if !item.options().is_empty() {
+            if self.menu == Some(item) {
+                self.dismiss_menu();
+            } else {
+                let from_custom = self.menu == Some(PaletteItem::CustomInk);
+                self.menu = Some(item);
+                self.focused = if from_custom && item == PaletteItem::Ink { Some(PaletteItem::CustomInk) }
+                    else { item.options().first().copied() };
+            }
+            return BoardAction::Keep;
+        }
+        if matches!(item, PaletteItem::Channel(_)) {
+            return BoardAction::Keep;
+        }
+
+        if self.menu.is_some_and(|menu| menu.options().contains(&item)) {
+            // Keep the size stepper open for repeated changes.
+            if !matches!(item, PaletteItem::Smaller | PaletteItem::Larger) {
+                self.dismiss_menu();
+            }
+        } else {
+            self.menu = None;
+        }
+        let key = match item {
+            PaletteItem::Tool(kind) => CanvasKey::Tool(kind),
+            PaletteItem::Color(index) => CanvasKey::Color(index),
+            PaletteItem::Smaller => CanvasKey::Smaller,
+            PaletteItem::Larger => CanvasKey::Larger,
+            PaletteItem::Undo => CanvasKey::Undo,
+            PaletteItem::Redo => CanvasKey::Redo,
+            PaletteItem::Clear => CanvasKey::Clear,
+            PaletteItem::Close => return BoardAction::Close,
+            _ => unreachable!("dropdown triggers handled above"),
+        };
+        if self.key(key) { BoardAction::MarksChanged } else { BoardAction::Keep }
+    }
+
+    /// Escape consumes the dropdown first, without changing ink or history.
+    pub fn escape(&mut self) -> BoardAction {
+        if self.dismiss_menu() { BoardAction::Keep } else { BoardAction::Close }
+    }
+
+    fn dismiss_menu(&mut self) -> bool {
+        let Some(menu) = self.menu.take() else { return false };
+        self.focused = Some(if menu == PaletteItem::CustomInk { PaletteItem::Ink } else { menu });
+        self.hovered = self.hovered.filter(|item| !menu.options().contains(item));
+        true
     }
 
     /// A shortcut. Returns whether the marks changed and the recording
@@ -661,25 +536,16 @@ impl Board {
         changed
     }
 
-    /// The hover tip for the control under the pointer, hidden while drawing.
-    pub fn tooltip(&self, config: &Config) -> Option<String> {
-        if self.over_close {
-            Some(close_tooltip(config))
-        } else {
-            self.hovered.map(|item| item.tooltip(&self.brush))
-        }
-    }
-
     /// Drains the window rectangles to recompose; they may overlap.
     pub fn take_damage(&mut self) -> Vec<PixelRect> {
         std::mem::take(&mut self.damage)
     }
 
     /// Recomposes `dirty` of the window into premultiplied BGRA `out`, which
-    /// holds the whole window: frozen frame, marks, ring, then palette.
+    /// holds the whole frozen-frame window: base, marks, and brush ring.
     pub fn compose(&self, dirty: PixelRect, out: &mut [u8]) {
         let ring = self.ring.as_ref().map(|ring| (&ring.layer, ring.origin));
-        compose_canvas_region_with(self.canvas.base(), self.canvas.layer(), ring, &self.palette, PALETTE_ORIGIN,
+        compose_canvas_region_with(self.canvas.base(), self.canvas.layer(), ring, &self.empty_layer, (0, 0),
             self.screen, dirty, out);
     }
 
@@ -704,7 +570,7 @@ impl Board {
         }
     }
 
-    /// Turns state changes into window damage: marks, palette, ring.
+    /// Turns state changes into window damage: marks and ring.
     fn sync(&mut self) {
         let frame = self.canvas.base().size;
         let marks = self.canvas.take_damage_regions();
@@ -715,26 +581,7 @@ impl Board {
             }
         }
 
-        let pointer = self.pointer.filter(|_| !self.pressed);
-        self.over_close = pointer.is_some_and(|p| close_hit(p.x, p.y));
-        self.hovered = pointer.and_then(|p| palette_hit(p.x, p.y));
-        let view = PaletteView {
-            brush: self.brush,
-            can_undo: self.canvas.can_undo(),
-            can_redo: self.canvas.can_redo(),
-            can_clear: self.canvas.can_clear(),
-            hovered: self.hovered,
-        };
-        if view != self.view {
-            self.view = view;
-            self.palette = render_palette_view(&view);
-            let size = self.palette.size();
-            self.add_damage(PixelRect { x: PALETTE_ORIGIN.0, y: PALETTE_ORIGIN.1, width: size.width(), height: size.height() });
-        }
-
-        let on_controls = self.over_close || self.hovered.is_some();
         let key = self.pointer
-            .filter(|_| self.pressed || !on_controls)
             .and_then(|p| self.canvas.frame_point(p))
             .map(|center| (center, self.brush.size(), self.brush.ink()));
         if key != self.ring_key {

@@ -423,13 +423,7 @@ pub fn render_toolbar(orientation: Orientation, state: ToolbarSnapshot) -> RgbaL
                 marks.push(Mark::Pen { color: c, width: 5, points: vec![at(cx, cy)] });
             }
             ToolbarItem::FreezeCanvas => {
-                // Stylus / pen stroke.
-                let c = if disabled { muted } else { white };
-                marks.push(Mark::Pen {
-                    color: c,
-                    width: 3,
-                    points: vec![at(cx - 8, cy + 7), at(cx - 2, cy - 4), at(cx + 2, cy + 4), at(cx + 8, cy - 7)],
-                });
+                marks.extend(crate::canvas_controls::pencil(cx, cy, if disabled { muted } else { white }));
             }
             ToolbarItem::CursorTrail => {
                 // Fading comet trail dots + arrow tip.

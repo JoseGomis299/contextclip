@@ -1,9 +1,11 @@
 use std::time::{Duration, Instant};
 
-use recorder_interaction::{FramePoint, Size, render_trail};
+use recorder_interaction::{ComposedFrame, FramePoint, Size, render_trail};
 use recorder_library::{InputEventKind, MouseButtonKind};
 
 use recorder_app::camera::CameraOverlayState;
+use recorder_app::canvas::Board;
+use recorder_app::canvas_controls::{PaletteItem, PanelGrid};
 use recorder_app::input_hud::{CLICK_LIFETIME, KeyToken, MouseButton};
 use recorder_app::mapping::SourceMapping;
 use recorder_app::overlay_workspace::{
@@ -167,6 +169,41 @@ fn drain_input_suppresses_clicks_across_overlays_and_clears_settled_drag_origins
     );
     assert!(suppressed.recorded_events.is_empty());
     assert!(suppressed.hud_needs_draw && !suppressed.hud_visible);
+}
+
+#[test]
+fn drawing_dropdown_click_stays_out_of_hud_but_the_same_point_is_live_after_dismissal() {
+    let mut ws = OverlayWorkspace::new();
+    let area = work_area();
+    let grid = PanelGrid::new(area);
+    let tb = ToolbarState::new(area);
+    let bar = tb.rect(grid.toolbar_area(area));
+    ws.open_toolbar(tb.clone(), bar);
+    ws.open_input_hud(hd_mapping());
+    ws.canvas_open = true;
+    let size = Size::new(4, 4).unwrap();
+    let frame = ComposedFrame { id: 1, image: vec![], size, media_time: Duration::ZERO };
+    let mut board = Board::new(frame, size);
+    board.press_item(PaletteItem::Ink);
+    let expanded = grid.bounds(area, Some((&tb, bar)), board.panel());
+    let (_, option) = grid.items(board.panel()).find(|(item, _)| *item == PaletteItem::Color(3)).unwrap();
+    let (x, y) = (expanded.x + option.x as i32 + 3, expanded.y + option.y as i32 + 3);
+    let click = WorkspaceInput::Click { x, y, button: MouseButton::Left };
+    let mut to_frame = |x, y| Some(FramePoint { x: x as u32, y: y as u32 });
+    let now = Instant::now();
+    // Like the shell's pointer dispatch, drain against the presented bounds before
+    // committing the selection, which removes this swatch from the panel.
+    let hidden = ws.drain_input([click.clone()], &mut |x, y| expanded.contains(x, y), &mut to_frame, now);
+    assert!(hidden.recorded_events.is_empty());
+    assert!(!hidden.hud_needs_draw && !hidden.hud_visible);
+    board.press_item(PaletteItem::Color(3));
+    assert_eq!(board.take_recording_update(), None);
+    let collapsed = grid.bounds(area, Some((&tb, bar)), board.panel());
+    let shown = ws.drain_input([click], &mut |x, y| collapsed.contains(x, y), &mut to_frame, now);
+    assert_eq!(shown.recorded_events, [InputEventKind::Click {
+        button: MouseButtonKind::Left, x: x as u32, y: y as u32,
+    }]);
+    assert!(shown.hud_needs_draw && shown.hud_visible);
 }
 
 #[test]

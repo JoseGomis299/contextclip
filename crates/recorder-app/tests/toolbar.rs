@@ -2,7 +2,7 @@ use recorder_app::config::{Action, Config};
 use recorder_app::session::Phase;
 use recorder_app::sources::ScreenRect;
 use recorder_app::toolbar::{
-    DockEdge, Orientation, ToolbarItem, ToolbarPlacement, ToolbarSnapshot, ToolbarState, render_toolbar,
+    DockEdge, Orientation, ToolbarItem, ToolbarPlacement, ToolbarSnapshot, ToolbarState, items_for, render_toolbar,
 };
 
 fn screen() -> ScreenRect {
@@ -163,4 +163,12 @@ fn toolbar_renders_non_empty_pixels_for_both_orientations_and_states() {
     assert!(v.size().height() > v.size().width());
     assert!(h.pixels().chunks_exact(4).any(|px| px[3] > 200));
     assert!(v.pixels().chunks_exact(4).any(|px| px[3] > 200));
+
+    let (_, pencil) = items_for(Orientation::Horizontal).find(|(item, _)| *item == ToolbarItem::FreezeCanvas).unwrap();
+    let (x, y) = (pencil.x + pencil.width / 2, pencil.y + pencil.height / 2);
+    // The closed diagonal silhouette has a tip, square cap and open barrel.
+    for (px, py) in [(x - 8, y + 8), (x + 4, y - 8), (x + 8, y - 4)] {
+        assert_eq!(h.pixel(px, py), Some([244, 244, 245, 255]));
+    }
+    assert_ne!(h.pixel(x, y), Some([244, 244, 245, 255]));
 }
