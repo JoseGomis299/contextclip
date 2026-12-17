@@ -29,7 +29,7 @@ use windows::core::{PCWSTR, w};
 use crate::control::{Decision, shown};
 use crate::remote_setup::{SetupAnswer, SetupChecks};
 use crate::setup_ui::{
-    DEFAULT_HEIGHT, DEFAULT_WIDTH, FocusTarget, HitTarget, SetupLayout, SetupTab, SetupUiState,
+    DEFAULT_HEIGHT, DEFAULT_WIDTH, SetupEffects, SetupEvent, SetupKey, SetupOutcome, SetupSession,
 };
 use crate::sources::Source;
 
@@ -44,51 +44,27 @@ const CAPTION_COLOR_DARK: COLORREF = COLORREF(0x0022_1F1E);
 
 static REGISTER_CLASS: Once = Once::new();
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Outcome {
-    Running,
-    Confirmed,
-    Declined,
-    TimedOut,
-    Failed,
-}
-
-struct ScrollDrag {
-    grab_offset_y: f32,
-}
-
 struct Modal<'a> {
     client: &'a str,
     sources: &'a [Source],
-    deadline: Instant,
-    state: RefCell<SetupUiState>,
-    layout: RefCell<SetupLayout>,
+    session: RefCell<SetupSession<'a>>,
     dpi: Cell<f32>,
-    width_dip: Cell<f32>,
-    height_dip: Cell<f32>,
     renderer: RefCell<Option<render::Renderer>>,
     preview: RefCell<Option<preview::PreviewPool>>,
     picker_excluded: Cell<bool>,
     tracking_mouse: Cell<bool>,
-    scroll_drag: RefCell<Option<ScrollDrag>>,
     dirty: Cell<bool>,
-    outcome: Cell<Outcome>,
-    choice: Cell<Option<SetupAnswer>>,
+    outcome: RefCell<Option<SetupOutcome>>,
+    failed: Cell<bool>,
 }
 
 impl<'a> Modal<'a> {
-    fn recompute_layout(&self) {
-        let mut state = self.state.borrow_mut();
-        let w = self.width_dip.get();
-        let h = self.height_dip.get();
-        let layout = state.layout(self.sources, w, h);
-        state.clamp_scroll(layout.max_scroll);
-        let final_layout = state.layout(self.sources, w, h);
-        *self.layout.borrow_mut() = final_layout;
+    fn is_running(&self) -> bool {
+        !self.failed.get() && self.outcome.borrow().is_none()
     }
 
     fn sync_visible_previews(&self) {
-        let visible = self.layout.borrow().visible_source_indices();
+        let visible = self.session.borrow().visible_sources().to_vec();
         if let Ok(mut preview) = self.preview.try_borrow_mut()
             && let Some(pool) = preview.as_mut()
         {
@@ -104,11 +80,13 @@ impl<'a> Modal<'a> {
         if !self.dirty.replace(false) {
             return;
         }
-        let state = self.state.borrow();
-        let layout = self.layout.borrow();
+        let session = self.session.borrow();
         let preview_guard = self.preview.borrow();
         if let (Some(renderer), Some(pool)) = (self.renderer.borrow_mut().as_mut(), preview_guard.as_ref()) {
-            if renderer.draw(self.client, self.sources, &state, &layout, pool).is_err() {
+            if renderer
+                .draw(self.client, self.sources, session.state(), session.layout(), pool)
+                .is_err()
+            {
                 let mut rc = RECT::default();
                 if unsafe { GetClientRect(hwnd, &mut rc) }.is_ok() {
                     let _ = renderer.recover(
@@ -121,11 +99,38 @@ impl<'a> Modal<'a> {
         }
     }
 
-    fn finish(&self, hwnd: HWND, outcome: Outcome) {
-        if self.outcome.get() != Outcome::Running {
+    fn dispatch(&self, hwnd: HWND, event: SetupEvent) {
+        let effects = self.session.borrow_mut().handle(event, Instant::now());
+        self.apply_effects(hwnd, effects);
+    }
+
+    fn apply_effects(&self, hwnd: HWND, effects: SetupEffects) {
+        if let Some(capture) = effects.capture_mouse {
+            // SAFETY: `hwnd` is our modal window on its creating UI thread.
+            unsafe {
+                if capture {
+                    let _ = SetCapture(hwnd);
+                } else {
+                    let _ = ReleaseCapture();
+                }
+            }
+        }
+        if effects.visible_sources_changed {
+            self.sync_visible_previews();
+        }
+        if effects.redraw {
+            self.mark_dirty();
+        }
+        if let Some(outcome) = effects.outcome {
+            self.finish(hwnd, outcome);
+        }
+    }
+
+    fn finish(&self, hwnd: HWND, outcome: SetupOutcome) {
+        if !self.is_running() {
             return;
         }
-        self.outcome.set(outcome);
+        *self.outcome.borrow_mut() = Some(outcome);
         if let Ok(preview) = self.preview.try_borrow()
             && let Some(pool) = preview.as_ref()
         {
@@ -135,43 +140,21 @@ impl<'a> Modal<'a> {
         let _ = unsafe { DestroyWindow(hwnd) };
     }
 
-    fn switch_tab(&self, tab: SetupTab, focus_tab: bool) {
+    fn fail(&self, hwnd: HWND) {
+        self.failed.set(true);
+        if let Ok(preview) = self.preview.try_borrow()
+            && let Some(pool) = preview.as_ref()
         {
-            let mut state = self.state.borrow_mut();
-            state.set_tab(tab, self.sources);
-            if focus_tab {
-                state.focus = FocusTarget::Tab(tab);
-            }
+            pool.revoke();
         }
-        self.recompute_layout();
-        self.sync_visible_previews();
-        self.mark_dirty();
+        // SAFETY: terminates this modal window cleanly.
+        let _ = unsafe { DestroyWindow(hwnd) };
     }
 
-    fn scroll_to_track_y(&self, y: f32, grab_offset: f32) {
-        let (track, thumb, max_scroll) = {
-            let l = self.layout.borrow();
-            (l.scrollbar_track, l.scrollbar_thumb, l.max_scroll)
-        };
-        let (Some(track), Some(thumb)) = (track, thumb) else { return };
-        let travel = (track.height() - thumb.height()).max(1.0);
-        let ratio = ((y - grab_offset - track.top) / travel).clamp(0.0, 1.0);
-        self.state.borrow_mut().scroll_y = ratio * max_scroll;
-        self.recompute_layout();
-        self.sync_visible_previews();
-        self.mark_dirty();
-    }
-
+    #[cfg(test)]
     fn confirm(&self, hwnd: HWND) {
-        if Instant::now() >= self.deadline {
-            self.finish(hwnd, Outcome::TimedOut);
-            return;
-        }
-        let answer = self.state.borrow().build_answer(self.sources);
-        if let Some(answer) = answer {
-            self.choice.set(Some(answer));
-            self.finish(hwnd, Outcome::Confirmed);
-        }
+        let effects = self.session.borrow_mut().confirm_now(Instant::now());
+        self.apply_effects(hwnd, effects);
     }
 }
 
@@ -188,25 +171,19 @@ pub(super) fn ask(
     }
     register_class();
 
-    let state = SetupUiState::new(sources, initial, checks);
-    let initial_layout = state.layout(sources, DEFAULT_WIDTH, DEFAULT_HEIGHT);
+    let session = SetupSession::new(sources, initial, checks, deadline, DEFAULT_WIDTH, DEFAULT_HEIGHT);
     let modal = Modal {
         client,
         sources,
-        deadline,
-        state: RefCell::new(state),
-        layout: RefCell::new(initial_layout),
+        session: RefCell::new(session),
         dpi: Cell::new(96.0),
-        width_dip: Cell::new(DEFAULT_WIDTH),
-        height_dip: Cell::new(DEFAULT_HEIGHT),
         renderer: RefCell::new(None),
         preview: RefCell::new(None),
         picker_excluded: Cell::new(false),
         tracking_mouse: Cell::new(false),
-        scroll_drag: RefCell::new(None),
         dirty: Cell::new(true),
-        outcome: Cell::new(Outcome::Running),
-        choice: Cell::new(None),
+        outcome: RefCell::new(None),
+        failed: Cell::new(false),
     };
 
     // Temporarily disable owner for modal behavior and restore on drop.
@@ -278,26 +255,29 @@ pub(super) fn ask(
             .set(SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE).is_ok());
 
         if let Err(outcome) = initialize_window(&modal, hwnd) {
-            modal.finish(hwnd, outcome);
+            match outcome {
+                Some(outcome) => modal.finish(hwnd, outcome),
+                None => modal.fail(hwnd),
+            }
         }
     }
 
     let mut msg = MSG::default();
-    while modal.outcome.get() == Outcome::Running && unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+    while modal.is_running() && unsafe { IsWindow(Some(hwnd)) }.as_bool() {
         let got = unsafe { GetMessageW(&mut msg, None, 0, 0) };
         if got.0 <= 0 {
             if got.0 == 0 {
                 // Re-post WM_QUIT so the parent shell receives it after modal exit.
                 unsafe { PostQuitMessage(msg.wParam.0 as i32) };
             }
-            modal.finish(hwnd, Outcome::Declined);
+            modal.finish(hwnd, SetupOutcome::Cancelled);
             break;
         }
         unsafe {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        if modal.outcome.get() == Outcome::Running {
+        if modal.is_running() {
             modal.paint_if_dirty(hwnd);
         }
     }
@@ -308,11 +288,14 @@ pub(super) fn ask(
     modal.renderer.take();
     drop(owner_guard);
 
-    match modal.outcome.get() {
-        Outcome::Confirmed => modal.choice.take().ok_or_else(setup_failed),
-        Outcome::TimedOut => Err(Decision::TimedOut),
-        Outcome::Declined => Err(Decision::Declined),
-        Outcome::Failed | Outcome::Running => Err(setup_failed()),
+    if modal.failed.get() {
+        return Err(setup_failed());
+    }
+    match modal.outcome.borrow_mut().take() {
+        Some(SetupOutcome::Confirmed(answer)) => Ok(answer),
+        Some(SetupOutcome::TimedOut) => Err(Decision::TimedOut),
+        Some(SetupOutcome::Cancelled) => Err(Decision::Declined),
+        None => Err(setup_failed()),
     }
 }
 
@@ -338,35 +321,31 @@ fn register_class() {
     });
 }
 
-unsafe fn initialize_window(modal: &Modal<'_>, hwnd: HWND) -> Result<(), Outcome> {
+unsafe fn initialize_window(modal: &Modal<'_>, hwnd: HWND) -> Result<(), Option<SetupOutcome>> {
     unsafe {
         let dpi = GetDpiForWindow(hwnd).max(96) as f32;
         modal.dpi.set(dpi);
         resize_for_dpi(hwnd, dpi);
 
         let mut client_rc = RECT::default();
-        GetClientRect(hwnd, &mut client_rc).map_err(|_| Outcome::Failed)?;
+        GetClientRect(hwnd, &mut client_rc).map_err(|_| None)?;
         let phys_w = (client_rc.right - client_rc.left).max(1) as u32;
         let phys_h = (client_rc.bottom - client_rc.top).max(1) as u32;
-        modal.width_dip.set(phys_w as f32 * 96.0 / dpi);
-        modal.height_dip.set(phys_h as f32 * 96.0 / dpi);
-        modal.state.borrow_mut().ensure_selected_visible(
-            modal.sources,
-            modal.width_dip.get(),
-            modal.height_dip.get(),
-        );
-        modal.recompute_layout();
+        let width_dip = phys_w as f32 * 96.0 / dpi;
+        let height_dip = phys_h as f32 * 96.0 / dpi;
+        let deadline = modal.session.borrow().deadline();
 
-        let mut renderer = render::Renderer::new(hwnd, phys_w, phys_h, dpi).map_err(|_| Outcome::Failed)?;
+        let mut renderer = render::Renderer::new(hwnd, phys_w, phys_h, dpi).map_err(|_| None)?;
         renderer.ensure_icons(modal.sources);
         modal.renderer.replace(Some(renderer));
-        modal.preview.replace(Some(preview::PreviewPool::new(modal.deadline)));
+        modal.preview.replace(Some(preview::PreviewPool::new(deadline)));
+        modal.dispatch(hwnd, SetupEvent::Resize { width: width_dip, height: height_dip });
         modal.sync_visible_previews();
         if SetTimer(Some(hwnd), TIMER, preview::TICK_MS, None) == 0 {
-            return Err(Outcome::Failed);
+            return Err(None);
         }
-        if Instant::now() >= modal.deadline {
-            return Err(Outcome::TimedOut);
+        if Instant::now() >= deadline {
+            return Err(Some(SetupOutcome::TimedOut));
         }
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
@@ -461,14 +440,13 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 let phys_h = ((lparam.0 >> 16) & 0xFFFF) as u32;
                 if phys_w > 0 && phys_h > 0 {
                     let dpi = modal.dpi.get();
-                    modal.width_dip.set(phys_w as f32 * 96.0 / dpi);
-                    modal.height_dip.set(phys_h as f32 * 96.0 / dpi);
-                    modal.recompute_layout();
-                    modal.sync_visible_previews();
                     if let Some(renderer) = modal.renderer.borrow_mut().as_mut() {
                         let _ = renderer.resize(phys_w, phys_h, dpi);
                     }
-                    modal.mark_dirty();
+                    modal.dispatch(
+                        hwnd,
+                        SetupEvent::Resize { width: phys_w as f32 * 96.0 / dpi, height: phys_h as f32 * 96.0 / dpi },
+                    );
                 }
                 LRESULT(0)
             }
@@ -489,9 +467,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 LRESULT(0)
             }
             WM_TIMER if wparam.0 == TIMER => {
-                if Instant::now() >= modal.deadline {
-                    modal.finish(hwnd, Outcome::TimedOut);
-                } else if let Some(pool) = modal.preview.borrow_mut().as_mut()
+                modal.dispatch(hwnd, SetupEvent::TimerTick);
+                if modal.is_running()
+                    && let Some(pool) = modal.preview.borrow_mut().as_mut()
                     && pool.poll_updates()
                 {
                     modal.mark_dirty();
@@ -509,132 +487,42 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     let _ = TrackMouseEvent(&mut tme);
                 }
                 let (x, y) = lparam_dip(lparam, modal.dpi.get());
-                let drag_offset = modal.scroll_drag.borrow().as_ref().map(|d| d.grab_offset_y);
-                if let Some(grab_offset_y) = drag_offset {
-                    modal.scroll_to_track_y(y, grab_offset_y);
-                    return LRESULT(0);
-                }
-                let hit = modal.layout.borrow().hit_test(x, y);
-                let mut state = modal.state.borrow_mut();
-                if state.hover != hit {
-                    state.hover = hit;
-                    modal.mark_dirty();
-                }
+                modal.dispatch(hwnd, SetupEvent::MouseMove { x, y });
                 LRESULT(0)
             }
             WM_MOUSELEAVE => {
                 modal.tracking_mouse.set(false);
-                let mut state = modal.state.borrow_mut();
-                if state.hover.is_some() {
-                    state.hover = None;
-                    modal.mark_dirty();
-                }
+                modal.dispatch(hwnd, SetupEvent::MouseLeave);
                 LRESULT(0)
             }
             WM_MOUSEWHEEL => {
                 let delta = ((wparam.0 >> 16) as i16) as f32;
-                let max_scroll = modal.layout.borrow().max_scroll;
-                if max_scroll > 0.0 {
-                    let step = -(delta / 120.0) * 64.0;
-                    modal.state.borrow_mut().scroll_by(step, max_scroll);
-                    modal.recompute_layout();
-                    modal.sync_visible_previews();
-                    modal.mark_dirty();
-                }
+                let delta_y = -(delta / 120.0) * 64.0;
+                modal.dispatch(hwnd, SetupEvent::MouseWheel { delta_y });
                 LRESULT(0)
             }
             WM_LBUTTONDOWN => {
                 let (x, y) = lparam_dip(lparam, modal.dpi.get());
-                let hit = modal.layout.borrow().hit_test(x, y);
-                match hit {
-                    Some(HitTarget::ScrollbarThumb) => {
-                        let thumb = modal.layout.borrow().scrollbar_thumb;
-                        if let Some(thumb) = thumb {
-                            *modal.scroll_drag.borrow_mut() = Some(ScrollDrag { grab_offset_y: y - thumb.top });
-                            modal.state.borrow_mut().pressed = Some(HitTarget::ScrollbarThumb);
-                            SetCapture(hwnd);
-                            modal.mark_dirty();
-                        }
-                    }
-                    Some(HitTarget::ScrollbarTrack) => {
-                        let thumb_h = modal.layout.borrow().scrollbar_thumb.map(|t| t.height());
-                        if let Some(thumb_h) = thumb_h {
-                            modal.scroll_to_track_y(y, thumb_h * 0.5);
-                        }
-                    }
-                    other => {
-                        modal.state.borrow_mut().pressed = other;
-                        if other.is_some() {
-                            SetCapture(hwnd);
-                        }
-                        modal.mark_dirty();
-                    }
-                }
+                modal.dispatch(hwnd, SetupEvent::MouseDown { x, y });
                 LRESULT(0)
             }
             WM_LBUTTONUP => {
-                let _ = ReleaseCapture();
-                *modal.scroll_drag.borrow_mut() = None;
                 let (x, y) = lparam_dip(lparam, modal.dpi.get());
-                let released_on = modal.layout.borrow().hit_test(x, y);
-                let pressed = modal.state.borrow_mut().pressed.take();
-                modal.mark_dirty();
-
-                if pressed.is_some() && pressed == released_on {
-                    match released_on {
-                        Some(HitTarget::Tab(tab)) => modal.switch_tab(tab, true),
-                        Some(HitTarget::Card(idx)) => {
-                            let mut state = modal.state.borrow_mut();
-                            state.select_card(idx, modal.sources);
-                            state.focus = FocusTarget::Grid;
-                        }
-                        Some(HitTarget::Quality(q)) => {
-                            let mut state = modal.state.borrow_mut();
-                            state.set_quality(q);
-                            state.focus = FocusTarget::Quality(q);
-                        }
-                        Some(HitTarget::Option(ctrl)) => {
-                            {
-                                let mut state = modal.state.borrow_mut();
-                                state.toggle_option(ctrl);
-                                state.focus = FocusTarget::Option(ctrl);
-                            }
-                            modal.recompute_layout();
-                        }
-                        Some(HitTarget::Start) => modal.confirm(hwnd),
-                        Some(HitTarget::Cancel) => modal.finish(hwnd, Outcome::Declined),
-                        _ => {}
-                    }
-                }
+                modal.dispatch(hwnd, SetupEvent::MouseUp { x, y });
                 LRESULT(0)
             }
             WM_LBUTTONDBLCLK => {
                 let (x, y) = lparam_dip(lparam, modal.dpi.get());
-                let hit = modal.layout.borrow().hit_test(x, y);
-                if let Some(HitTarget::Card(idx)) = hit {
-                    modal.state.borrow_mut().select_card(idx, modal.sources);
-                    modal.confirm(hwnd);
-                }
+                modal.dispatch(hwnd, SetupEvent::DoubleClick { x, y });
                 LRESULT(0)
             }
             WM_CAPTURECHANGED => {
-                *modal.scroll_drag.borrow_mut() = None;
-                let mut state = modal.state.borrow_mut();
-                if state.pressed.take().is_some() {
-                    modal.mark_dirty();
-                }
+                modal.dispatch(hwnd, SetupEvent::CaptureLost);
                 LRESULT(0)
             }
             WM_SETCURSOR => {
                 if (lparam.0 & 0xFFFF) as u32 == HTCLIENT {
-                    let interactive = {
-                        let state = modal.state.borrow();
-                        match state.hover {
-                            None => false,
-                            Some(HitTarget::Start) => state.selected_source(modal.sources).is_some(),
-                            Some(_) => true,
-                        }
-                    };
+                    let interactive = modal.session.borrow().is_hover_interactive();
                     let cursor_id = if interactive { IDC_HAND } else { IDC_ARROW };
                     if let Ok(cursor) = LoadCursorW(None, cursor_id) {
                         SetCursor(Some(cursor));
@@ -644,73 +532,37 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_KEYDOWN => {
-                let vk = wparam.0 as u16;
-                if vk == VK_ESCAPE.0 {
-                    modal.finish(hwnd, Outcome::Declined);
-                    return LRESULT(0);
-                }
-                if vk == VK_TAB.0 {
-                    let reverse = (GetKeyState(i32::from(VK_SHIFT.0)) as u16 & 0x8000) != 0;
-                    modal.state.borrow_mut().cycle_focus(reverse, modal.sources);
-                    modal.mark_dirty();
-                    return LRESULT(0);
-                }
-                if vk == b'1' as u16 || vk == b'2' as u16 || vk == b'3' as u16 {
-                    let tab = match vk as u8 {
-                        b'1' => SetupTab::Screens,
-                        b'2' => SetupTab::Applications,
-                        _ => SetupTab::Audio,
-                    };
-                    modal.switch_tab(tab, false);
-                    return LRESULT(0);
-                }
-                if vk == VK_LEFT.0 || vk == VK_RIGHT.0 || vk == VK_UP.0 || vk == VK_DOWN.0 {
-                    let (dx, dy) = match vk {
-                        v if v == VK_LEFT.0 => (-1, 0),
-                        v if v == VK_RIGHT.0 => (1, 0),
-                        v if v == VK_UP.0 => (0, -1),
-                        _ => (0, 1),
-                    };
-                    {
-                        let mut state = modal.state.borrow_mut();
-                        state.move_grid_selection(dx, dy, modal.sources, modal.width_dip.get(), modal.height_dip.get());
-                        state.focus = FocusTarget::Grid;
+                let key = match wparam.0 as u16 {
+                    v if v == VK_ESCAPE.0 => Some(SetupKey::Escape),
+                    v if v == VK_TAB.0 => {
+                        let reverse = (GetKeyState(i32::from(VK_SHIFT.0)) as u16 & 0x8000) != 0;
+                        Some(SetupKey::Tab { reverse })
                     }
-                    modal.recompute_layout();
-                    modal.sync_visible_previews();
-                    modal.mark_dirty();
-                    return LRESULT(0);
-                }
-                if vk == VK_RETURN.0 || vk == VK_SPACE.0 {
-                    let focus = modal.state.borrow().focus;
-                    match focus {
-                        FocusTarget::Tab(tab) => modal.switch_tab(tab, false),
-                        FocusTarget::Quality(q) => {
-                            modal.state.borrow_mut().set_quality(q);
-                            modal.mark_dirty();
-                        }
-                        FocusTarget::Option(ctrl) => {
-                            modal.state.borrow_mut().toggle_option(ctrl);
-                            modal.recompute_layout();
-                            modal.mark_dirty();
-                        }
-                        FocusTarget::Start => modal.confirm(hwnd),
-                        FocusTarget::Cancel => modal.finish(hwnd, Outcome::Declined),
-                        FocusTarget::Grid if vk == VK_RETURN.0 => modal.confirm(hwnd),
-                        FocusTarget::Grid => {}
-                    }
+                    v if v == b'1' as u16 => Some(SetupKey::Digit1),
+                    v if v == b'2' as u16 => Some(SetupKey::Digit2),
+                    v if v == b'3' as u16 => Some(SetupKey::Digit3),
+                    v if v == VK_LEFT.0 => Some(SetupKey::Left),
+                    v if v == VK_RIGHT.0 => Some(SetupKey::Right),
+                    v if v == VK_UP.0 => Some(SetupKey::Up),
+                    v if v == VK_DOWN.0 => Some(SetupKey::Down),
+                    v if v == VK_RETURN.0 => Some(SetupKey::Enter),
+                    v if v == VK_SPACE.0 => Some(SetupKey::Space),
+                    _ => None,
+                };
+                if let Some(key) = key {
+                    modal.dispatch(hwnd, SetupEvent::KeyDown(key));
                     return LRESULT(0);
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_CLOSE => {
-                modal.finish(hwnd, Outcome::Declined);
+                modal.finish(hwnd, SetupOutcome::Cancelled);
                 LRESULT(0)
             }
             WM_DESTROY => {
                 let _ = KillTimer(Some(hwnd), TIMER);
-                if modal.outcome.get() == Outcome::Running {
-                    modal.outcome.set(Outcome::Declined);
+                if modal.is_running() {
+                    *modal.outcome.borrow_mut() = Some(SetupOutcome::Cancelled);
                 }
                 if let Ok(mut preview) = modal.preview.try_borrow_mut() {
                     if let Some(pool) = preview.take() {

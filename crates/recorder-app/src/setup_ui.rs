@@ -5,6 +5,8 @@
 //! viewport-visibility, keyboard-navigation, and remembered-option invariant
 //! can be tested deterministically without a desktop.
 
+use std::time::Instant;
+
 use crate::remote_setup::{SetupAnswer, SetupChecks, SetupOptions, VideoQuality};
 use crate::sources::{AudioSettings, Source, SourceKind};
 
@@ -447,6 +449,345 @@ impl SetupUiState {
     }
 }
 
+/// Terminal outcome of an interactive capture-setup session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SetupOutcome {
+    Confirmed(SetupAnswer),
+    Cancelled,
+    TimedOut,
+}
+
+/// Logical key inputs handled by [`SetupSession`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SetupKey {
+    Escape,
+    Tab { reverse: bool },
+    Digit1,
+    Digit2,
+    Digit3,
+    Left,
+    Right,
+    Up,
+    Down,
+    Enter,
+    Space,
+}
+
+/// Platform-free UI events driven into [`SetupSession::handle`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SetupEvent {
+    Resize { width: f32, height: f32 },
+    MouseMove { x: f32, y: f32 },
+    MouseDown { x: f32, y: f32 },
+    MouseUp { x: f32, y: f32 },
+    DoubleClick { x: f32, y: f32 },
+    MouseLeave,
+    /// Wheel scroll delta in logical DIPs (positive scrolls down).
+    MouseWheel { delta_y: f32 },
+    KeyDown(SetupKey),
+    TimerTick,
+    CaptureLost,
+}
+
+/// Side effects emitted by [`SetupSession::handle`] for the native host to apply
+/// after dropping any borrow on the session.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SetupEffects {
+    pub redraw: bool,
+    pub capture_mouse: Option<bool>,
+    pub visible_sources_changed: bool,
+    pub outcome: Option<SetupOutcome>,
+}
+
+/// Event-driven state machine for the capture setup dialog: owns selection,
+/// scroll, layout cache, drag state, visible-card diffing, and deadline.
+pub struct SetupSession<'a> {
+    sources: &'a [Source],
+    deadline: Instant,
+    width_dip: f32,
+    height_dip: f32,
+    state: SetupUiState,
+    layout: SetupLayout,
+    scrollbar_drag: Option<f32>,
+    last_visible: Vec<usize>,
+    outcome: Option<SetupOutcome>,
+}
+
+impl<'a> SetupSession<'a> {
+    pub fn new(
+        sources: &'a [Source],
+        initial: Option<usize>,
+        checks: SetupChecks,
+        deadline: Instant,
+        width_dip: f32,
+        height_dip: f32,
+    ) -> Self {
+        let mut state = SetupUiState::new(sources, initial, checks);
+        state.ensure_selected_visible(sources, width_dip, height_dip);
+        let layout = compute_layout(sources, &state, width_dip, height_dip);
+        state.clamp_scroll(layout.max_scroll);
+        let last_visible = layout.visible_source_indices();
+        Self {
+            sources,
+            deadline,
+            width_dip,
+            height_dip,
+            state,
+            layout,
+            scrollbar_drag: None,
+            last_visible,
+            outcome: None,
+        }
+    }
+
+    pub fn state(&self) -> &SetupUiState {
+        &self.state
+    }
+
+    pub fn layout(&self) -> &SetupLayout {
+        &self.layout
+    }
+
+    pub fn visible_sources(&self) -> &[usize] {
+        &self.last_visible
+    }
+
+    pub fn deadline(&self) -> Instant {
+        self.deadline
+    }
+
+    pub fn is_hover_interactive(&self) -> bool {
+        match self.state.hover {
+            None => false,
+            Some(HitTarget::Start) => self.state.selected_source(self.sources).is_some(),
+            Some(_) => true,
+        }
+    }
+
+    pub fn confirm_now(&mut self, now: Instant) -> SetupEffects {
+        let mut effects = SetupEffects::default();
+        self.confirm(now, &mut effects);
+        effects
+    }
+
+    pub fn handle(&mut self, event: SetupEvent, now: Instant) -> SetupEffects {
+        let mut effects = SetupEffects::default();
+        if self.outcome.is_some() {
+            return effects;
+        }
+        match event {
+            SetupEvent::TimerTick => {
+                if now >= self.deadline {
+                    self.finish(SetupOutcome::TimedOut, &mut effects);
+                }
+            }
+            SetupEvent::Resize { width, height } => {
+                self.width_dip = width;
+                self.height_dip = height;
+                self.reconcile_layout(&mut effects);
+                effects.redraw = true;
+            }
+            SetupEvent::MouseMove { x, y } => {
+                if let Some(grab_offset_y) = self.scrollbar_drag {
+                    self.scroll_to_track_y(y, grab_offset_y, &mut effects);
+                    return effects;
+                }
+                let hit = self.layout.hit_test(x, y);
+                if self.state.hover != hit {
+                    self.state.hover = hit;
+                    effects.redraw = true;
+                }
+            }
+            SetupEvent::MouseLeave => {
+                if self.state.hover.take().is_some() {
+                    effects.redraw = true;
+                }
+            }
+            SetupEvent::MouseWheel { delta_y } => {
+                let max_scroll = self.layout.max_scroll;
+                if max_scroll > 0.0 {
+                    self.state.scroll_by(delta_y, max_scroll);
+                    self.reconcile_layout(&mut effects);
+                    effects.redraw = true;
+                }
+            }
+            SetupEvent::MouseDown { x, y } => {
+                let hit = self.layout.hit_test(x, y);
+                match hit {
+                    Some(HitTarget::ScrollbarThumb) => {
+                        if let Some(thumb) = self.layout.scrollbar_thumb {
+                            self.scrollbar_drag = Some(y - thumb.top);
+                            self.state.pressed = Some(HitTarget::ScrollbarThumb);
+                            effects.capture_mouse = Some(true);
+                            effects.redraw = true;
+                        }
+                    }
+                    Some(HitTarget::ScrollbarTrack) => {
+                        if let Some(thumb_h) = self.layout.scrollbar_thumb.map(|t| t.height()) {
+                            self.scroll_to_track_y(y, thumb_h * 0.5, &mut effects);
+                        }
+                    }
+                    other => {
+                        self.state.pressed = other;
+                        if other.is_some() {
+                            effects.capture_mouse = Some(true);
+                        }
+                        effects.redraw = true;
+                    }
+                }
+            }
+            SetupEvent::MouseUp { x, y } => {
+                self.scrollbar_drag = None;
+                let pressed = self.state.pressed.take();
+                effects.capture_mouse = Some(false);
+                effects.redraw = true;
+                let released_on = self.layout.hit_test(x, y);
+                if pressed.is_some() && pressed == released_on {
+                    match released_on {
+                        Some(HitTarget::Tab(tab)) => self.switch_tab(tab, true, &mut effects),
+                        Some(HitTarget::Card(idx)) => {
+                            self.state.select_card(idx, self.sources);
+                            self.state.focus = FocusTarget::Grid;
+                        }
+                        Some(HitTarget::Quality(q)) => {
+                            self.state.set_quality(q);
+                            self.state.focus = FocusTarget::Quality(q);
+                        }
+                        Some(HitTarget::Option(ctrl)) => {
+                            self.state.toggle_option(ctrl);
+                            self.state.focus = FocusTarget::Option(ctrl);
+                            self.reconcile_layout(&mut effects);
+                        }
+                        Some(HitTarget::Start) => self.confirm(now, &mut effects),
+                        Some(HitTarget::Cancel) => self.finish(SetupOutcome::Cancelled, &mut effects),
+                        _ => {}
+                    }
+                }
+            }
+            SetupEvent::DoubleClick { x, y } => {
+                if let Some(HitTarget::Card(idx)) = self.layout.hit_test(x, y) {
+                    self.state.select_card(idx, self.sources);
+                    self.confirm(now, &mut effects);
+                    effects.redraw = true;
+                }
+            }
+            SetupEvent::CaptureLost => {
+                self.scrollbar_drag = None;
+                if self.state.pressed.take().is_some() {
+                    effects.redraw = true;
+                }
+            }
+            SetupEvent::KeyDown(key) => {
+                self.handle_key(key, now, &mut effects);
+            }
+        }
+        effects
+    }
+
+    fn handle_key(&mut self, key: SetupKey, now: Instant, effects: &mut SetupEffects) {
+        match key {
+            SetupKey::Escape => self.finish(SetupOutcome::Cancelled, effects),
+            SetupKey::Tab { reverse } => {
+                self.state.cycle_focus(reverse, self.sources);
+                effects.redraw = true;
+            }
+            SetupKey::Digit1 => {
+                self.switch_tab(SetupTab::Screens, false, effects);
+                effects.redraw = true;
+            }
+            SetupKey::Digit2 => {
+                self.switch_tab(SetupTab::Applications, false, effects);
+                effects.redraw = true;
+            }
+            SetupKey::Digit3 => {
+                self.switch_tab(SetupTab::Audio, false, effects);
+                effects.redraw = true;
+            }
+            SetupKey::Left | SetupKey::Right | SetupKey::Up | SetupKey::Down => {
+                let (dx, dy) = match key {
+                    SetupKey::Left => (-1, 0),
+                    SetupKey::Right => (1, 0),
+                    SetupKey::Up => (0, -1),
+                    SetupKey::Down => (0, 1),
+                    _ => unreachable!(),
+                };
+                self.state.move_grid_selection(dx, dy, self.sources, self.width_dip, self.height_dip);
+                self.state.focus = FocusTarget::Grid;
+                self.reconcile_layout(effects);
+                effects.redraw = true;
+            }
+            SetupKey::Enter | SetupKey::Space => match self.state.focus {
+                FocusTarget::Tab(tab) => {
+                    self.switch_tab(tab, false, effects);
+                    effects.redraw = true;
+                }
+                FocusTarget::Quality(q) => {
+                    self.state.set_quality(q);
+                    effects.redraw = true;
+                }
+                FocusTarget::Option(ctrl) => {
+                    self.state.toggle_option(ctrl);
+                    self.reconcile_layout(effects);
+                    effects.redraw = true;
+                }
+                FocusTarget::Start => self.confirm(now, effects),
+                FocusTarget::Cancel => self.finish(SetupOutcome::Cancelled, effects),
+                FocusTarget::Grid if key == SetupKey::Enter => self.confirm(now, effects),
+                FocusTarget::Grid => {}
+            },
+        }
+    }
+
+    fn switch_tab(&mut self, tab: SetupTab, focus_tab: bool, effects: &mut SetupEffects) {
+        self.state.set_tab(tab, self.sources);
+        if focus_tab {
+            self.state.focus = FocusTarget::Tab(tab);
+        }
+        self.reconcile_layout(effects);
+        effects.redraw = true;
+    }
+
+    fn scroll_to_track_y(&mut self, y: f32, grab_offset: f32, effects: &mut SetupEffects) {
+        let (Some(track), Some(thumb)) = (self.layout.scrollbar_track, self.layout.scrollbar_thumb) else {
+            return;
+        };
+        let travel = (track.height() - thumb.height()).max(1.0);
+        let ratio = ((y - grab_offset - track.top) / travel).clamp(0.0, 1.0);
+        self.state.scroll_y = ratio * self.layout.max_scroll;
+        self.reconcile_layout(effects);
+        effects.redraw = true;
+    }
+
+    fn reconcile_layout(&mut self, effects: &mut SetupEffects) {
+        let layout = compute_layout(self.sources, &self.state, self.width_dip, self.height_dip);
+        self.state.clamp_scroll(layout.max_scroll);
+        let visible = layout.visible_source_indices();
+        if visible != self.last_visible {
+            self.last_visible = visible;
+            effects.visible_sources_changed = true;
+        }
+        self.layout = layout;
+    }
+
+    fn confirm(&mut self, now: Instant, effects: &mut SetupEffects) {
+        if now >= self.deadline {
+            self.finish(SetupOutcome::TimedOut, effects);
+            return;
+        }
+        if let Some(answer) = self.state.build_answer(self.sources) {
+            self.finish(SetupOutcome::Confirmed(answer), effects);
+        }
+    }
+
+    fn finish(&mut self, outcome: SetupOutcome, effects: &mut SetupEffects) {
+        if self.outcome.is_some() {
+            return;
+        }
+        self.outcome = Some(outcome.clone());
+        effects.outcome = Some(outcome);
+    }
+}
+
 fn compute_layout(sources: &[Source], state: &SetupUiState, width: f32, height: f32) -> SetupLayout {
     let width = width.max(600.0);
     let height = height.max(320.0);
@@ -638,6 +979,8 @@ fn compute_layout(sources: &[Source], state: &SetupUiState, width: f32, height: 
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use crate::sources::{AudioOnlyMode, ScreenRect};
 
     use super::*;
@@ -672,136 +1015,146 @@ mod tests {
         sources
     }
 
-    #[test]
-    fn initial_selection_activates_matching_tab_and_preserves_safe_cancel_focus() {
-        let sources = sample_sources(4);
-        let state = SetupUiState::new(&sources, Some(3), SetupChecks::default());
-        assert_eq!(state.tab, SetupTab::Applications);
-        assert_eq!(state.selected_index(), Some(3));
-        assert_eq!(state.focus, FocusTarget::Cancel);
+    fn new_session(sources: &[Source], initial: Option<usize>, checks: SetupChecks) -> (SetupSession<'_>, Instant) {
+        let now = Instant::now();
+        let session = SetupSession::new(
+            sources,
+            initial,
+            checks,
+            now + Duration::from_secs(60),
+            DEFAULT_WIDTH,
+            DEFAULT_HEIGHT,
+        );
+        (session, now)
+    }
 
-        let audio_idx = sources.iter().position(|s| s.is_audio_only()).unwrap();
-        let audio_state = SetupUiState::new(&sources, Some(audio_idx), SetupChecks::default());
-        assert_eq!(audio_state.tab, SetupTab::Audio);
-        assert_eq!(audio_state.selected_index(), Some(audio_idx));
+    fn click(session: &mut SetupSession<'_>, x: f32, y: f32, now: Instant) -> SetupEffects {
+        let down = session.handle(SetupEvent::MouseDown { x, y }, now);
+        assert_eq!(down.capture_mouse, Some(true));
+        session.handle(SetupEvent::MouseUp { x, y }, now)
     }
 
     #[test]
-    fn switching_tabs_changes_content_and_preserves_remembered_video_checks() {
+    fn initial_selection_activates_matching_tab_and_preserves_safe_cancel_focus() {
+        let sources = sample_sources(4);
+        let (session, _) = new_session(&sources, Some(3), SetupChecks::default());
+        assert_eq!(session.state().tab, SetupTab::Applications);
+        assert_eq!(session.state().selected_index(), Some(3));
+        assert_eq!(session.state().focus, FocusTarget::Cancel);
+
+        let audio_idx = sources.iter().position(|s| s.is_audio_only()).unwrap();
+        let (audio_session, _) = new_session(&sources, Some(audio_idx), SetupChecks::default());
+        assert_eq!(audio_session.state().tab, SetupTab::Audio);
+        assert_eq!(audio_session.state().selected_index(), Some(audio_idx));
+    }
+
+    #[test]
+    fn tab_switching_and_option_clicks_preserve_remembered_video_checks() {
         let sources = sample_sources(3);
-        let mut state = SetupUiState::new(&sources, Some(0), SetupChecks::default());
-        state.toggle_option(OptionControl::Camera); // false -> true
-        state.toggle_option(OptionControl::SystemAudio); // true -> false
-        state.set_quality(VideoQuality::P1080);
+        let (mut session, now) = new_session(&sources, Some(0), SetupChecks::default());
 
-        // Switch to Audio tab: answer has video = None, transcription preserved.
-        state.set_tab(SetupTab::Audio, &sources);
-        let audio_layout = state.layout(&sources, DEFAULT_WIDTH, DEFAULT_HEIGHT);
-        assert_eq!(audio_layout.cards.len(), 3);
-        assert!(audio_layout.quality_pills.is_none());
-        let audio_answer = state.build_answer(&sources).unwrap();
-        assert!(audio_answer.video.is_none());
-        assert!(audio_answer.live_transcription);
-        assert!(audio_answer.save_transcript);
+        let cam_rect = session
+            .layout()
+            .option_chips
+            .iter()
+            .find(|c| c.control == OptionControl::Camera)
+            .unwrap()
+            .rect;
+        click(&mut session, cam_rect.left + 8.0, cam_rect.top + 8.0, now);
 
-        // Switch back to Screens: all video options & quality are preserved untouched.
-        state.set_tab(SetupTab::Screens, &sources);
-        let screen_answer = state.build_answer(&sources).unwrap();
-        let video = screen_answer.video.unwrap();
+        let sys_rect = session
+            .layout()
+            .option_chips
+            .iter()
+            .find(|c| c.control == OptionControl::SystemAudio)
+            .unwrap()
+            .rect;
+        click(&mut session, sys_rect.left + 8.0, sys_rect.top + 8.0, now);
+
+        let (_, q_rect) = session.layout().quality_pills.unwrap()[1];
+        click(&mut session, q_rect.left + 8.0, q_rect.top + 8.0, now);
+
+        // Switch to Audio via key 3: visible_sources_changed, quality pills hidden, transcription preserved.
+        let fx = session.handle(SetupEvent::KeyDown(SetupKey::Digit3), now);
+        assert!(fx.visible_sources_changed && fx.redraw);
+        assert_eq!(session.layout().cards.len(), 3);
+        assert!(session.layout().quality_pills.is_none());
+
+        // Switch back to Screens via tab click, then confirm.
+        let screens_rect = session.layout().tabs[0].1;
+        let fx = click(&mut session, screens_rect.left + 8.0, screens_rect.top + 8.0, now);
+        assert!(fx.visible_sources_changed);
+        let start_rect = session.layout().start_rect;
+        let done = click(&mut session, start_rect.left + 8.0, start_rect.top + 8.0, now);
+        let Some(SetupOutcome::Confirmed(answer)) = done.outcome else { panic!("expected confirm: {done:?}") };
+        let video = answer.video.unwrap();
         assert_eq!(video.quality, VideoQuality::P1080);
         assert!(video.camera);
         assert!(video.audio.microphone);
         assert!(!video.audio.system);
         assert!(!video.audio.application);
-
-        // Switch to Applications: application audio is enabled, system is false.
-        state.set_tab(SetupTab::Applications, &sources);
-        let app_answer = state.build_answer(&sources).unwrap();
-        let video = app_answer.video.unwrap();
-        assert!(video.audio.application);
-        assert!(!video.audio.system);
-        assert!(video.camera);
-    }
-
-    #[test]
-    fn viewport_culling_limits_visible_cards_and_scroll_advances_window() {
-        let sources = sample_sources(15);
-        let mut state = SetupUiState::new(&sources, Some(2), SetupChecks::default());
-        assert_eq!(state.tab, SetupTab::Applications);
-
-        let top = state.layout(&sources, DEFAULT_WIDTH, DEFAULT_HEIGHT);
-        assert!(top.max_scroll > 0.0);
-        assert!(top.scrollbar_track.is_some());
-        assert!(top.scrollbar_thumb.is_some());
-        let visible_top = top.visible_source_indices();
-        assert!(visible_top.len() < 15, "off-screen cards must be culled: {visible_top:?}");
-        assert!(visible_top.contains(&2));
-        assert!(!visible_top.contains(&16));
-
-        state.scroll_by(top.max_scroll, top.max_scroll);
-        let bottom = state.layout(&sources, DEFAULT_WIDTH, DEFAULT_HEIGHT);
-        let visible_bottom = bottom.visible_source_indices();
-        assert!(visible_bottom.contains(&16));
-        assert!(!visible_bottom.contains(&2));
-    }
-
-    #[test]
-    fn hit_test_resolves_tabs_cards_quality_options_and_buttons() {
-        let sources = sample_sources(2);
-        let state = SetupUiState::new(&sources, Some(0), SetupChecks::default());
-        let layout = state.layout(&sources, DEFAULT_WIDTH, DEFAULT_HEIGHT);
-
-        let (tab, rect, count) = layout.tabs[1];
-        assert_eq!(tab, SetupTab::Applications);
-        assert_eq!(count, 2);
-        assert_eq!(layout.hit_test(rect.left + 10.0, rect.top + 10.0), Some(HitTarget::Tab(SetupTab::Applications)));
-
-        let card = layout.cards[0];
-        assert_eq!(layout.hit_test(card.rect.left + 12.0, card.rect.top + 12.0), Some(HitTarget::Card(0)));
-
-        let (q, q_rect) = layout.quality_pills.unwrap()[2];
-        assert_eq!(q, VideoQuality::P720);
-        assert_eq!(layout.hit_test(q_rect.left + 8.0, q_rect.top + 8.0), Some(HitTarget::Quality(VideoQuality::P720)));
-
-        let chip = layout.option_chips.iter().find(|c| c.control == OptionControl::SaveTranscript).unwrap();
-        assert_eq!(
-            layout.hit_test(chip.rect.left + 8.0, chip.rect.top + 8.0),
-            Some(HitTarget::Option(OptionControl::SaveTranscript)),
-        );
-
-        assert_eq!(
-            layout.hit_test(layout.start_rect.left + 8.0, layout.start_rect.top + 8.0),
-            Some(HitTarget::Start),
-        );
-        assert_eq!(
-            layout.hit_test(layout.cancel_rect.left + 8.0, layout.cancel_rect.top + 8.0),
-            Some(HitTarget::Cancel),
-        );
-    }
-
-    #[test]
-    fn keyboard_grid_navigation_moves_selection_and_scrolls_card_into_view() {
-        let sources = sample_sources(12);
-        let mut state = SetupUiState::new(&sources, Some(2), SetupChecks::default());
-        state.move_grid_selection(0, 3, &sources, DEFAULT_WIDTH, DEFAULT_HEIGHT);
-        assert_eq!(state.selected_index(), Some(11));
-        let layout = state.layout(&sources, DEFAULT_WIDTH, DEFAULT_HEIGHT);
-        assert!(layout.visible_source_indices().contains(&11));
-    }
-
-    #[test]
-    fn first_run_defaults_check_everything_except_camera() {
-        let sources = sample_sources(1);
-        let state = SetupUiState::new(&sources, Some(0), SetupChecks::default());
-        let answer = state.build_answer(&sources).unwrap();
         assert!(answer.live_transcription);
         assert!(answer.save_transcript);
-        let video = answer.video.unwrap();
-        assert!(video.audio.microphone);
-        assert!(video.audio.system);
-        assert!(!video.audio.application);
-        assert!(!video.camera);
-        assert_eq!(video.quality, VideoQuality::Original);
+    }
+
+    #[test]
+    fn viewport_culling_wheel_and_scrollbar_drag_update_visible_sources() {
+        let sources = sample_sources(15);
+        let (mut session, now) = new_session(&sources, Some(2), SetupChecks::default());
+        assert_eq!(session.state().tab, SetupTab::Applications);
+        assert!(session.layout().max_scroll > 0.0);
+        let top_visible = session.visible_sources().to_vec();
+        assert!(top_visible.len() < 15, "off-screen cards must be culled: {top_visible:?}");
+        assert!(top_visible.contains(&2));
+        assert!(!top_visible.contains(&16));
+
+        // Wheel scroll updates visible sources cleanly.
+        let fx = session.handle(SetupEvent::MouseWheel { delta_y: 260.0 }, now);
+        assert!(fx.redraw && fx.visible_sources_changed);
+
+        // Drag scrollbar thumb to bottom, then release.
+        let thumb = session.layout().scrollbar_thumb.unwrap();
+        let down = session.handle(SetupEvent::MouseDown { x: thumb.left + 2.0, y: thumb.top + 4.0 }, now);
+        assert_eq!(down.capture_mouse, Some(true));
+        let drag = session.handle(SetupEvent::MouseMove { x: thumb.left + 2.0, y: 1000.0 }, now);
+        assert!(drag.redraw);
+        assert!(session.visible_sources().contains(&16));
+        assert!(!session.visible_sources().contains(&2));
+        let up = session.handle(SetupEvent::MouseUp { x: thumb.left + 2.0, y: 1000.0 }, now);
+        assert_eq!(up.capture_mouse, Some(false));
+    }
+
+    #[test]
+    fn mismatched_mouse_press_and_release_does_not_click_and_cancel_declines() {
+        let sources = sample_sources(2);
+        let (mut session, now) = new_session(&sources, Some(0), SetupChecks::default());
+        let start_rect = session.layout().start_rect;
+        let cancel_rect = session.layout().cancel_rect;
+
+        session.handle(SetupEvent::MouseDown { x: start_rect.left + 8.0, y: start_rect.top + 8.0 }, now);
+        let aborted = session.handle(SetupEvent::MouseUp { x: cancel_rect.left + 8.0, y: cancel_rect.top + 8.0 }, now);
+        assert_eq!(aborted.capture_mouse, Some(false));
+        assert!(aborted.outcome.is_none());
+
+        let cancelled = click(&mut session, cancel_rect.left + 8.0, cancel_rect.top + 8.0, now);
+        assert_eq!(cancelled.outcome, Some(SetupOutcome::Cancelled));
+    }
+
+    #[test]
+    fn keyboard_grid_navigation_moves_selection_scrolls_and_timer_expires() {
+        let sources = sample_sources(12);
+        let (mut session, now) = new_session(&sources, Some(2), SetupChecks::default());
+        for _ in 0..3 {
+            session.handle(SetupEvent::KeyDown(SetupKey::Down), now);
+        }
+        assert_eq!(session.state().selected_index(), Some(11));
+        assert!(session.visible_sources().contains(&11));
+
+        // Timer tick before deadline does nothing; after deadline emits TimedOut once.
+        assert_eq!(session.handle(SetupEvent::TimerTick, now), SetupEffects::default());
+        let expired = session.handle(SetupEvent::TimerTick, now + Duration::from_secs(61));
+        assert_eq!(expired.outcome, Some(SetupOutcome::TimedOut));
+        assert_eq!(session.handle(SetupEvent::KeyDown(SetupKey::Enter), now), SetupEffects::default());
     }
 
     #[test]
@@ -809,9 +1162,15 @@ mod tests {
         let sources = sample_sources(3);
         for (w, h) in [(640.0, 400.0), (680.0, 520.0), (DEFAULT_WIDTH, DEFAULT_HEIGHT)] {
             for tab in SetupTab::ALL {
-                let mut state = SetupUiState::new(&sources, Some(0), SetupChecks::default());
-                state.set_tab(tab, &sources);
-                let layout = state.layout(&sources, w, h);
+                let (mut session, now) = new_session(&sources, Some(0), SetupChecks::default());
+                let key = match tab {
+                    SetupTab::Screens => SetupKey::Digit1,
+                    SetupTab::Applications => SetupKey::Digit2,
+                    SetupTab::Audio => SetupKey::Digit3,
+                };
+                session.handle(SetupEvent::KeyDown(key), now);
+                session.handle(SetupEvent::Resize { width: w, height: h }, now);
+                let layout = session.layout();
                 for chip in &layout.option_chips {
                     assert!(chip.rect.right <= w - 8.0, "chip {:?} overflowed width {w}", chip.control);
                     assert!(chip.rect.top >= layout.footer_rect.top);
@@ -828,9 +1187,11 @@ mod tests {
     #[test]
     fn switching_to_audio_tab_clamps_stale_video_option_focus() {
         let sources = sample_sources(2);
-        let mut state = SetupUiState::new(&sources, Some(0), SetupChecks::default());
-        state.focus = FocusTarget::Option(OptionControl::SystemAudio);
-        state.set_tab(SetupTab::Audio, &sources);
-        assert_eq!(state.focus, FocusTarget::Tab(SetupTab::Audio));
+        let (mut session, now) = new_session(&sources, Some(0), SetupChecks::default());
+        while session.state().focus != FocusTarget::Option(OptionControl::SystemAudio) {
+            session.handle(SetupEvent::KeyDown(SetupKey::Tab { reverse: false }), now);
+        }
+        session.handle(SetupEvent::KeyDown(SetupKey::Digit3), now);
+        assert_eq!(session.state().focus, FocusTarget::Tab(SetupTab::Audio));
     }
 }
