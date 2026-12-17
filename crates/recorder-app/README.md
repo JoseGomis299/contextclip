@@ -2,9 +2,7 @@
 
 Windows tray shell (`video-prompting.exe`) wired to the real pipeline:
 `recorder-capture` (video), `recorder-audio` (WASAPI), `recorder-library`
-(packages) and `recorder-transcribe` (local Whisper). Standalone crate (own
-`[workspace]` and `Cargo.lock`) until the parent folds it into the root
-workspace.
+(packages) and `recorder-transcribe` (local Whisper).
 
 ## Use
 

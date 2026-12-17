@@ -1,19 +1,79 @@
 # Video Prompting
 
-A Windows-first screen recorder for preparing recordings for AI tools.
+A Windows-first Rust desktop screen recorder and MCP server built for preparing screen recordings, narration transcripts, annotated frames, and targeted screenshots for AI assistants.
 
-**Status:** implementation in progress. This workspace is not yet a recorder or an MCP server.
+## Workspace Crates
 
-## Development
+| Crate | Binary / Role |
+|---|---|
+| `crates/recorder-app` | `video-prompting.exe` — Windows tray app, global shortcuts, floating dockable toolbar, frozen annotation canvas, region screenshot picker, cursor trail, click & keystroke HUD, and local MCP approval pipe (`\\.\pipe\video-prompting-control`). |
+| `crates/recorder-mcp` | `video-prompting-mcp.exe` — stdio MCP server exposing metadata, search, review history, and per-call user-approved access to transcripts, screenshots, extracted video frames, video paths, and remote recording requests. |
+| `crates/recorder-capture` | Native Windows Graphics Capture (WGC) + Direct3D11 + Media Foundation H.264/AAC MP4 recorder with pause-excluded timeline, frame freezing, and RGBA overlay compositing. |
+| `crates/recorder-audio` | WASAPI microphone, process-tree application loopback, and opt-in system loopback capture plus WAV narration export. |
+| `crates/recorder-library` | Atomic local recording archive (`<root>/<32-hex id>/`), finalized-only listing, screenshots, transcripts, append-only timestamped reviews, and full-text search. |
+| `crates/recorder-transcribe` | Local `whisper.cpp` CLI runner (`16 kHz` mono WAV normalization -> `transcript.json`) outside the recording path. |
+| `crates/recorder-interaction` | Platform-free region selection, frozen canvas state, and software RGBA mark/trail rasterizer. |
+| `crates/recorder-session` | Shared pause-excluded `RecordingClock` timeline used across capture, audio, screenshots, and reviews. |
 
-Use Windows 11 with the Rust MSVC toolchain, Visual Studio C++ Build Tools, and a Windows SDK. If Cargo is not on PATH, add `%USERPROFILE%\.cargo\bin` for the current shell. Use a Visual Studio Developer shell if another tool supplies a `link.exe` earlier on PATH.
+## Build & Test
 
-Run the workspace tests from the repository root:
+Requires Windows 11 with the Rust MSVC toolchain, Visual Studio C++ Build Tools, and Windows 11 SDK (`10.0.26100.0` or newer).
 
 ```sh
+# Run the full workspace test suite
 cargo test --workspace
+
+# Build optimized release binaries:
+#   target\release\video-prompting.exe
+#   target\release\video-prompting-mcp.exe
+cargo build --workspace --release
 ```
 
-The workspace contains the recording timeline, artifact paths, and platform-independent region picker and annotation state. The [native single-frame probe](crates/recorder-capture/README.md) is a separate crate; it opens the Windows source picker and does not record audio or video.
+Hardware and OS-integration tests are `#[ignore]`d by default and can be run explicitly:
 
-The feature spec and verification log are in [odd/tasks/windows-recorder.md](odd/tasks/windows-recorder.md).
+```sh
+cargo test -p recorder-capture -- --ignored --test-threads=1
+cargo test -p recorder-audio -- --ignored --test-threads=1
+cargo test -p recorder-app --test control_pipe -- --ignored --test-threads=1
+cargo test -p recorder-app --test control_dialog -- --ignored --test-threads=1
+cargo test -p recorder-app --test hardware -- --ignored --test-threads=1
+```
+
+## Recording Workflow & Shortcuts
+
+Default shortcuts (configurable in `%APPDATA%\video-prompting\config.toml`):
+
+| Shortcut | Config key | Action |
+|---|---|---|
+| `Ctrl+Alt+R` | `start_stop` | Start / stop recording |
+| `Ctrl+Alt+P` | `pause_resume` | Pause / resume (pauses are excluded from media time) |
+| `Ctrl+Alt+S` | `screenshot` | Region screenshot linked to the invocation frame's media timestamp (`Enter` confirms, `Esc` cancels) |
+| `Ctrl+Alt+D` | `freeze_canvas` | Toggle frozen annotation canvas (`P` pen, `A` arrow, `E` eraser, `1`–`6` colors, `Ctrl+Z` undo; closing discards marks) |
+| `Ctrl+Alt+T` | `cursor_trail` | Toggle cursor trail |
+| `Ctrl+Alt+K` | `input_overlay` | Toggle visual click ripples & pressed-key HUD (on by default while recording; off unhooks global input hooks immediately for privacy) |
+
+- **Floating dockable toolbar:** appears while recording, docked centered at the top edge by default; drag the handle to move freely or dock to top, bottom, left, or right (flips horizontal/vertical automatically). Never steals focus (`WS_EX_NOACTIVATE`) and is hidden from capture (`WDA_EXCLUDEFROMCAPTURE`).
+- **Audio policy:** microphone on by default (`narration.wav` + MP4 track); window targets record only that process tree's application audio (never silently falling back to the global mix); monitor targets keep system audio muted unless enabled under `[audio]` in `config.toml`.
+- **Storage & Whisper:** recordings live in `VIDEO_PROMPTING_LIBRARY` (default `%USERPROFILE%\Videos\VideoPrompting`). Set `VIDEO_PROMPTING_WHISPER_CLI` and `VIDEO_PROMPTING_WHISPER_MODEL` to enable background local transcription after finalization; missing Whisper never blocks finalizing a recording.
+
+## MCP & AI Skill Integration (Gentle Shell / Pi)
+
+Point your MCP client to `target\release\video-prompting-mcp.exe` (stdio transport):
+
+```json
+{
+  "mcpServers": {
+    "video-prompting": {
+      "command": "C:\\Users\\joseg\\GitHub\\video-prompting\\target\\release\\video-prompting-mcp.exe",
+      "env": {
+        "VIDEO_PROMPTING_APP": "C:\\Users\\joseg\\GitHub\\video-prompting\\target\\release\\video-prompting.exe"
+      }
+    }
+  }
+}
+```
+
+- Every disclosure tool (`get_transcript`, `get_screenshot`, `get_frames`, `get_video`) and `start_recording` requires explicit local approval in `video-prompting.exe` (Allow/Deny dialog defaulting to Deny, auto-declined after 120 s, over a current-user-only local named pipe).
+- Pair the MCP server with the project skill in [skills/interpret-recordings/SKILL.md](skills/interpret-recordings/SKILL.md) so AI assistants read metadata first, minimize shared content, interpret click ripples and keystroke chips accurately, and save one timestamped review per analysis.
+
+The feature specification and verification log are in [odd/tasks/windows-recorder.md](odd/tasks/windows-recorder.md).

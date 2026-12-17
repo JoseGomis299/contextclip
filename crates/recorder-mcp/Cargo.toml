@@ -5,9 +5,6 @@ edition = "2024"
 publish = false
 description = "MCP stdio server exposing the local Video Prompting recording library with per-call user approval"
 
-# Standalone until the parent folds it into the root workspace (L7).
-[workspace]
-
 [[bin]]
 name = "video-prompting-mcp"
 path = "src/main.rs"

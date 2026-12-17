@@ -4,10 +4,6 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
-# Standalone during wave 1 (own Cargo.lock and target/); the parent folds it
-# into the root workspace at integration.
-[workspace]
-
 [dependencies]
 # Shared recording clock (pauses excluded); used read-only.
 recorder-session = { path = "../recorder-session" }

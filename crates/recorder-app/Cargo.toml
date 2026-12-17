@@ -5,9 +5,6 @@ edition = "2024"
 publish = false
 description = "Windows tray shell for the recorder: hotkeys, overlays and local confirmation"
 
-# Standalone until integration folds it into the root workspace.
-[workspace]
-
 [lib]
 path = "src/lib.rs"
 
