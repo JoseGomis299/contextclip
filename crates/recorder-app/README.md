@@ -23,6 +23,47 @@ workspace.
   after the video is finalized; if unavailable or failing, the recording is
   kept and a tray notice says why.
 
+## AI control channel (MCP)
+
+The app serves `\\.\pipe\video-prompting-control` for `video-prompting-mcp`
+(wire format: `crates/recorder-mcp/README.md`, "App control channel"). The
+protocol lives in `src/control.rs` (platform-free, tested with a fake
+decider); the pipe and dialogs in `src/win/control.rs`.
+
+- **Single instance.** The app claims the pipe name at start-up
+  (`FILE_FLAG_FIRST_PIPE_INSTANCE`). If another process already owns it, the
+  new instance logs that and exits with code 0 without serving anything.
+- **Access.** The pipe's DACL is protected and grants only the current user
+  (`D:P(A;;GA;;;<your SID>)`), and remote clients are rejected
+  (`PIPE_REJECT_REMOTE_CLIENTS`).
+- **Requests.** One JSON line per connection, at most 64 KiB; the app answers
+  one line `{"id", "approved", "error"?}` and disconnects. A malformed, invalid
+  or oversized request gets `approved: false` with an `error` and never shows a
+  dialog. Only yes/no answers cross the pipe, never recording content.
+- **`authorize_share`** shows a topmost Allow / Deny box (Deny is the default)
+  naming the client, the content kind (transcript, a screenshot, video frames,
+  the video file), the recording title and id, and the exact scope from the
+  request's `detail` (time range, screenshot number, frame count).
+- **`request_recording`** shows the start-recording confirmation with the
+  client, the currently selected source and the client's description. On
+  Yes the app starts recording that source; the reply is `approved: true`
+  only if recording actually started. With no source selected, or while
+  already recording, the reply is a refusal with an `error` (the tray asks
+  you to pick a source).
+- **Timeout.** A dialog left unanswered for 120 s closes itself and the
+  reply is `approved: false`.
+- **One dialog at a time.** A request arriving while another confirmation is
+  open is **declined, not queued**: `approved: false`, `error: "another
+  confirmation is already open in the app"`.
+- Control characters and bidirectional overrides in client-supplied text are
+  neutralised before display. Text longer than the limits (client 200,
+  title 500, description/detail 1000 characters) is refused, not truncated,
+  so the dialog always shows the whole request.
+
+Known limits: a client that connects and never sends a newline keeps one
+idle connection thread; named pipes are machine-global, so if another
+user's session already owns the name this app exits as "already running".
+
 ## Config (`%APPDATA%\video-prompting\config.toml`)
 
 ```toml
@@ -53,4 +94,8 @@ the microphone stays live.
 cargo test --manifest-path crates/recorder-app/Cargo.toml
 # ~5 s end-to-end: primary monitor + microphone into a temp library, deleted after.
 cargo test --manifest-path crates/recorder-app/Cargo.toml -- --ignored --test-threads=1
+# Control pipe only (real pipes, fake auto-deny decider, no dialogs):
+cargo test --manifest-path crates/recorder-app/Cargo.toml --test control_pipe -- --ignored
+# Shows a self-closing message box for ~1 s (auto-decline watchdog):
+cargo test --manifest-path crates/recorder-app/Cargo.toml --test control_dialog -- --ignored
 ```
