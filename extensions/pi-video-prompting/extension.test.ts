@@ -4,6 +4,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
+import type { Component, TUI, TuiMouseEvent } from "@earendil-works/pi-tui";
 import { createVideoPromptingExtension } from "./index.ts";
 import { listFinalizedIds, loadRecording, waitForNewRecording, waitForTranscript } from "./library.ts";
 import { waitForProcessing } from "./status.ts";
@@ -499,9 +500,10 @@ test("/rec prune refuses to run while Pi is watching or has staged an attachment
 	assert.equal((app.input() as { action: string }).action, "transform");
 });
 
-test("Alt+R and /rec open desktop setup; Pi shows no Rec button", async (t) => {
+test("Alt+R and /rec open desktop setup; plain Pi shows no Rec button", async (t) => {
 	const requests: RequestRecordingOptions[] = [];
 	const rec = mountRec(t, {
+		isGentleShell: () => false,
 		requestRecording: async (request) => {
 			requests.push(request);
 			return { id: "1", approved: false };
@@ -517,6 +519,59 @@ test("Alt+R and /rec open desktop setup; Pi shows no Rec button", async (t) => {
 	assert.deepEqual(rec.notifications, Array(2).fill(["Capture setup canceled.", "info"]));
 	assert.equal(rec.status(), undefined);
 	assert.deepEqual(rec.input(), { action: "continue" });
+});
+
+test("Gentle Shell shows the Rec button and an unmodified fullscreen click opens desktop setup", async (t) => {
+	const requests: RequestRecordingOptions[] = [];
+	const rec = mountRec(t, {
+		isGentleShell: () => true,
+		requestRecording: async (request) => {
+			requests.push(request);
+			return { id: "1", approved: false };
+		},
+	});
+	rec.emit("session_start");
+	const widget = rec.widgets.get("video-prompting-rec") as (tui: Pick<TUI, "mode" | "hasOverlay">, theme: unknown) => Component & { dispose?(): void };
+	assert.equal(typeof widget, "function");
+	let overlay = false;
+	const theme = { fg: (_color: string, label: string) => label };
+	const regular = widget({ mode: "regular", hasOverlay: () => overlay }, theme);
+	const fullscreen = widget({ mode: "fullscreen", hasOverlay: () => overlay }, theme);
+	const click: TuiMouseEvent = {
+		type: "click", button: "left", x: 2, y: 0, screenX: 2, screenY: 23, width: 80, height: 1,
+		alt: false, ctrl: false, shift: false, clickCount: 1,
+	};
+
+	assert.deepEqual(regular.render(80), ["Rec  Alt+R"]);
+	assert.equal(regular.handleMouse?.(click), undefined);
+	assert.deepEqual(fullscreen.render(80), ["[ Rec ]  Alt+R"]);
+	assert.deepEqual(fullscreen.render(6), []);
+	for (const miss of [{ ...click, width: 6 }, { ...click, x: 7 }, { ...click, y: 1 }, { ...click, button: "right" as const }, { ...click, shift: true }, { ...click, type: "drag" as const }]) {
+		assert.equal(fullscreen.handleMouse?.(miss), undefined);
+	}
+	overlay = true;
+	assert.deepEqual(fullscreen.render(80), []);
+	assert.equal(fullscreen.handleMouse?.(click), undefined);
+	overlay = false;
+	assert.deepEqual(fullscreen.handleMouse?.({ ...click, type: "press" }), { handled: true });
+	assert.deepEqual(requests, []);
+	assert.deepEqual(fullscreen.handleMouse?.(click), { handled: true });
+	await rec.shortcut();
+	assert.equal(requests.length, 1, "shortcut is guarded while the click's request is in flight");
+	assert.deepEqual(rec.notifications.splice(0), [
+		["A recording setup or request is already open in Video Prompting.", "warning"],
+		["Capture setup canceled.", "info"],
+	]);
+	await rec.shortcut();
+	await rec.run("  ");
+	const expected = { mode: "setup", description: "Recording for chat", client: "pi" };
+	assert.deepEqual(requests, [expected, expected, expected]);
+	assert.deepEqual(rec.notifications, Array(2).fill(["Capture setup canceled.", "info"]));
+	assert.equal(rec.status(), undefined);
+	assert.deepEqual(rec.input(), { action: "continue" });
+	fullscreen.dispose?.();
+	assert.deepEqual(fullscreen.render(80), []);
+	assert.equal(fullscreen.handleMouse?.(click), undefined);
 });
 
 test("direct arguments and aliases retain their request modes and descriptions", async (t) => {

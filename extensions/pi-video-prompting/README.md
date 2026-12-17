@@ -4,7 +4,7 @@ Records audio or screen video with `video-prompting.exe` and stages the finished
 
 ## Features
 
-- **`/rec`** or **`Alt+R`**: opens setup in Video Prompting, where you choose what to capture and start recording.
+- **`/rec`**, **`Alt+R`**, or the **Rec** button in Gentle Shell: opens setup in Video Prompting, where you choose what to capture and start recording. Plain Pi shows no Rec button; in regular terminal mode Gentle Shell shows `Rec  Alt+R` as a keyboard hint, not a button.
 - **Direct modes are unchanged:** use `/rec video` (`screen`), `/rec audio` (`mic`, `voice`), `/rec audio+sys` (`both`, `meeting`), or `/rec system` (`sys`) to request that mode directly with the existing confirmation.
 - **One Start action in setup:** sends `request_recording` over `\\.\pipe\video-prompting-control` (launching `video-prompting.exe` if needed). The source picker starts capture when you click **Start**, without a second confirmation.
 - **Live text while recording:** while a recording started from Pi runs, the provisional live transcript the app publishes is shown in a widget above the editor (`🎙 Live (provisional, not sent): …`, last 160 characters). It is never put in the editor or sent, and it disappears when recording stops, on `/rec clear`, or when the session ends.
@@ -30,6 +30,8 @@ receiving the list or authorizing deletion. There is no automatic pruning.
 ### Status file
 
 The app writes `<library_root>/.status/current.json` atomically: `{"version":1,"recording_id":"<32 hex>"|null,"state":"idle"|"recording"|"processing"|"done"|"failed","step":string|null,"live_text":string|null,"updated_unix_ms":number}`. Pi polls it every 250 ms (no `fs.watch`) only while a `/rec` recording is pending, and follows only a recording that was not already finalized when `/rec` started. Missing, partial, or corrupt files and any `version` other than `1` are ignored; control characters in `step`/`live_text` are replaced before display. The library root is `VIDEO_PROMPTING_LIBRARY` or `%USERPROFILE%\Videos\VideoPrompting`.
+
+The Rec button is registered only when Gentle Shell launches Pi (`PI_PROGRAM_STATUS_APP=gentle-shell`). It uses Pi 1.6.0’s documented fullscreen component mouse dispatch (`docs/tui.md`, “Handle mouse input”) and the extension widget slot; it does not replace the editor or footer. Gentle Shell 5.4.0-1.6.0 bundles that Pi version.
 
 ## Enable in Gentle Shell / Pi
 
