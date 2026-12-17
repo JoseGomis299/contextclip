@@ -362,19 +362,33 @@ fn draw_key_hud(pixels: &mut [u8], w: u32, h: u32, chips: &[&KeyChip], now: Inst
     const BOTTOM_MARGIN: u32 = 24;
 
     let chip_h = GLYPH_H + PAD_Y * 2;
-    let widths: Vec<u32> = chips
+    let all_widths: Vec<u32> = chips
         .iter()
         .map(|chip| {
             let n = chip.text.chars().count().max(1) as u32;
             PAD_X * 2 + n * CHAR_STEP - SCALE
         })
         .collect();
-    let total_w: u32 = widths.iter().sum::<u32>() + CHIP_GAP * (chips.len() as u32 - 1);
+    // Keep the newest chips that fit within the layer width.
+    let max_w = w.saturating_sub(16);
+    let mut start = chips.len();
+    let mut total_w = 0u32;
+    while start > 0 {
+        let next_w = all_widths[start - 1];
+        let added = if start == chips.len() { next_w } else { next_w + CHIP_GAP };
+        if total_w + added > max_w && start < chips.len() {
+            break;
+        }
+        total_w += added;
+        start -= 1;
+    }
+    let chips = &chips[start..];
+    let widths = &all_widths[start..];
 
     let mut cur_x = if total_w < w { (w - total_w) / 2 } else { 8 };
     let top_y = h.saturating_sub(chip_h + BOTTOM_MARGIN);
 
-    for (chip, &chip_w) in chips.iter().zip(&widths) {
+    for (chip, &chip_w) in chips.iter().zip(widths) {
         if cur_x + chip_w > w {
             break;
         }

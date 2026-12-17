@@ -703,8 +703,10 @@ impl App {
             return;
         }
         let window = self.mapping();
-        match (Overlay::create(Kind::ClickThrough, window.bounds()), InputHooks::install()) {
-            (Ok(overlay), Ok(hooks)) => {
+        let started = Overlay::create(Kind::ClickThrough, window.bounds())
+            .and_then(|overlay| InputHooks::install().map(|hooks| (overlay, hooks)));
+        match started {
+            Ok((overlay, hooks)) => {
                 self.input_hud = Some(InputHud {
                     overlay,
                     window,
@@ -715,29 +717,37 @@ impl App {
                 // SAFETY: timer on our own window, killed when input HUD closes.
                 unsafe { SetTimer(self.hwnd, INPUT_TIMER, 33, None) };
             }
-            (Err(error), _) | (_, Err(error)) => {
+            Err(error) => {
                 self.warn(&format!("cannot show clicks and keys overlay: {error}"));
+                let _ = self.controller.handle(Request::ToggleInputOverlay);
+                self.redraw_toolbar();
             }
         }
     }
 
     fn tick_input_hud(&mut self) {
         let video = self.mapping();
-        let toolbar_rect = self.toolbar.as_ref().map(|tb| tb.rect);
+        let suppress_all = self.picker.is_some();
+        let canvas_origin = self.canvas.as_ref().map(|_| self.mapping().bounds());
         let Some(hud) = self.input_hud.as_mut() else { return };
         let now = Instant::now();
         for event in hud.hooks.drain() {
+            if suppress_all {
+                continue;
+            }
             match event {
                 RawInput::Click { x, y, button } => {
-                    let on_toolbar = toolbar_rect.is_some_and(|r| {
-                        x >= r.x && x < r.x + r.width as i32 && y >= r.y && y < r.y + r.height as i32
-                    });
-                    if !on_toolbar {
+                    let on_toolbar = self.toolbar.as_ref().is_some_and(|tb| tb.state.covers_click(tb.rect, x, y));
+                    let on_canvas_palette = canvas_origin.is_some_and(|b| palette_hit(x - b.x, y - b.y).is_some());
+                    if !on_toolbar && !on_canvas_palette {
                         hud.state.push_click(x, y, button, now);
                     }
                 }
                 RawInput::Key(token) => hud.state.push_key(token, now),
             }
+        }
+        if let Some(tb) = self.toolbar.as_mut() {
+            tb.state.clear_settled_drag_origin();
         }
         hud.state.prune(now);
         if hud.state.is_empty() && !hud.visible {
