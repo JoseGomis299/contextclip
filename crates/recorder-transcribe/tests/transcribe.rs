@@ -1,0 +1,295 @@
+use std::f32::consts::PI;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use recorder_transcribe::{
+    AudioSource, TranscribeError, Transcript, TranscriptSegment, TranscriptionRequest,
+    TranscriptionStatus, Unavailable, WhisperConfig, downmix_resample, normalize_wav,
+    parse_whisper_json, transcribe,
+};
+
+fn fixture() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/whisper-output.json")
+}
+
+fn expected_fixture_transcript(origin_ms: u64) -> Transcript {
+    Transcript {
+        language: Some("es".to_owned()),
+        segments: vec![
+            TranscriptSegment {
+                start_ms: origin_ms,
+                end_ms: origin_ms + 3240,
+                source: AudioSource::Microphone,
+                text: "Vamos a grabar la pantalla.".to_owned(),
+            },
+            TranscriptSegment {
+                start_ms: origin_ms + 4000,
+                end_ms: origin_ms + 7520,
+                source: AudioSource::Microphone,
+                text: "Ahora pausamos y guardamos una captura.".to_owned(),
+            },
+        ],
+    }
+}
+
+fn write_wav(path: &Path, spec: hound::WavSpec, frames: usize, sample: impl Fn(usize, u16) -> f32) {
+    let mut writer = hound::WavWriter::create(path, spec).unwrap();
+    for i in 0..frames {
+        for ch in 0..spec.channels {
+            let v = sample(i, ch);
+            match spec.sample_format {
+                hound::SampleFormat::Float => writer.write_sample(v).unwrap(),
+                hound::SampleFormat::Int => writer.write_sample((v * 32768.0) as i16).unwrap(),
+            }
+        }
+    }
+    writer.finalize().unwrap();
+}
+
+fn read_mono16(path: &Path) -> (hound::WavSpec, Vec<f32>) {
+    let mut reader = hound::WavReader::open(path).unwrap();
+    let spec = reader.spec();
+    let samples = reader.samples::<i16>().map(|s| s.unwrap() as f32 / 32768.0).collect();
+    (spec, samples)
+}
+
+#[test]
+fn parses_whisper_cpp_json_with_origin_offset_trimming_and_dropping_empty_segments() {
+    let json = std::fs::read(fixture()).unwrap();
+    let transcript =
+        parse_whisper_json(&json, AudioSource::Microphone, Duration::from_millis(15_000)).unwrap();
+    assert_eq!(transcript, expected_fixture_transcript(15_000));
+}
+
+#[test]
+fn transcripts_are_the_library_types_so_they_store_without_conversion() {
+    let transcript: recorder_library::Transcript = expected_fixture_transcript(0);
+    let source: recorder_library::AudioSource = transcript.segments[0].source;
+    assert_eq!(source, recorder_library::AudioSource::Microphone);
+}
+
+#[test]
+fn transcript_serializes_with_shared_field_names() {
+    let json = serde_json::to_value(expected_fixture_transcript(0)).unwrap();
+    assert_eq!(json["language"], "es");
+    assert_eq!(json["segments"][1]["start_ms"], 4000);
+    assert_eq!(json["segments"][1]["end_ms"], 7520);
+    assert_eq!(json["segments"][1]["source"], "microphone");
+}
+
+#[test]
+fn normalizes_48k_stereo_float_wav_to_16k_mono_int16() {
+    let dir = tempfile::tempdir().unwrap();
+    let (input, output) = (dir.path().join("in.wav"), dir.path().join("out.wav"));
+    let spec = hound::WavSpec {
+        channels: 2,
+        sample_rate: 48_000,
+        bits_per_sample: 32,
+        sample_format: hound::SampleFormat::Float,
+    };
+    // Left and right carry opposite DC offsets that cancel when downmixed.
+    write_wav(&input, spec, 48_000, |i, ch| {
+        let tone = 0.5 * (2.0 * PI * 1000.0 * i as f32 / 48_000.0).sin();
+        if ch == 0 { tone + 0.2 } else { tone - 0.2 }
+    });
+
+    normalize_wav(&input, &output).unwrap();
+
+    let (out_spec, samples) = read_mono16(&output);
+    assert_eq!(
+        (out_spec.channels, out_spec.sample_rate, out_spec.bits_per_sample, out_spec.sample_format),
+        (1, 16_000, 16, hound::SampleFormat::Int)
+    );
+    assert_eq!(samples.len(), 16_000);
+    for i in 200..15_800 {
+        let expected = 0.5 * (2.0 * PI * 1000.0 * i as f32 / 16_000.0).sin();
+        assert!((samples[i] - expected).abs() < 0.01, "sample {i}: {} vs {expected}", samples[i]);
+    }
+}
+
+#[test]
+fn normalizes_44_1k_stereo_int16_wav() {
+    let dir = tempfile::tempdir().unwrap();
+    let (input, output) = (dir.path().join("in.wav"), dir.path().join("out.wav"));
+    let spec = hound::WavSpec {
+        channels: 2,
+        sample_rate: 44_100,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    write_wav(&input, spec, 44_100, |_, ch| if ch == 0 { 0.75 } else { 0.25 });
+
+    normalize_wav(&input, &output).unwrap();
+
+    let (_, samples) = read_mono16(&output);
+    assert_eq!(samples.len(), 16_000);
+    for (i, s) in samples.iter().enumerate().take(15_800).skip(200) {
+        assert!((s - 0.5).abs() < 0.005, "sample {i}: {s}");
+    }
+}
+
+#[test]
+fn resampler_rejects_content_above_8khz_instead_of_aliasing() {
+    let tone: Vec<f32> = (0..48_000)
+        .map(|i| 0.5 * (2.0 * PI * 12_000.0 * i as f32 / 48_000.0).sin())
+        .collect();
+    let out = downmix_resample(&tone, 1, 48_000);
+    assert_eq!(out.len(), 16_000);
+    let peak = out[200..15_800].iter().fold(0f32, |m, s| m.max(s.abs()));
+    assert!(peak < 0.02, "12 kHz leaked into 16 kHz output with peak {peak}");
+}
+
+#[test]
+fn missing_configuration_is_unavailable() {
+    let model = Some(PathBuf::from("model.bin"));
+    assert_eq!(WhisperConfig::from_parts(None, model), Err(Unavailable::CliNotConfigured));
+    let cli = Some(PathBuf::from("whisper-cli.exe"));
+    assert_eq!(WhisperConfig::from_parts(cli, None), Err(Unavailable::ModelNotConfigured));
+
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("whisper-cli.exe");
+    let config = WhisperConfig::new(&missing, dir.path().join("model.bin"));
+    let request = TranscriptionRequest {
+        wav: dir.path().join("narration.wav"),
+        source: AudioSource::Microphone,
+        media_origin: Duration::ZERO,
+    };
+    assert_eq!(
+        transcribe(Some(&config), &request).unwrap(),
+        TranscriptionStatus::Unavailable(Unavailable::CliNotFound(missing))
+    );
+}
+
+/// Writes a test-only stand-in for `whisper-cli` into `dir`.
+fn fake_cli(dir: &Path, windows_body: &str, unix_body: &str) -> PathBuf {
+    let (name, body) = if cfg!(windows) {
+        ("fake-whisper.cmd", format!("@echo off\r\n{}\r\n", windows_body.replace('\n', "\r\n")))
+    } else {
+        ("fake-whisper.sh", format!("#!/bin/sh\n{unix_body}\n"))
+    };
+    let path = dir.join(name);
+    std::fs::write(&path, body).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    path
+}
+
+fn fake_setup(windows_body: &str, unix_body: &str) -> (tempfile::TempDir, WhisperConfig, TranscriptionRequest) {
+    let dir = tempfile::tempdir().unwrap();
+    let cli = fake_cli(dir.path(), windows_body, unix_body);
+    let model = dir.path().join("model.bin");
+    std::fs::write(&model, b"not a real model").unwrap();
+    let wav = dir.path().join("narration.wav");
+    let spec = hound::WavSpec {
+        channels: 2,
+        sample_rate: 48_000,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    write_wav(&wav, spec, 4_800, |i, _| (i as f32 / 100.0).sin() * 0.1);
+    let request = TranscriptionRequest {
+        wav,
+        source: AudioSource::Application,
+        media_origin: Duration::from_millis(2_500),
+    };
+    (dir, WhisperConfig::new(cli, model), request)
+}
+
+#[test]
+fn successful_run_parses_output_offsets_segments_and_cleans_temp_files() {
+    let fx = fixture().display().to_string();
+    let fx_win = fx.replace('/', "\\"); // cmd's `copy` rejects forward slashes
+    let windows = format!(
+        "set \"HERE=%~dp0\"\nset \"OUT=\"\nset \"IN=\"\n:loop\nif \"%~1\"==\"\" goto done\n\
+         if \"%~1\"==\"-of\" set \"OUT=%~2\"\nif \"%~1\"==\"-f\" set \"IN=%~2\"\nshift\ngoto loop\n:done\n\
+         copy /Y \"%IN%\" \"%HERE%received.wav\" >nul\n> \"%HERE%input-path.txt\" echo %IN%\n\
+         copy /Y \"{fx_win}\" \"%OUT%.json\" >nul\nexit /b 0"
+    );
+    let unix = format!(
+        "while [ $# -gt 0 ]; do case \"$1\" in -of) OUT=\"$2\";; -f) IN=\"$2\";; esac; shift; done\n\
+         d=$(dirname \"$0\"); cp \"$IN\" \"$d/received.wav\"; printf '%s' \"$IN\" > \"$d/input-path.txt\"\n\
+         cp \"{fx}\" \"$OUT.json\""
+    );
+    let (dir, config, request) = fake_setup(&windows, &unix);
+
+    let status = transcribe(Some(&config), &request).unwrap();
+
+    let mut expected = expected_fixture_transcript(2_500);
+    for segment in &mut expected.segments {
+        segment.source = AudioSource::Application;
+    }
+    assert_eq!(status, TranscriptionStatus::Completed(expected));
+    let (spec, samples) = read_mono16(&dir.path().join("received.wav"));
+    assert_eq!((spec.channels, spec.sample_rate, samples.len()), (1, 16_000, 1_600));
+    let temp_input = std::fs::read_to_string(dir.path().join("input-path.txt")).unwrap();
+    let temp_input = Path::new(temp_input.trim());
+    assert!(!temp_input.exists(), "temporary 16 kHz WAV was left behind");
+    assert!(!temp_input.parent().unwrap().exists(), "temporary directory was left behind");
+}
+
+#[test]
+fn non_zero_exit_is_an_error_carrying_stderr() {
+    let (_dir, config, request) = fake_setup(
+        "echo whisper_init_from_file: failed to load model 1>&2\nexit /b 3",
+        "echo 'whisper_init_from_file: failed to load model' >&2\nexit 3",
+    );
+    match transcribe(Some(&config), &request) {
+        Err(TranscribeError::Failed { code, stderr_tail }) => {
+            assert_eq!(code, Some(3));
+            assert!(stderr_tail.contains("failed to load model"), "stderr: {stderr_tail:?}");
+        }
+        other => panic!("expected Failed, got {other:?}"),
+    }
+}
+
+#[test]
+fn hung_process_is_killed_after_timeout() {
+    let (_dir, mut config, request) = fake_setup(
+        "echo loading model 1>&2\n:spin\ngoto spin",
+        "echo 'loading model' >&2\nwhile :; do :; done",
+    );
+    config.timeout = Duration::from_millis(500);
+    match transcribe(Some(&config), &request) {
+        Err(TranscribeError::TimedOut { after, stderr_tail }) => {
+            assert_eq!(after, Duration::from_millis(500));
+            assert!(stderr_tail.contains("loading model"), "stderr: {stderr_tail:?}");
+        }
+        other => panic!("expected TimedOut, got {other:?}"),
+    }
+}
+
+/// Runs the real whisper.cpp installation named by the environment variables.
+#[test]
+#[ignore = "needs VIDEO_PROMPTING_WHISPER_CLI and VIDEO_PROMPTING_WHISPER_MODEL"]
+fn real_whisper_cli_transcribes_a_tone() {
+    let config = match WhisperConfig::from_env() {
+        Ok(config) => config,
+        Err(reason) => {
+            eprintln!("skipping: whisper unavailable ({reason:?})");
+            return;
+        }
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let wav = dir.path().join("tone.wav");
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: 44_100,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    write_wav(&wav, spec, 44_100 * 2, |i, _| 0.1 * (2.0 * PI * 440.0 * i as f32 / 44_100.0).sin());
+    let request = TranscriptionRequest {
+        wav,
+        source: AudioSource::Microphone,
+        media_origin: Duration::from_secs(1),
+    };
+    match transcribe(Some(&config), &request).unwrap() {
+        TranscriptionStatus::Completed(transcript) => {
+            assert!(transcript.segments.iter().all(|s| s.start_ms >= 1_000 && !s.text.is_empty()));
+        }
+        other => panic!("expected Completed, got {other:?}"),
+    }
+}

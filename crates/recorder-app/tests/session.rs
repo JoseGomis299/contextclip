@@ -1,0 +1,372 @@
+//! Start/stop/finalize/screenshot/transcription orchestration of the real
+//! backend, with fake media and transcription behind its two seams and a
+//! real library in a temp folder.
+
+use std::cell::RefCell;
+use std::path::Path;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use recorder_app::backend::{BackendError, Frame, RecorderBackend};
+use recorder_app::session::{
+    LibraryBackend, library_root, Media, MediaSession, StartRequest, Started, TranscriptOutcome, Transcriber,
+};
+use recorder_app::sources::{AudioSettings, ScreenRect, Source, SourceKind};
+use recorder_audio::CaptureSource;
+use recorder_interaction::{ComposedFrame, PixelRect, RegionCapture, RgbaLayer, Size};
+use recorder_library::{
+    AudioSource, Finalization, Library, RecordingPackage, RecordingState, Transcript, TranscriptSegment,
+};
+
+type Calls = Rc<RefCell<Vec<String>>>;
+
+#[derive(Default, Clone)]
+struct Script {
+    /// Audio the media layer ends up recording (after its own fallbacks).
+    recorded: Vec<AudioSource>,
+    notices: Vec<String>,
+    fail_start: bool,
+    fail_stop: bool,
+    narration: bool,
+    /// Raised by the running session, e.g. a device unplugged mid-recording.
+    runtime_notice: Option<String>,
+}
+
+struct FakeMedia {
+    calls: Calls,
+    script: Script,
+    requests: Rc<RefCell<Vec<Vec<CaptureSource>>>>,
+}
+
+struct FakeSession {
+    calls: Calls,
+    package: RecordingPackage,
+    script: Script,
+}
+
+impl Media for FakeMedia {
+    type Session = FakeSession;
+
+    fn start(
+        &mut self,
+        request: StartRequest<'_>,
+        create: &mut dyn FnMut(&[AudioSource]) -> Result<RecordingPackage, String>,
+    ) -> Result<Started<FakeSession>, String> {
+        self.requests.borrow_mut().push(request.audio.clone());
+        self.calls.borrow_mut().push(format!("start {}", request.source.name));
+        if self.script.fail_start {
+            return Err("no capture device".into());
+        }
+        let package = create(&self.script.recorded)?;
+        let session = FakeSession { calls: self.calls.clone(), package, script: self.script.clone() };
+        Ok(Started { session, notices: self.script.notices.clone() })
+    }
+
+    fn encode_png(&self, width: u32, height: u32, bgra: &[u8]) -> Result<Vec<u8>, String> {
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend(format!("{width}x{height}:").bytes());
+        png.extend_from_slice(bgra);
+        Ok(png)
+    }
+}
+
+impl MediaSession for FakeSession {
+    fn pause(&mut self) -> Result<(), String> {
+        self.calls.borrow_mut().push("pause".into());
+        Ok(())
+    }
+    fn resume(&mut self) -> Result<(), String> {
+        self.calls.borrow_mut().push("resume".into());
+        Ok(())
+    }
+    fn freeze(&mut self) -> Result<(), String> {
+        self.calls.borrow_mut().push("freeze".into());
+        Ok(())
+    }
+    fn unfreeze(&mut self) {
+        self.calls.borrow_mut().push("unfreeze".into());
+    }
+    fn set_overlay(&mut self, overlay: Option<RgbaLayer>) {
+        self.calls.borrow_mut().push(format!("overlay {}", overlay.is_some()));
+    }
+    fn latest_frame(&mut self) -> Option<Frame> {
+        Some(frame())
+    }
+    fn frame_size(&self) -> Size {
+        Size::new(4, 2).unwrap()
+    }
+    fn take_notices(&mut self) -> Vec<String> {
+        self.script.runtime_notice.take().into_iter().collect()
+    }
+    fn stop(self) -> Result<Finalization, String> {
+        self.calls.borrow_mut().push("stop".into());
+        if self.script.fail_stop {
+            return Err("sink writer failed".into());
+        }
+        std::fs::write(self.package.video(), b"mp4").unwrap();
+        if self.script.narration {
+            std::fs::write(self.package.narration(), b"wav").unwrap();
+        }
+        Ok(Finalization {
+            duration: Duration::from_millis(15_000),
+            encoder: "hardware H.264 encoder (fake)".into(),
+            frames_written: 450,
+            frames_dropped: 2,
+        })
+    }
+}
+
+/// 4x2 BGRA where pixel (x, y) is [x, y, 9, 255].
+fn frame() -> Frame {
+    let image = (0..2u8).flat_map(|y| (0..4u8).flat_map(move |x| [x, y, 9, 255])).collect();
+    ComposedFrame { id: 1, media_time: Duration::from_millis(15_000), size: Size::new(4, 2).unwrap(), image }
+}
+
+struct FakeTranscriber {
+    outcome: TranscriptOutcome,
+    seen: Mutex<Vec<String>>,
+}
+
+impl Transcriber for FakeTranscriber {
+    fn transcribe(&self, narration: &Path) -> TranscriptOutcome {
+        let name = narration.file_name().unwrap().to_string_lossy().into_owned();
+        self.seen.lock().unwrap().push(name);
+        self.outcome.clone()
+    }
+}
+
+fn window() -> Source {
+    Source {
+        handle: 7,
+        name: "Bug report - Firefox".into(),
+        kind: SourceKind::Window { process_id: 4242, process_name: Some("firefox.exe".into()) },
+        bounds: ScreenRect { x: 0, y: 0, width: 4, height: 2 },
+    }
+}
+
+fn transcript() -> Transcript {
+    Transcript {
+        language: Some("es".into()),
+        segments: vec![TranscriptSegment {
+            start_ms: 1_000,
+            end_ms: 2_000,
+            source: AudioSource::Microphone,
+            text: "hola".into(),
+        }],
+    }
+}
+
+struct Rig {
+    _dir: tempfile::TempDir,
+    library: Library,
+    calls: Calls,
+    requests: Rc<RefCell<Vec<Vec<CaptureSource>>>>,
+    transcriber: Arc<FakeTranscriber>,
+    backend: LibraryBackend<FakeMedia>,
+}
+
+fn rig(script: Script, outcome: TranscriptOutcome) -> Rig {
+    let dir = tempfile::tempdir().unwrap();
+    let library = Library::open(dir.path()).unwrap();
+    let calls = Calls::default();
+    let requests = Rc::default();
+    let media = FakeMedia { calls: calls.clone(), script, requests: Rc::clone(&requests) };
+    let transcriber = Arc::new(FakeTranscriber { outcome, seen: Mutex::default() });
+    let mut backend = LibraryBackend::new(library.clone(), media, transcriber.clone());
+    backend.select_source(window()).unwrap();
+    Rig { _dir: dir, library, calls, requests, transcriber, backend }
+}
+
+fn recorded_mic() -> Script {
+    Script { recorded: vec![AudioSource::Microphone], narration: true, ..Script::default() }
+}
+
+#[test]
+fn start_records_the_selected_source_with_its_planned_audio_and_stays_invisible_until_stop() {
+    let mut rig = rig(recorded_mic(), TranscriptOutcome::Unavailable("no whisper".into()));
+    rig.backend.start().unwrap();
+    assert_eq!(
+        *rig.requests.borrow(),
+        [vec![CaptureSource::Microphone, CaptureSource::Application { process_id: 4242 }]]
+    );
+    assert_eq!(rig.backend.frame_size(), Some(Size::new(4, 2).unwrap()));
+    // Recording, not finalized: nothing visible yet.
+    assert!(rig.library.list().unwrap().recordings.is_empty());
+    assert!(rig.library.latest().unwrap().is_none());
+
+    rig.backend.stop().unwrap();
+    let latest = rig.library.latest().unwrap().expect("finalized recording");
+    assert_eq!(latest.title, "Bug report - Firefox");
+    assert_eq!(latest.source, "window \"Bug report - Firefox\" (firefox.exe, pid 4242)");
+    assert_eq!(latest.audio, [AudioSource::Microphone], "only audio actually recorded is listed");
+    assert_eq!(latest.state, RecordingState::Finalized);
+    assert_eq!(latest.duration_ms, Some(15_000));
+    assert_eq!(latest.encoder.as_deref(), Some("hardware H.264 encoder (fake)"));
+    assert_eq!((latest.frames_written, latest.frames_dropped), (Some(450), Some(2)));
+    assert_eq!(*rig.calls.borrow(), ["start Bug report - Firefox", "stop"]);
+}
+
+#[test]
+fn audio_settings_change_the_plan() {
+    let mut rig = rig(recorded_mic(), TranscriptOutcome::Unavailable("no whisper".into()));
+    rig.backend.set_audio_settings(AudioSettings { microphone: false, application: true, system: true });
+    rig.backend.start().unwrap();
+    assert_eq!(*rig.requests.borrow(), [vec![CaptureSource::Application { process_id: 4242 }]]);
+}
+
+#[test]
+fn start_needs_a_source_and_the_source_is_fixed_while_recording() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = Library::open(dir.path()).unwrap();
+    let media = FakeMedia { calls: Calls::default(), script: recorded_mic(), requests: Rc::default() };
+    let transcriber = Arc::new(FakeTranscriber { outcome: TranscriptOutcome::Failed("x".into()), seen: Mutex::default() });
+    let mut backend = LibraryBackend::new(library, media, transcriber);
+    assert_eq!(backend.start(), Err(BackendError("no recording source selected".into())));
+
+    backend.select_source(window()).unwrap();
+    assert_eq!(backend.selected_source(), Some(&window()));
+    backend.start().unwrap();
+    assert_eq!(
+        backend.select_source(window()),
+        Err(BackendError("the source cannot change while recording".into()))
+    );
+}
+
+#[test]
+fn start_failure_creates_nothing_visible_and_leaves_the_backend_idle() {
+    let script = Script { fail_start: true, ..recorded_mic() };
+    let mut rig = rig(script, TranscriptOutcome::Unavailable("no whisper".into()));
+    assert_eq!(rig.backend.start(), Err(BackendError("cannot start recording: no capture device".into())));
+    assert!(rig.library.list().unwrap().recordings.is_empty());
+    assert_eq!(rig.backend.stop(), Err(BackendError("not recording".into())));
+}
+
+#[test]
+fn media_notices_from_start_reach_the_shell() {
+    let script = Script { notices: vec!["Application audio is not available (x); recording without it.".into()], ..recorded_mic() };
+    let mut rig = rig(script, TranscriptOutcome::Unavailable("no whisper".into()));
+    rig.backend.start().unwrap();
+    assert_eq!(rig.backend.take_notices(), ["Application audio is not available (x); recording without it."]);
+    assert!(rig.backend.take_notices().is_empty());
+}
+
+#[test]
+fn notices_raised_while_recording_reach_the_shell() {
+    let script = Script { runtime_notice: Some("Microphone stopped: audio device for Microphone was lost".into()), ..recorded_mic() };
+    let mut rig = rig(script, TranscriptOutcome::Unavailable("no whisper".into()));
+    rig.backend.start().unwrap();
+    assert_eq!(rig.backend.take_notices(), ["Microphone stopped: audio device for Microphone was lost"]);
+    assert!(rig.backend.take_notices().is_empty());
+}
+
+#[test]
+fn pause_freeze_and_overlay_calls_reach_the_session_and_stop_works_while_paused() {
+    let mut rig = rig(recorded_mic(), TranscriptOutcome::Unavailable("no whisper".into()));
+    rig.backend.start().unwrap();
+    rig.backend.freeze().unwrap();
+    rig.backend.set_overlay(Some(RgbaLayer::new(Size::new(4, 2).unwrap())));
+    rig.backend.unfreeze().unwrap();
+    rig.backend.set_overlay(None);
+    rig.backend.pause().unwrap();
+    rig.backend.stop().unwrap();
+    assert_eq!(
+        *rig.calls.borrow(),
+        ["start Bug report - Firefox", "freeze", "overlay true", "unfreeze", "overlay false", "pause", "stop"]
+    );
+    assert!(rig.library.latest().unwrap().is_some());
+}
+
+#[test]
+fn screenshot_saves_the_cropped_region_at_the_invocation_media_time() {
+    let mut rig = rig(recorded_mic(), TranscriptOutcome::Unavailable("no whisper".into()));
+    rig.backend.start().unwrap();
+    let frame = rig.backend.latest_composed_frame().unwrap();
+    let region = PixelRect { x: 1, y: 0, width: 2, height: 2 };
+    rig.backend.screenshot(RegionCapture { frame, region }).unwrap();
+    rig.backend.stop().unwrap();
+
+    let id = rig.library.latest().unwrap().unwrap().id;
+    let details = rig.library.get(id).unwrap();
+    assert_eq!(details.screenshots.len(), 1);
+    let shot = &details.screenshots[0];
+    assert_eq!(shot.media_time_ms, 15_000);
+    assert_eq!((shot.region.x, shot.region.y, shot.region.width, shot.region.height), (1, 0, 2, 2));
+    let png = std::fs::read(&shot.image).unwrap();
+    let mut expected = b"\x89PNG\r\n\x1a\n2x2:".to_vec();
+    expected.extend([1, 0, 9, 255, 2, 0, 9, 255, 1, 1, 9, 255, 2, 1, 9, 255]);
+    assert_eq!(png, expected);
+}
+
+#[test]
+fn screenshot_of_a_frame_without_pixels_is_refused() {
+    let mut rig = rig(recorded_mic(), TranscriptOutcome::Unavailable("no whisper".into()));
+    rig.backend.start().unwrap();
+    let mut frame = frame();
+    frame.image.clear();
+    let capture = RegionCapture { frame, region: PixelRect { x: 0, y: 0, width: 1, height: 1 } };
+    assert_eq!(rig.backend.screenshot(capture), Err(BackendError("screenshot not saved: the frame has no pixels".into())));
+}
+
+#[test]
+fn completed_transcription_is_stored_after_the_video_is_already_visible() {
+    let mut rig = rig(recorded_mic(), TranscriptOutcome::Completed(transcript()));
+    rig.backend.start().unwrap();
+    rig.backend.stop().unwrap();
+    let id = rig.library.latest().unwrap().expect("visible before transcription").id;
+    rig.backend.wait_for_transcriptions();
+    assert_eq!(*rig.transcriber.seen.lock().unwrap(), ["narration.wav"]);
+    assert_eq!(rig.library.transcript(id).unwrap(), Some(transcript()));
+    assert!(rig.backend.take_notices().is_empty());
+}
+
+#[test]
+fn unavailable_or_failed_transcription_keeps_the_recording_and_tells_the_user() {
+    for (outcome, notice) in [
+        (TranscriptOutcome::Unavailable("whisper-cli not configured".into()), "Transcription unavailable: whisper-cli not configured"),
+        (TranscriptOutcome::Failed("whisper exited with 3".into()), "Transcription failed: whisper exited with 3"),
+    ] {
+        let mut rig = rig(recorded_mic(), outcome);
+        rig.backend.start().unwrap();
+        rig.backend.stop().unwrap();
+        rig.backend.wait_for_transcriptions();
+        let latest = rig.library.latest().unwrap().unwrap();
+        assert_eq!(latest.state, RecordingState::Finalized);
+        assert_eq!(rig.library.transcript(latest.id).unwrap(), None);
+        assert_eq!(rig.backend.take_notices(), [notice]);
+    }
+}
+
+#[test]
+fn without_narration_there_is_nothing_to_transcribe() {
+    let script = Script { narration: false, recorded: vec![], ..Script::default() };
+    let mut rig = rig(script, TranscriptOutcome::Completed(transcript()));
+    rig.backend.start().unwrap();
+    rig.backend.stop().unwrap();
+    rig.backend.wait_for_transcriptions();
+    assert!(rig.transcriber.seen.lock().unwrap().is_empty());
+    assert!(rig.library.latest().unwrap().is_some());
+}
+
+#[test]
+fn a_failed_stop_is_reported_and_never_finalized() {
+    let script = Script { fail_stop: true, ..recorded_mic() };
+    let mut rig = rig(script, TranscriptOutcome::Completed(transcript()));
+    rig.backend.start().unwrap();
+    // The session is gone either way, so the shell returns to idle.
+    rig.backend.stop().unwrap();
+    assert!(rig.library.latest().unwrap().is_none());
+    assert_eq!(rig.backend.take_notices(), ["Recording could not be finalized: sink writer failed"]);
+    assert!(rig.transcriber.seen.lock().unwrap().is_empty());
+    assert_eq!(rig.backend.stop(), Err(BackendError("not recording".into())));
+}
+
+#[test]
+fn library_root_is_the_environment_override_else_the_users_videos_folder() {
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+    let home = Some(OsString::from(r"C:\Users\ana"));
+    assert_eq!(library_root(Some(OsString::from(r"D:\clips")), home.clone()), PathBuf::from(r"D:\clips"));
+    assert_eq!(library_root(None, home.clone()), PathBuf::from(r"C:\Users\ana\Videos\VideoPrompting"));
+    assert_eq!(library_root(Some(OsString::new()), home), PathBuf::from(r"C:\Users\ana\Videos\VideoPrompting"));
+}

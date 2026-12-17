@@ -1,0 +1,18 @@
+[package]
+name = "recorder-transcribe"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Standalone during wave 1 (own lockfile and target); folded into the root
+# workspace by the parent at integration.
+[workspace]
+
+[dependencies]
+hound = "3.5"
+# Shared transcript types (Transcript, TranscriptSegment, AudioSource).
+recorder-library = { path = "../recorder-library" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+thiserror = "2"

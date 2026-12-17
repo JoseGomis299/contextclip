@@ -1,0 +1,310 @@
+//! Windows media for [`crate::session::LibraryBackend`]: Windows.Graphics.
+//! Capture video (`recorder_capture`) and WASAPI audio (`recorder_audio`)
+//! on one timeline (see `crate::audio_mix` for how the clocks are kept
+//! equal).
+//!
+//! Every planned audio source gets its own 48 kHz stereo AAC track in
+//! `video.mp4`; microphone chunks are also written in their native format to
+//! `narration.wav` (gaps filled with silence, so file time = media time),
+//! which is what gets transcribed.
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
+
+use recorder_audio::{
+    AudioCapture, AudioChunk, AudioEvent, AudioSource as AudioKind, SharedClock, WavSampleFormat, WavWriter,
+    shared_clock,
+};
+use recorder_capture::{AudioFormat, CaptureTarget, FrameSize, Recorder, RecordingOptions, TrackId};
+use recorder_interaction::{ComposedFrame, RgbaLayer, Size};
+use recorder_library::{AudioSource, Finalization, RecordingPackage};
+use windows::Graphics::Imaging::{BitmapAlphaMode, BitmapEncoder, BitmapPixelFormat};
+use windows::Storage::Streams::{DataReader, InMemoryRandomAccessStream};
+
+use crate::audio_mix::{StereoConverter, TRACK_FORMAT, aligned_clock};
+use crate::backend::Frame;
+use crate::session::{Media, MediaSession, StartRequest, Started};
+use crate::sources::{SourceKind, library_source, plan_after_audio_error};
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn kind_name(source: AudioKind) -> &'static str {
+    match source {
+        AudioKind::Microphone => "Microphone",
+        AudioKind::Application => "Application audio",
+        AudioKind::System => "System audio",
+    }
+}
+
+#[derive(Default)]
+pub struct WindowsMedia;
+
+impl Media for WindowsMedia {
+    type Session = LiveSession;
+
+    fn start(
+        &mut self,
+        request: StartRequest<'_>,
+        create: &mut dyn FnMut(&[AudioSource]) -> Result<RecordingPackage, String>,
+    ) -> Result<Started<LiveSession>, String> {
+        let source = request.source;
+        let target = match source.kind {
+            SourceKind::Window { .. } => CaptureTarget::for_window(source.handle),
+            SourceKind::Monitor { .. } => CaptureTarget::for_monitor(source.handle),
+        }
+        .map_err(|error| format!("{} cannot be captured: {error}", source.name))?;
+
+        // Audio opens first, on a paused clock (nothing is delivered yet), so
+        // the package lists only the sources that really opened.
+        let now = Instant::now();
+        let clock = shared_clock(now);
+        let _ = lock(&clock).pause(now);
+        let sink = Arc::new(AudioSink::default());
+        let mut notices = Vec::new();
+        let mut plan = request.audio;
+        let audio = loop {
+            if plan.is_empty() {
+                break None;
+            }
+            let events = Arc::clone(&sink);
+            match AudioCapture::start(&plan, Arc::clone(&clock), move |event| events.on_event(event)) {
+                Ok(capture) => break Some(capture),
+                Err(error) => {
+                    let (next, notice) = plan_after_audio_error(&plan, &error);
+                    notices.push(notice);
+                    plan = next;
+                }
+            }
+        };
+        let recorded: Vec<AudioSource> = plan.iter().map(|s| library_source(s.audio_source())).collect();
+        let package = create(&recorded)?;
+
+        let mut options = RecordingOptions::new(package.video());
+        let mut tracks = Vec::new();
+        for planned in &plan {
+            let format = AudioFormat { sample_rate: TRACK_FORMAT.sample_rate, channels: TRACK_FORMAT.channels };
+            let id = options.add_audio_track(format).map_err(|error| error.to_string())?;
+            tracks.push(Track { source: planned.audio_source(), id, converter: None });
+        }
+        let recorder = Arc::new(Recorder::start(target, options).map_err(|error| error.to_string())?);
+        let size = recorder.source_size();
+        let frame_size = Size::new(size.width, size.height).ok_or("the source has no pixels")?;
+        sink.attach(Arc::clone(&recorder), tracks, package.narration());
+        *lock(&clock) = aligned_clock(recorder.position(), Instant::now());
+        let session = LiveSession { recorder, audio, clock, sink, frame_size, next_id: 0 };
+        Ok(Started { session, notices })
+    }
+
+    fn encode_png(&self, width: u32, height: u32, bgra: &[u8]) -> Result<Vec<u8>, String> {
+        encode_png(width, height, bgra).map_err(|error| format!("PNG encoding failed: {error}"))
+    }
+}
+
+/// Encodes opaque BGRA pixels with the Windows imaging codecs.
+pub fn encode_png(width: u32, height: u32, bgra: &[u8]) -> windows::core::Result<Vec<u8>> {
+    let stream = InMemoryRandomAccessStream::new()?;
+    let encoder = BitmapEncoder::CreateAsync(BitmapEncoder::PngEncoderId()?, &stream)?.get()?;
+    encoder.SetPixelData(BitmapPixelFormat::Bgra8, BitmapAlphaMode::Ignore, width, height, 96.0, 96.0, bgra)?;
+    encoder.FlushAsync()?.get()?;
+    let size = u32::try_from(stream.Size()?).map_err(|_| windows::core::Error::from(windows::Win32::Foundation::E_OUTOFMEMORY))?;
+    let reader = DataReader::CreateDataReader(&stream.GetInputStreamAt(0)?)?;
+    reader.LoadAsync(size)?.get()?;
+    let mut png = vec![0; size as usize];
+    reader.ReadBytes(&mut png)?;
+    Ok(png)
+}
+
+pub struct LiveSession {
+    recorder: Arc<Recorder>,
+    audio: Option<AudioCapture>,
+    /// Owned here: only this session pauses or re-aligns it.
+    clock: SharedClock,
+    sink: Arc<AudioSink>,
+    frame_size: Size,
+    next_id: u64,
+}
+
+impl LiveSession {
+    /// Application and system audio go silent while the canvas is frozen;
+    /// the microphone keeps narrating.
+    fn mute_sources(&self, muted: bool) {
+        if let Some(audio) = &self.audio {
+            audio.set_muted(AudioKind::Application, muted);
+            audio.set_muted(AudioKind::System, muted);
+        }
+    }
+}
+
+impl MediaSession for LiveSession {
+    fn pause(&mut self) -> Result<(), String> {
+        // Audio first, so no chunk is stamped after the video stops.
+        if let Some(audio) = &self.audio {
+            audio.pause();
+        }
+        self.recorder.pause().map(drop).map_err(|error| error.to_string())
+    }
+
+    fn resume(&mut self) -> Result<(), String> {
+        self.recorder.resume().map_err(|error| error.to_string())?;
+        // Re-aligning resumes audio exactly at the video position and drops
+        // packets captured during the pause.
+        *lock(&self.clock) = aligned_clock(self.recorder.position(), Instant::now());
+        Ok(())
+    }
+
+    fn freeze(&mut self) -> Result<(), String> {
+        self.recorder.freeze().map_err(|error| error.to_string())?;
+        self.mute_sources(true);
+        Ok(())
+    }
+
+    fn unfreeze(&mut self) {
+        self.recorder.unfreeze();
+        self.mute_sources(false);
+    }
+
+    fn set_overlay(&mut self, overlay: Option<RgbaLayer>) {
+        let layer = overlay.map(|layer| {
+            let size = FrameSize::new(layer.size().width(), layer.size().height());
+            recorder_capture::RgbaLayer::new(size, layer.into_pixels())
+        });
+        let result = match layer.transpose() {
+            Ok(layer) => self.recorder.set_overlay(layer),
+            Err(error) => Err(error.into()),
+        };
+        if let Err(error) = result {
+            self.sink.notice(format!("Annotations not recorded: {error}"));
+        }
+    }
+
+    fn latest_frame(&mut self) -> Option<Frame> {
+        let frame = self.recorder.latest_composed_frame().ok()?;
+        self.next_id += 1;
+        let size = Size::new(frame.size.width, frame.size.height)?;
+        Some(ComposedFrame { id: self.next_id, media_time: frame.media_time, size, image: frame.bgra })
+    }
+
+    fn frame_size(&self) -> Size {
+        self.frame_size
+    }
+
+    fn take_notices(&mut self) -> Vec<String> {
+        std::mem::take(&mut *lock(&self.sink.notices))
+    }
+
+    fn stop(self) -> Result<Finalization, String> {
+        let Self { recorder, audio, sink, .. } = self;
+        // Audio first: its threads are joined, so no chunk is in flight.
+        if let Some(audio) = audio {
+            audio.stop();
+        }
+        if let Some(narration) = sink.detach() {
+            if let Err(error) = narration.finalize() {
+                eprintln!("narration.wav not finalized: {error}");
+            }
+        }
+        let recorder = Arc::try_unwrap(recorder).map_err(|_| "the recorder is still in use".to_string())?;
+        let report = recorder.stop().map_err(|error| error.to_string())?;
+        Ok(Finalization {
+            duration: report.duration,
+            encoder: report.encoder.to_string(),
+            frames_written: report.frames_written,
+            frames_dropped: report.frames_dropped,
+        })
+    }
+}
+
+struct Track {
+    source: AudioKind,
+    id: TrackId,
+    /// Built from the first chunk's format; rebuilt if it changes.
+    converter: Option<((u32, u16), StereoConverter)>,
+}
+
+#[derive(Default)]
+struct SinkState {
+    recorder: Option<Arc<Recorder>>,
+    tracks: Vec<Track>,
+    narration_path: Option<PathBuf>,
+    narration: Option<WavWriter>,
+    narration_failed: bool,
+}
+
+/// Receives audio on the capture threads: microphone to `narration.wav`,
+/// every source to its MP4 track.
+#[derive(Default)]
+struct AudioSink {
+    state: Mutex<SinkState>,
+    notices: Mutex<Vec<String>>,
+}
+
+impl AudioSink {
+    fn notice(&self, message: String) {
+        lock(&self.notices).push(message);
+    }
+
+    fn attach(&self, recorder: Arc<Recorder>, tracks: Vec<Track>, narration: PathBuf) {
+        let mut state = lock(&self.state);
+        state.recorder = Some(recorder);
+        state.tracks = tracks;
+        state.narration_path = Some(narration);
+    }
+
+    /// Releases the recorder and hands back the narration writer.
+    fn detach(&self) -> Option<WavWriter> {
+        let mut state = lock(&self.state);
+        state.recorder = None;
+        state.narration.take()
+    }
+
+    fn on_event(&self, event: AudioEvent) {
+        match event {
+            AudioEvent::Chunk(chunk) => self.write(&chunk),
+            AudioEvent::Failed { source, error } => self.notice(format!("{} stopped: {error}", kind_name(source))),
+        }
+    }
+
+    fn write(&self, chunk: &AudioChunk) {
+        let mut state = lock(&self.state);
+        let Some(recorder) = state.recorder.clone() else { return };
+        if chunk.source == AudioKind::Microphone {
+            if let Err(error) = write_narration(&mut state, chunk) {
+                if !std::mem::replace(&mut state.narration_failed, true) {
+                    self.notice(format!("Narration not saved: {error}"));
+                }
+            }
+        }
+        let Some(track) = state.tracks.iter_mut().find(|track| track.source == chunk.source) else { return };
+        let format = (chunk.sample_rate, chunk.channels);
+        if track.converter.as_ref().is_none_or(|(seen, _)| *seen != format) {
+            track.converter = Some((format, StereoConverter::new(chunk.sample_rate, chunk.channels)));
+        }
+        let Some((_, converter)) = track.converter.as_mut() else { return };
+        let samples = converter.convert(&chunk.samples);
+        if !samples.is_empty() {
+            // `false` means the video is paused: the chunk is discarded.
+            if let Err(error) = recorder.write_audio(track.id, &samples, chunk.media_time) {
+                eprintln!("{} chunk not muxed: {error}", kind_name(chunk.source));
+            }
+        }
+    }
+}
+
+fn write_narration(state: &mut SinkState, chunk: &AudioChunk) -> Result<(), String> {
+    if state.narration_failed {
+        return Ok(());
+    }
+    if state.narration.is_none() {
+        let Some(path) = &state.narration_path else { return Ok(()) };
+        let writer = WavWriter::create(path, chunk.sample_rate, chunk.channels, WavSampleFormat::Pcm16)
+            .map_err(|error| error.to_string())?;
+        state.narration = Some(writer);
+    }
+    match state.narration.as_mut() {
+        Some(writer) => writer.write_chunk(chunk).map_err(|error| error.to_string()),
+        None => Ok(()),
+    }
+}
