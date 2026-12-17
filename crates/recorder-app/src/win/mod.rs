@@ -54,13 +54,13 @@ use crate::picker::{PickerEvent, PickerSession, PickerStep};
 use crate::remote_setup::{
     AfterStop, ConfirmedStart, SetupStore, mode_source, run_setup, start_confirmed, time_left,
 };
-use crate::session::ProcessingUpdate;
+use crate::session::{LibraryBackend, ProcessingUpdate};
 use crate::sources::{AudioOnlyMode, ScreenRect, Source};
 use crate::toolbar::{ToolbarItem, ToolbarSnapshot, ToolbarState, render_toolbar};
 use crate::pixels::{compose_picker_window_into, update_picker_window, window_layer_is_video_layer};
 use annotation::{Canvas, HoverTip};
 use camera::{CameraCapture, CameraDevice, list_cameras};
-use control::{AppDecider, Answer, ControlPipe, RemoteStart};
+use control::{AppDecider, Answer, ControlPipe, RemoteJob, RemoteRequest, RemoteStart};
 use hooks::{InputHooks, RawInput};
 use layered::{Dib, Kind, Overlay};
 use processing::ProcessingOverlay;
@@ -184,9 +184,11 @@ struct Picker {
     needs_full_present: bool,
 }
 
+type AppBackend = Box<LibraryBackend<crate::media::WindowsMedia>>;
+
 struct App {
     hwnd: HWND,
-    controller: Controller<Box<dyn RecorderBackend>>,
+    controller: Controller<AppBackend>,
     config: Config,
     screen: Size,
     tray: Tray,
@@ -208,8 +210,8 @@ struct App {
     after_stop: AfterStop,
     /// Remembers the last capture setup confirmed with Start across restarts.
     setup_store: SetupStore,
-    /// Recording requests from the control pipe (MCP server).
-    remote: Option<mpsc::Receiver<RemoteStart>>,
+    /// Requests from the control pipe that need the recording library.
+    remote: Option<mpsc::Receiver<RemoteJob>>,
     processing: mpsc::Receiver<ProcessingUpdate>,
     processing_overlay: ProcessingOverlay,
 }
@@ -221,7 +223,7 @@ thread_local! {
 /// Runs the shell until Quit. Blocks on the Win32 message loop. With
 /// `control`, AI assistants (the MCP server) can ask for confirmations.
 pub fn run(
-    backend: Box<dyn RecorderBackend>,
+    backend: AppBackend,
     control: Option<ControlPipe>,
     processing: mpsc::Receiver<ProcessingUpdate>,
 ) -> Result<()> {
@@ -410,7 +412,7 @@ fn capture_choices_preserve_tray_source_order() {
 }
 
 /// See [`App::mapping`]; a free function so hot paths can borrow app fields disjointly.
-fn source_mapping(controller: &Controller<Box<dyn RecorderBackend>>, screen: Size) -> SourceMapping {
+fn source_mapping(controller: &Controller<AppBackend>, screen: Size) -> SourceMapping {
     let backend = controller.backend();
     let frame = backend.frame_size();
     let bounds = match backend.selected_source() {
@@ -482,8 +484,30 @@ impl App {
 
     fn take_remote(&mut self) {
         while let Some(job) = self.remote.as_ref().and_then(|remote| remote.try_recv().ok()) {
-            let decision = self.remote_start(&job);
-            log(&format!("recording request from {:?}: {decision:?}", job.request.client));
+            let decision = match job.request {
+                RemoteRequest::Start(start) => {
+                    let decision = self.remote_start(&start);
+                    log(&format!("recording request from {:?}: {decision:?}", start.request.client));
+                    decision
+                }
+                RemoteRequest::Prune(deadline) => {
+                    let decision = self.controller.backend().prune_recordings(
+                        self.config.retention_days(), deadline,
+                        |prompt, remaining| match control::ask(
+                            "Video Prompting: permanently delete recordings?",
+                            prompt,
+                            Some(["&Delete permanently", "&Cancel"]),
+                            remaining,
+                        ) {
+                            Answer::Yes => Ok(()),
+                            Answer::No => Err(Decision::Declined),
+                            Answer::TimedOut => Err(Decision::TimedOut),
+                        },
+                    );
+                    log(&format!("retention request: {decision:?}"));
+                    decision
+                }
+            };
             let _ = job.reply.send(decision);
         }
     }

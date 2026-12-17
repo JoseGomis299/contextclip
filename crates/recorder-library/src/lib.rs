@@ -8,9 +8,11 @@
 
 mod files;
 mod library;
+mod prune;
 mod types;
 
 pub use library::Library;
+pub use prune::{PruneOutcome, PrunePlan};
 pub use types::{
     AudioSource, Finalization, HitKind, InputEvent, InputEventKind, InputLog, KeyMoment,
     LibraryError, LibraryWarning, Listing, MouseButtonKind, NewRecording, NewReview, PixelRegion,

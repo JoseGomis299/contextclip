@@ -64,11 +64,11 @@ fn config_errors_name_the_line_and_problem() {
 
     assert_eq!(
         Config::parse("start_stop = \"Ctrl+Alt+R\"\n").unwrap_err().to_string(),
-        "config line 1: settings must be inside a [shortcuts], [audio] or [video] section"
+        "config line 1: settings must be inside a [shortcuts], [audio], [video] or [library] section"
     );
     assert_eq!(
         Config::parse("[colours]\n").unwrap_err().to_string(),
-        "config line 1: unknown section [colours] (expected [shortcuts], [audio] or [video])"
+        "config line 1: unknown section [colours] (expected [shortcuts], [audio], [video] or [library])"
     );
     assert_eq!(
         Config::parse("[shortcuts]\nstart_stop = Ctrl+Alt+R\n").unwrap_err().to_string(),
@@ -125,6 +125,30 @@ fn missing_config_file_means_defaults() {
     let dir = std::env::temp_dir().join(format!("recorder-app-config-{}", std::process::id()));
     let missing = dir.join("absent.toml");
     assert_eq!(Config::load(&missing).unwrap(), Config::default());
+}
+
+#[test]
+fn library_retention_is_opt_in_and_accepts_only_positive_integer_days() {
+    assert_eq!(Config::parse("[library]\n").unwrap(), Config::default());
+    let enabled = Config::parse("[library]\nretention_days = 30 # opt in\n").unwrap();
+    assert_eq!(enabled.retention_days().map(|days| days.get()), Some(30));
+    assert_eq!(Config::default().retention_days(), None);
+    for value in ["0", "-1", "1.5", "\"30\"", "true", "4294967296"] {
+        let config = format!("[library]\nretention_days = {value}\n");
+        assert_eq!(
+            Config::parse(&config).unwrap_err().to_string(),
+            "config line 2: retention_days expects a positive integer in days"
+        );
+    }
+    assert!(Config::parse("[library]\nretention_days = 1\n").is_ok());
+    assert_eq!(
+        Config::parse("[library]\nretention_days = 1\nretention_days = 2\n").unwrap_err().to_string(),
+        "config line 3: retention_days is set twice"
+    );
+    assert_eq!(
+        Config::parse("[library]\nroot = \"other\"\n").unwrap_err().to_string(),
+        "config line 2: unknown library setting `root` (expected retention_days)"
+    );
 }
 
 #[test]

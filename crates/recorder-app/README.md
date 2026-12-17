@@ -123,6 +123,36 @@ A window target never records the system mix instead of its application
 audio: if process loopback is unsupported (Windows build < 20348) the
 recording continues without it and the tray says so.
 
+### Retention
+
+Retention is off unless you add a positive whole number of days to
+`config.toml` and restart the recorder:
+
+```toml
+[library]
+retention_days = 30
+```
+
+This does not delete anything on startup or on a schedule. With the app
+running, `/rec prune` in Pi asks the app to preview packages in its own
+library that were finalized more than that many 24-hour days ago. The app
+refuses during capture (including pause) or while any transcription or
+recording cleanup is still running. Packages with screenshots, reviews,
+unrecognized files, or unsafe links are not eligible.
+
+The desktop confirmation lists every candidate by recording ID (its package
+folder). **Delete permanently** applies only that preview; changed packages
+are skipped. **Cancel** is the default, and closing or ignoring the dialog
+for up to two minutes leaves files unchanged. If more than eight packages
+qualify, nothing is deleted: increase the retention days and restart the app
+to preview a smaller set. A reported deletion failure can mean some files
+within that package were removed; inspect the app's library before retrying.
+
+The current-user, local-only control pipe accepts only `id` and
+`type: "request_prune"` for this request. The app owns the root and retention
+policy and requires its own local confirmation. It returns counts, not
+candidate names, IDs, or paths.
+
 ## Timeline
 
 Video and audio share one media timeline (pauses excluded): the app owns the

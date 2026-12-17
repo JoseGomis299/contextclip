@@ -2,7 +2,7 @@
 //! "App control channel").
 //!
 //! One newline-terminated JSON request per connection, one reply line back:
-//! `{"id", "approved", "error"?}`. The channel only carries yes/no answers;
+//! `{"id", "approved", "error"?, "prune"?}`. Prune results carry counts only;
 //! recording content never travels over it. This module is platform-free:
 //! a [`Decider`] (local dialogs in `win::control`, a fake in tests) answers
 //! each validated [`Question`].
@@ -89,6 +89,16 @@ pub struct RecordingRequest {
 pub enum Question {
     Share(ShareRequest),
     Recording(RecordingRequest),
+    Prune,
+}
+
+/// Counts from applying the preview, without paths or candidate metadata.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct PruneResult {
+    pub removed: usize,
+    pub skipped: usize,
+    /// Deletion failed; some owned files may already have been removed.
+    pub failed: usize,
 }
 
 /// How a question ended.
@@ -96,6 +106,7 @@ pub enum Question {
 pub enum Decision {
     /// The user accepted (and, for a recording, capture started).
     Approved,
+    Pruned(PruneResult),
     Declined,
     /// Nobody answered within [`ANSWER_TIMEOUT`]; a refusal.
     TimedOut,
@@ -148,17 +159,20 @@ pub struct Reply {
     pub approved: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prune: Option<PruneResult>,
 }
 
 impl Reply {
     fn error(id: Value, error: impl Into<String>) -> Self {
-        Self { id, approved: false, error: Some(error.into()) }
+        Self { id, approved: false, error: Some(error.into()), prune: None }
     }
 
     fn decided(id: Value, decision: Decision) -> Self {
         match decision {
-            Decision::Approved => Self { id, approved: true, error: None },
-            Decision::Declined | Decision::TimedOut => Self { id, approved: false, error: None },
+            Decision::Approved => Self { id, approved: true, error: None, prune: None },
+            Decision::Pruned(result) => Self { id, approved: true, error: None, prune: Some(result) },
+            Decision::Declined | Decision::TimedOut => Self { id, approved: false, error: None, prune: None },
             Decision::Failed(reason) => Self::error(id, reason),
         }
     }
@@ -182,6 +196,22 @@ pub fn handle_line(line: &[u8], decider: &dyn Decider) -> Reply {
         Some(id @ (Value::String(_) | Value::Number(_))) => id.clone(),
         _ => return Reply::error(Value::Null, "malformed request: `id` must be a string or a number"),
     };
+    if request.get("type").and_then(Value::as_str) == Some("request_prune") {
+        // Deserialize the original line to reject duplicate fields as well.
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct PruneRequest {
+            #[serde(rename = "id")]
+            _id: Value,
+            #[serde(rename = "type")]
+            _kind: String,
+        }
+        return if serde_json::from_slice::<PruneRequest>(line).is_ok() {
+            Reply::decided(id, decider.decide(&Question::Prune))
+        } else {
+            Reply::error(id, "malformed request: request_prune accepts only id and type")
+        };
+    }
     match parse(&request) {
         Ok(question) => Reply::decided(id, decider.decide(&question)),
         Err(problem) => Reply::error(id, format!("malformed request: {problem}")),

@@ -77,6 +77,60 @@ function sendLine(pipeName: string, payload: string, timeoutMs: number): Promise
 	});
 }
 
+interface PruneResult {
+	removed: number;
+	skipped: number;
+	failed: number;
+}
+
+export interface PruneReply extends ControlReply {
+	prune?: PruneResult;
+}
+
+/** One request to the running app. Never launch, retry, or supply deletion scope or approval. */
+export async function requestPrune(
+	{ pipeName = PIPE_NAME, replyTimeoutMs = 155_000 }: { pipeName?: string; replyTimeoutMs?: number } = {},
+): Promise<PruneReply> {
+	const id = `pi-prune-${process.pid}-${Date.now()}`;
+	const invalid = { id, approved: false, error: "Invalid prune reply. Check Video Prompting before retrying." };
+	let raw: string;
+	try {
+		raw = await sendLine(pipeName, JSON.stringify({ id, type: "request_prune" }), replyTimeoutMs);
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException)?.code;
+		return {
+			id,
+			approved: false,
+			error: code === "ENOENT"
+				? "Start Video Prompting and run /rec prune again."
+				: "No prune reply. Check Video Prompting before retrying.",
+		};
+	}
+	let reply: PruneReply | null;
+	try {
+		reply = JSON.parse(raw);
+	} catch {
+		return invalid;
+	}
+	if (reply?.id !== id || typeof reply.approved !== "boolean") return invalid;
+	if (!reply.approved) {
+		if (reply.prune !== undefined || (reply.error !== undefined && typeof reply.error !== "string")) return invalid;
+		if (reply.error === "the app did not answer") {
+			return { id, approved: false, error: "No prune result. Check Video Prompting before retrying." };
+		}
+		if (reply.error === "malformed request: unknown type") {
+			return { id, approved: false, error: "Update Video Prompting to a version that supports retention." };
+		}
+		return reply;
+	}
+	const result = reply.prune;
+	if (reply.error !== undefined || !result ||
+		![result.removed, result.skipped, result.failed].every((n) => Number.isSafeInteger(n) && n >= 0)) {
+		return invalid;
+	}
+	return reply;
+}
+
 function sleep(ms: number): Promise<void> {
 	return new Promise((resolve) => setTimeout(resolve, ms));
 }

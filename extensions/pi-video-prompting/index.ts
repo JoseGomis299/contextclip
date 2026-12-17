@@ -10,7 +10,7 @@ import {
 	type LoadedRecording,
 } from "./library.ts";
 import { displayText, readAppStatus, waitForProcessing } from "./status.ts";
-import { requestRecording, type ControlReply, type RecordingMode } from "./pipe.ts";
+import { requestPrune, requestRecording, type ControlReply, type RecordingMode } from "./pipe.ts";
 import {
 	buildStagedRecording,
 	editorPrefillFor,
@@ -34,6 +34,7 @@ const STEP_MAX_CHARS = 120;
 export interface PluginDeps {
 	libraryRoot?: () => string;
 	requestRecording?: typeof requestRecording;
+	requestPrune?: typeof requestPrune;
 	waitForNewRecording?: typeof waitForNewRecording;
 	/** Safety timeout for the transcript fallback when no status file reports this recording. */
 	transcriptWaitMs?: number;
@@ -68,6 +69,7 @@ function parseModeArg(raw: string): { mode: RecordingMode; description: string }
 export function createVideoPromptingExtension(deps: PluginDeps = {}) {
 	const getRoot = deps.libraryRoot ?? (() => resolveLibraryRoot());
 	const reqRec = deps.requestRecording ?? requestRecording;
+	const reqPrune = deps.requestPrune ?? requestPrune;
 	const waitNew = deps.waitForNewRecording ?? waitForNewRecording;
 	const transcriptWaitMs = deps.transcriptWaitMs ?? DEFAULT_TRANSCRIPT_WAIT_MS;
 
@@ -76,6 +78,7 @@ export function createVideoPromptingExtension(deps: PluginDeps = {}) {
 		let activeWatch: AbortController | undefined;
 		let transcriptSkip: AbortController | undefined;
 		let requesting: AbortController | undefined;
+		let pruning: AbortController | undefined;
 		let liveText: string | undefined;
 
 		function showLiveText(ctx: ExtensionContext, text: string | undefined) {
@@ -160,6 +163,41 @@ export function createVideoPromptingExtension(deps: PluginDeps = {}) {
 			}
 		}
 
+		async function pruneFlow(ctx: ExtensionContext) {
+			if (staged) {
+				ctx.ui.notify("Send or detach the staged recording with /rec clear before pruning.", "warning");
+				return;
+			}
+			if (requesting || activeWatch) {
+				ctx.ui.notify("Finish the recording or run /rec clear before pruning.", "warning");
+				return;
+			}
+			const pending = new AbortController();
+			pruning = pending;
+			ctx.ui.setStatus(STATUS_KEY, "⏳ Review permanent deletion in Video Prompting…");
+			try {
+				const reply = await reqPrune();
+				if (pending.signal.aborted) return;
+				if (!reply.approved) {
+					if (reply.error) ctx.ui.notify(`Prune not completed: ${reply.error}`, "warning");
+					else ctx.ui.notify("Prune canceled or timed out. No recordings were deleted.", "info");
+					return;
+				}
+				const { removed, skipped, failed } = reply.prune!;
+				if (removed + skipped + failed === 0) {
+					ctx.ui.notify("No finalized recordings qualify for retention pruning.", "info");
+				} else {
+					const detail = failed ? " (may be partially deleted). Check Video Prompting." : ".";
+					ctx.ui.notify(`Prune: ${removed} removed, ${skipped} skipped, ${failed} failed${detail}`, failed || skipped ? "warning" : "info");
+				}
+			} catch {
+				if (!pending.signal.aborted) ctx.ui.notify("No prune result. Check Video Prompting before retrying.", "warning");
+			} finally {
+				pruning = undefined;
+				if (!pending.signal.aborted) ctx.ui.setStatus(STATUS_KEY, undefined);
+			}
+		}
+
 		async function startFlow(ctx: ExtensionContext, argText: string) {
 			if (!ctx.hasUI) {
 				throw new Error("Video Prompting recording requires an interactive Pi session.");
@@ -167,6 +205,15 @@ export function createVideoPromptingExtension(deps: PluginDeps = {}) {
 			const trimmed = argText.trim();
 			const [sub, ...rest] = trimmed ? trimmed.split(/\s+/) : [];
 
+			if (pruning) {
+				ctx.ui.notify("Finish or cancel the prune confirmation in Video Prompting first.", "warning");
+				return;
+			}
+			if (sub === "prune") {
+				if (rest.length) ctx.ui.notify("Usage: /rec prune (no arguments)", "warning");
+				else await pruneFlow(ctx);
+				return;
+			}
 			if (sub === "clear" || sub === "cancel") {
 				cancelWatch(ctx);
 				staged = undefined;
@@ -212,7 +259,7 @@ export function createVideoPromptingExtension(deps: PluginDeps = {}) {
 
 			const chosen = sub ? parseModeArg(sub) : { mode: "setup" as const, description: "Recording for chat" };
 			if (!chosen) {
-				ctx.ui.notify("Usage: /rec [video|audio|mic|audio+sys|system|attach [id]|clear|ready]", "warning");
+				ctx.ui.notify("Usage: /rec [video|audio|mic|audio+sys|system|attach [id]|clear|ready|prune]", "warning");
 				return;
 			}
 
@@ -269,6 +316,7 @@ export function createVideoPromptingExtension(deps: PluginDeps = {}) {
 						const combined = AbortSignal.any([watchController.signal, skipCtrl.signal]);
 						finalRec = await waitForProcessing(root, finished, transcriptWaitMs, {
 							signal: combined,
+							detachSignal: watchController.signal,
 							pollMs: STATUS_POLL_MS,
 							onProcessing: (status) => {
 								const text = processingStatus(status.step, true);
@@ -327,7 +375,7 @@ export function createVideoPromptingExtension(deps: PluginDeps = {}) {
 		});
 
 		pi.registerCommand("rec", {
-			description: "Open Video Prompting recording setup, or use /rec with a direct mode, attach, ready, or clear.",
+			description: "Open Video Prompting recording setup, or use /rec with a direct mode, attach, ready, clear, or prune (with desktop confirmation).",
 			handler: async (args, ctx) => {
 				await startFlow(ctx, args);
 			},
@@ -364,6 +412,7 @@ export function createVideoPromptingExtension(deps: PluginDeps = {}) {
 		});
 
 		pi.on("session_shutdown", () => {
+			pruning?.abort();
 			cancelWatch();
 			staged = undefined;
 		});

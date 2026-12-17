@@ -55,6 +55,8 @@ export function displayText(value: string | null | undefined, maxChars: number):
 }
 
 export interface ProcessingWaitOptions extends WaitOptions {
+	/** A detached watcher must not reload the package, unlike /rec ready. */
+	detachSignal?: AbortSignal;
 	onProcessing?: (status: AppStatus) => void;
 }
 
@@ -65,7 +67,7 @@ export interface ProcessingWaitOptions extends WaitOptions {
  * `transcript.json` and gives up `safetyMs` after the last processing report.
  * An unreadable file after a processing report counts as still processing, so a
  * transient read during the app's atomic replace never stages early.
- * Returns the reloaded recording; aborting returns it as it currently is.
+ * Refreshes once on skip; detaching returns the original without another read.
  */
 export async function waitForProcessing(
 	root: string,
@@ -96,5 +98,5 @@ export async function waitForProcessing(
 		if (reloaded?.transcript || Date.now() >= deadline) return reloaded ?? recording;
 		await sleep(pollMs, options.signal);
 	}
-	return loadRecording(root, recording.id) ?? recording;
+	return options.detachSignal?.aborted ? recording : loadRecording(root, recording.id) ?? recording;
 }

@@ -7,7 +7,8 @@ import test, { type TestContext } from "node:test";
 import type { Component, TUI, TuiMouseEvent } from "@earendil-works/pi-tui";
 import { createVideoPromptingExtension } from "./index.ts";
 import { listFinalizedIds, loadRecording, waitForNewRecording, waitForTranscript } from "./library.ts";
-import { requestRecording, type RequestRecordingOptions } from "./pipe.ts";
+import { waitForProcessing } from "./status.ts";
+import { requestPrune, requestRecording, type RequestRecordingOptions } from "./pipe.ts";
 import {
 	buildStagedRecording,
 	editorPrefillFor,
@@ -338,6 +339,72 @@ test("requestRecording sends newline-framed JSON with mode over a named pipe and
 	}
 });
 
+test("detaching a pending transcript stops package reads while ready can still refresh it", async (t) => {
+	const root = makeTempRoot();
+	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+	const id = "0123456789abcdef0123456789abcdef";
+	writeRecording(root, id, { state: "finalized" });
+	const original = loadRecording(root, id)!;
+	assert.equal(original.transcript, undefined);
+
+	const detach = new AbortController();
+	const ready = new AbortController();
+	const skip = AbortSignal.any([detach.signal, ready.signal]);
+	const watch = waitForProcessing(root, original, 60_000, { signal: skip, detachSignal: detach.signal });
+	const refresh = waitForProcessing(root, original, 60_000, { signal: ready.signal });
+	writeRecording(root, id, { state: "finalized", transcriptText: "ready to attach" });
+	detach.abort();
+	ready.abort();
+	assert.equal(await watch, original);
+	assert.ok((await refresh).transcript);
+});
+
+test("prune sends only id and type to the running app and validates the reply", async (t) => {
+	const root = makeTempRoot();
+	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+	const pipeName = process.platform === "win32"
+		? `\\\\.\\pipe\\vp-prune-test-${process.pid}-${Date.now()}`
+		: path.join(root, "prune.sock");
+	const missing = await requestPrune({ pipeName, replyTimeoutMs: 1_000 });
+	assert.equal(missing.approved, false);
+	assert.equal(missing.error, "Start Video Prompting and run /rec prune again.");
+	const payloads: Array<Record<string, unknown>> = [];
+	const server = net.createServer((socket) => {
+		let buffer = "";
+		socket.on("data", (chunk) => {
+			buffer += chunk.toString("utf8");
+			if (!buffer.includes("\n")) return;
+			const payload = JSON.parse(buffer);
+			payloads.push(payload);
+			const response = payloads.length === 1
+				? { id: payload.id, approved: true, prune: { removed: 1, skipped: 0, failed: 0 } }
+				: payloads.length === 2
+					? { id: "wrong", approved: true, prune: { removed: 5, skipped: 0, failed: 0 } }
+					: { id: payload.id, approved: false, error: "malformed request: unknown type" };
+			socket.end(`${JSON.stringify(response)}\n`);
+		});
+	});
+	await new Promise<void>((resolve, reject) => {
+		server.once("error", reject);
+		server.listen(pipeName, resolve);
+	});
+	try {
+		const valid = await requestPrune({ pipeName, replyTimeoutMs: 1_000 });
+		assert.deepEqual(valid, { id: valid.id, approved: true, prune: { removed: 1, skipped: 0, failed: 0 } });
+		const mismatched = await requestPrune({ pipeName, replyTimeoutMs: 1_000 });
+		assert.deepEqual(mismatched, {
+			id: mismatched.id, approved: false, error: "Invalid prune reply. Check Video Prompting before retrying.",
+		});
+		const older = await requestPrune({ pipeName, replyTimeoutMs: 1_000 });
+		assert.deepEqual(older, {
+			id: older.id, approved: false, error: "Update Video Prompting to a version that supports retention.",
+		});
+		assert.deepEqual(payloads, [valid, mismatched, older].map(({ id }) => ({ id, type: "request_prune" })));
+	} finally {
+		await new Promise<void>((resolve) => server.close(() => resolve()));
+	}
+});
+
 function mountRec(t: TestContext, deps: NonNullable<Parameters<typeof createVideoPromptingExtension>[0]>) {
 	const root = makeTempRoot();
 	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -383,6 +450,55 @@ function mountRec(t: TestContext, deps: NonNullable<Parameters<typeof createVide
 		input: () => events.get("input")?.({ text: editor }, ctx),
 	};
 }
+
+test("/rec prune requests one local confirmation and never attaches while it is pending", async (t) => {
+	let requests = 0;
+	let getRootCalls = 0;
+	let finish!: (value: { id: string; approved: true; prune: { removed: number; skipped: number; failed: number } }) => void;
+	const app = mountRec(t, {
+		libraryRoot: () => { getRootCalls++; return app.root; },
+		requestPrune: () => {
+			requests++;
+			return new Promise((resolve) => { finish = resolve; });
+		},
+		requestRecording: async () => assert.fail("Prune must not request recording"),
+	});
+	await app.run("prune C:\\other");
+	assert.deepEqual(app.notifications.pop(), ["Usage: /rec prune (no arguments)", "warning"]);
+	assert.equal(requests, 0);
+
+	const pending = app.run("prune");
+	assert.equal(requests, 1);
+	assert.equal(app.status(), "⏳ Review permanent deletion in Video Prompting…");
+	await app.run("attach");
+	await app.run("prune");
+	assert.equal(requests, 1);
+	assert.equal(getRootCalls, 0);
+	assert.equal(app.editor(), "draft");
+	finish({ id: "p", approved: true, prune: { removed: 1, skipped: 2, failed: 1 } });
+	await pending;
+	assert.equal(app.status(), undefined);
+	assert.deepEqual(app.notifications.at(-1), ["Prune: 1 removed, 2 skipped, 1 failed (may be partially deleted). Check Video Prompting.", "warning"]);
+});
+
+test("/rec prune refuses to run while Pi is watching or has staged an attachment", async (t) => {
+	const app = mountRec(t, {
+		requestRecording: async () => ({ id: "r", approved: true }),
+		waitForNewRecording: () => new Promise(() => {}),
+		requestPrune: async () => assert.fail("Do not request prune while in use"),
+	});
+	await app.run("");
+	await app.run("prune");
+	assert.deepEqual(app.notifications.at(-1), ["Finish the recording or run /rec clear before pruning.", "warning"]);
+	await app.run("clear");
+	const id = "0123456789abcdef0123456789abcdef";
+	writeRecording(app.root, id, { state: "finalized" });
+	await app.run(`attach ${id}`);
+	await app.run("prune");
+	assert.deepEqual(app.notifications.at(-1), ["Send or detach the staged recording with /rec clear before pruning.", "warning"]);
+	assert.equal(listFinalizedIds(app.root)[0]?.id, id);
+	assert.equal((app.input() as { action: string }).action, "transform");
+});
 
 test("Alt+R and an unmodified fullscreen Rec click share desktop setup; regular UI only shows a hint", async (t) => {
 	const requests: RequestRecordingOptions[] = [];
@@ -461,7 +577,7 @@ test("direct arguments and aliases retain their request modes and descriptions",
 	await rec.run("setup");
 	assert.deepEqual(requests, []);
 	assert.deepEqual(rec.notifications, [[
-		"Usage: /rec [video|audio|mic|audio+sys|system|attach [id]|clear|ready]", "warning",
+		"Usage: /rec [video|audio|mic|audio+sys|system|attach [id]|clear|ready|prune]", "warning",
 	]]);
 });
 

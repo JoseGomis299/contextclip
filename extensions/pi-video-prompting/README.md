@@ -12,6 +12,21 @@ Records audio or screen video with `video-prompting.exe` and stages the finished
 - **Automatic attachments on Enter:** when you press Enter, `pi.on("input")` appends the recording metadata, timestamped transcript, `events.json` click/keystroke timeline, and file paths (`video.mp4` / `narration.wav` / `system.wav`), and attaches any `screenshots/*.png` as native Pi `ImageContent[]`. System and application speech stays in the source-labeled recording context, separate from your editable message. The video loopback WAV is used locally for transcription and isn't attached.
 - **`/rec attach [id]`** stages the latest (or specific) finalized recording manually; **`/rec clear`** (alias **`/rec cancel`**) stops staging or detaches a staged recording. It does not close desktop setup or stop an active recording.
 
+### Optional retention: `/rec prune`
+
+Set a positive `[library]` `retention_days` in the
+[recorder config](../../crates/recorder-app/README.md#retention) and restart
+Video Prompting. With the app running, enter `/rec prune` without arguments.
+Pi does not start the app for this command and will not request it while
+waiting for a recording or holding a staged attachment. Finish the recording
+and send or detach the attachment first.
+
+The app previews eligible finalized packages in its own library and lists
+their exact recording IDs. Nothing is deleted unless you choose **Delete
+permanently** in that desktop dialog. **Cancel** is the default; closing or
+ignoring the dialog leaves files unchanged. Pi reports the result without
+receiving the list or authorizing deletion. There is no automatic pruning.
+
 ### Status file
 
 The app writes `<library_root>/.status/current.json` atomically: `{"version":1,"recording_id":"<32 hex>"|null,"state":"idle"|"recording"|"processing"|"done"|"failed","step":string|null,"live_text":string|null,"updated_unix_ms":number}`. Pi polls it every 250 ms (no `fs.watch`) only while a `/rec` recording is pending, and follows only a recording that was not already finalized when `/rec` started. Missing, partial, or corrupt files and any `version` other than `1` are ignored; control characters in `step`/`live_text` are replaced before display. The library root is `VIDEO_PROMPTING_LIBRARY` or `%USERPROFILE%\Videos\VideoPrompting`.

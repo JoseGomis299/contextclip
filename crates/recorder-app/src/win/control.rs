@@ -338,41 +338,50 @@ pub(crate) struct RemoteStart {
     /// After this the dialog is not shown (or is closed) and the reply is
     /// [`Decision::TimedOut`].
     pub deadline: Instant,
+}
+
+pub(crate) enum RemoteRequest {
+    Start(RemoteStart),
+    Prune(Instant),
+}
+
+pub(crate) struct RemoteJob {
+    pub request: RemoteRequest,
     pub reply: mpsc::Sender<Decision>,
 }
 
 /// Answers questions with local dialogs: shares on the connection thread,
-/// recording requests on the UI thread (it starts the controller).
+/// recording and retention on the UI thread that owns the library backend.
 pub(crate) struct AppDecider {
     pub shell: isize,
-    pub jobs: mpsc::Sender<RemoteStart>,
+    pub jobs: mpsc::Sender<RemoteJob>,
 }
 
 impl Decider for AppDecider {
     fn decide(&self, question: &Question) -> Decision {
-        match question {
+        let deadline = Instant::now() + ANSWER_TIMEOUT;
+        let request = match question {
             Question::Share(request) => {
                 let title = "Video Prompting: share with an AI assistant?";
-                match ask(title, &share_prompt(request), Some(["&Allow", "&Deny"]), ANSWER_TIMEOUT) {
+                return match ask(title, &share_prompt(request), Some(["&Allow", "&Deny"]), ANSWER_TIMEOUT) {
                     Answer::Yes => Decision::Approved,
                     Answer::No => Decision::Declined,
                     Answer::TimedOut => Decision::TimedOut,
-                }
+                };
             }
-            Question::Recording(request) => {
-                let (reply, decision) = mpsc::channel();
-                let job = RemoteStart { request: request.clone(), deadline: Instant::now() + ANSWER_TIMEOUT, reply };
-                if self.jobs.send(job).is_err() {
-                    return Decision::Failed("the app is shutting down".into());
-                }
-                // SAFETY: posting to the shell window; a failure leaves the job
-                // for the UI thread's periodic poll.
-                let _ = unsafe { PostMessageW(Some(HWND(self.shell as *mut std::ffi::c_void)), WM_REMOTE, WPARAM(0), LPARAM(0)) };
-                // Margin for starting the recorder after the user accepts.
-                decision
-                    .recv_timeout(ANSWER_TIMEOUT + Duration::from_secs(30))
-                    .unwrap_or_else(|_| Decision::Failed("the app did not answer".into()))
-            }
+            Question::Recording(request) => RemoteRequest::Start(RemoteStart { request: request.clone(), deadline }),
+            Question::Prune => RemoteRequest::Prune(deadline),
+        };
+        let (reply, decision) = mpsc::channel();
+        if self.jobs.send(RemoteJob { request, reply }).is_err() {
+            return Decision::Failed("the app is shutting down".into());
         }
+        // SAFETY: posting to the shell window; a failure leaves the job
+        // for the UI thread's periodic poll.
+        let _ = unsafe { PostMessageW(Some(HWND(self.shell as *mut std::ffi::c_void)), WM_REMOTE, WPARAM(0), LPARAM(0)) };
+        // Margin for starting capture or applying retention after approval.
+        decision
+            .recv_timeout(ANSWER_TIMEOUT + Duration::from_secs(30))
+            .unwrap_or_else(|_| Decision::Failed("the app did not answer".into()))
     }
 }

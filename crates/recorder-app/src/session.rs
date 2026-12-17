@@ -8,17 +8,18 @@
 //! whether a recording can be finalized.
 
 use std::ffi::OsString;
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use recorder_audio::CaptureSource;
 use recorder_interaction::{RegionCapture, RgbaLayer, Size};
 use recorder_library::{
     AudioSource, Finalization, InputEvent, InputEventKind, InputLog, Library, NewRecording, PixelRegion,
-    RecordingId, RecordingPackage, Transcript,
+    PruneOutcome, PrunePlan, RecordingId, RecordingPackage, Transcript,
 };
 pub use recorder_transcribe::TranscriptionStep;
 use recorder_transcribe::WhisperEngine;
@@ -28,6 +29,7 @@ const MAX_RECORDED_EVENTS: usize = 50_000;
 
 use crate::backend::{BackendError, Frame, RecorderBackend};
 use crate::config::VideoSettings;
+use crate::control::{Decision, PruneResult};
 use crate::pixels::crop_bgra;
 use crate::sources::{AudioSettings, Source, audio_plan};
 use crate::status::{STEP_FINALIZE_FAILED, STEP_FINALIZING, StatusState, StatusWriter};
@@ -278,6 +280,80 @@ impl<M: Media> LibraryBackend<M> {
 
     pub fn library(&self) -> &Library {
         &self.library
+    }
+
+    /// Previews this backend's own library, asks locally, then applies only
+    /// that plan. The shell holds its UI borrow across the modal call, so
+    /// neither a hotkey nor another control request can start work mid-apply.
+    pub fn prune_recordings(
+        &self,
+        days: Option<NonZeroU32>,
+        deadline: Instant,
+        confirm: impl FnOnce(&str, Duration) -> Result<(), Decision>,
+    ) -> Decision {
+        let Some(days) = days else {
+            return Decision::Failed(
+                "Retention is off. Set [library] retention_days in config.toml and restart Video Prompting.".into()
+            );
+        };
+        let busy = || self.active.is_some() || self.transcriptions.iter().any(|job| !job.is_finished());
+        let busy_reply = || Decision::Failed("Wait for recording and transcription to finish, then run /rec prune again.".into());
+        if Instant::now() >= deadline {
+            return Decision::TimedOut;
+        }
+        if busy() {
+            return busy_reply();
+        }
+
+        let age = Duration::from_secs(u64::from(days.get()) * 86_400);
+        let cutoff = SystemTime::now().checked_sub(age).unwrap_or(UNIX_EPOCH);
+        let Ok(plan) = PrunePlan::preview(self.library.root(), cutoff, &[]) else {
+            return Decision::Failed("Cannot preview the recording library. Check that the library is accessible and not linked.".into());
+        };
+        // Keep the entire list visible in the confirmation. Never truncate
+        // the prompt and then apply to candidates that were not displayed.
+        const MAX_DISPLAYED_CANDIDATES: usize = 8;
+        let ids: Vec<_> = plan.candidates().take(MAX_DISPLAYED_CANDIDATES + 1).map(|metadata| metadata.id.to_string()).collect();
+        if ids.is_empty() {
+            return Decision::Pruned(PruneResult::default());
+        }
+        if ids.len() > MAX_DISPLAYED_CANDIDATES {
+            return Decision::Failed(
+                "Too many candidates to display safely. Increase retention_days, restart Video Prompting, and try again.".into()
+            );
+        }
+        let prompt = format!(
+            "Permanently delete these {} finalized recordings from this app's library?\n\n{}\n\nOnly the listed recordings are eligible. Cancel keeps all files.",
+            ids.len(), ids.join("\n"),
+        );
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Decision::TimedOut;
+        }
+        if let Err(decision) = confirm(&prompt, remaining) {
+            return decision;
+        }
+
+        // Modal message loops can run while asking. Check the deadline and
+        // backend activity again before any file is removed.
+        if Instant::now() >= deadline {
+            return Decision::TimedOut;
+        }
+        if busy() {
+            return busy_reply();
+        }
+        let Ok(outcomes) = plan.apply(&[]) else {
+            return Decision::Failed("Cannot apply retention. Check the recording library and run /rec prune again.".into());
+        };
+        let mut result = PruneResult::default();
+        for outcome in outcomes {
+            match outcome {
+                PruneOutcome::Removed(_) => result.removed += 1,
+                PruneOutcome::Skipped(_) => result.skipped += 1,
+                PruneOutcome::Failed(_, _) => result.failed += 1,
+            }
+        }
+        Decision::Pruned(result)
     }
 
     /// Publishes `idle` in the status file, replacing whatever a previous run

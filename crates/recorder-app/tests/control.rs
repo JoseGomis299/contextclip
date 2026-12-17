@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use recorder_app::control::{
-    Decider, Decision, MAX_REQUEST_BYTES, OneAtATime, Question, RecordingMode, RecordingRequest, ShareContent,
+    Decider, Decision, MAX_REQUEST_BYTES, OneAtATime, PruneResult, Question, RecordingMode, RecordingRequest, ShareContent,
     ShareRequest, handle_line, recording_prompt, serve, share_prompt,
 };
 
@@ -47,6 +47,36 @@ const RECORDING_LINE: &str =
 
 fn reply(line: &str, decider: &dyn Decider) -> String {
     handle_line(line.as_bytes(), decider).to_line()
+}
+
+#[test]
+fn prune_request_only_asks_when_the_payload_has_no_caller_policy_scope_or_approval() {
+    let line = r#"{"id":7,"type":"request_prune"}"#;
+    let fake = Fake::new(Decision::Declined);
+    assert_eq!(reply(line, &fake), "{\"id\":7,\"approved\":false}\n");
+    assert_eq!(fake.asked(), [Question::Prune]);
+    let counts = Fake::new(Decision::Pruned(PruneResult { removed: 1, skipped: 2, failed: 3 }));
+    assert_eq!(
+        reply(line, &counts),
+        "{\"id\":7,\"approved\":true,\"prune\":{\"removed\":1,\"skipped\":2,\"failed\":3}}\n"
+    );
+    for extra in [
+        r#""id":7"#,
+        r#""type":"request_prune""#,
+        r#""root":"unrelated""#,
+        r#""paths":["elsewhere"]"#,
+        r#""retention_days":1"#,
+        r#""approved":true"#,
+        r#""ids":["some-id"]"#,
+    ] {
+        let fake = Fake::new(Decision::Approved);
+        let line = format!("{{\"id\":7,\"type\":\"request_prune\",{extra}}}");
+        assert_eq!(
+            reply(&line, &fake),
+            "{\"id\":7,\"approved\":false,\"error\":\"malformed request: request_prune accepts only id and type\"}\n"
+        );
+        assert!(fake.asked().is_empty());
+    }
 }
 
 #[test]

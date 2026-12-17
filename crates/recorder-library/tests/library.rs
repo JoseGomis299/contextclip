@@ -1,10 +1,11 @@
 use recorder_library::{
     AudioSource, Finalization, HitKind, KeyMoment, Library, LibraryError, NewRecording, NewReview,
-    PixelRegion, RecordingId, Transcript, TranscriptSegment,
+    PixelRegion, PruneOutcome, PrunePlan, RecordingId, RecordingPackage, Transcript, TranscriptSegment,
 };
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\nnot-really-pixels";
 
@@ -66,6 +67,121 @@ fn review(summary: &str) -> NewReview {
         }],
         reviewer: "pi".to_string(),
     }
+}
+
+const CUTOFF_MS: u64 = 10_000;
+
+fn age(library: &Library, id: RecordingId, finalized_at_ms: u64) -> RecordingPackage {
+    let package = RecordingPackage::new(library.root(), id);
+    let mut metadata = library.get(id).unwrap().metadata;
+    metadata.created_at_ms = 1;
+    metadata.finalized_at_ms = Some(finalized_at_ms);
+    fs::write(package.metadata(), serde_json::to_vec(&metadata).unwrap()).unwrap();
+    fs::write(package.video(), b"fixture media").unwrap();
+    package
+}
+
+fn preview(root: &Path, protected: &[RecordingId]) -> std::io::Result<PrunePlan> {
+    PrunePlan::preview(root, UNIX_EPOCH + Duration::from_millis(CUTOFF_MS), protected)
+}
+
+#[test]
+fn prune_previews_only_valid_finalized_packages_strictly_before_cutoff() {
+    let root = TempRoot::new();
+    let lib = Library::open(root.path()).unwrap();
+    let old = age(&lib, finalized(&lib, "old"), CUTOFF_MS - 1);
+    let boundary = age(&lib, finalized(&lib, "boundary"), CUTOFF_MS);
+    let young = age(&lib, finalized(&lib, "young"), CUTOFF_MS + 1);
+    let active = age(&lib, finalized(&lib, "background processing"), 2);
+    let notes = age(&lib, finalized(&lib, "notes"), 3);
+    let reviewed = age(&lib, finalized(&lib, "reviewed"), 4);
+    let invalid = age(&lib, finalized(&lib, "invalid"), 5);
+    let sidecar = age(&lib, finalized(&lib, "invalid transcript"), 6);
+    let unknown = lib.create_recording(new_recording("not finalized yet")).unwrap();
+    let invalid_id = root.path().join("not-a-package");
+    fs::create_dir(&invalid_id).unwrap();
+    fs::write(invalid_id.join("metadata.json"), fs::read(old.metadata()).unwrap()).unwrap();
+    fs::write(notes.directory().join("notes.txt"), b"keep me").unwrap();
+    lib.append_review(reviewed.id(), review("keep review notes")).unwrap();
+    fs::write(invalid.metadata(), fs::read(old.metadata()).unwrap()).unwrap();
+    fs::write(sidecar.transcript(), b"not a recorder transcript").unwrap();
+
+    let plan = preview(root.path(), &[active.id()]).unwrap();
+    assert_eq!(plan.candidates().map(|m| (m.id, m.finalized_at_ms)).collect::<Vec<_>>(),
+        [(old.id(), Some(CUTOFF_MS - 1))]);
+    assert_eq!(fs::read(old.video()).unwrap(), b"fixture media");
+    assert!(matches!(plan.apply(&[active.id()]).unwrap().as_slice(), [PruneOutcome::Removed(id)] if *id == old.id()));
+    assert!(matches!(lib.get(old.id()), Err(LibraryError::NotFound(_))));
+    assert!(!old.directory().exists());
+    for retained in [boundary, young, active, notes.clone(), reviewed.clone(), invalid, sidecar.clone(), unknown] {
+        assert!(retained.metadata().is_file(), "{}", retained.id());
+    }
+    assert_eq!(fs::read(notes.directory().join("notes.txt")).unwrap(), b"keep me");
+    assert_eq!(lib.reviews(reviewed.id()).unwrap()[0].summary, "keep review notes");
+    assert_eq!(fs::read(sidecar.transcript()).unwrap(), b"not a recorder transcript");
+    assert!(invalid_id.is_dir());
+}
+
+#[test]
+fn prune_rechecks_changes_and_never_adds_unpreviewed_packages() {
+    let root = TempRoot::new();
+    let lib = Library::open(root.path()).unwrap();
+    let apply = age(&lib, finalized(&lib, "unchanged"), 2);
+    let updated = age(&lib, finalized(&lib, "updated media"), 3);
+    let noted = age(&lib, finalized(&lib, "new note"), 4);
+    let active = age(&lib, finalized(&lib, "now protected"), 5);
+    let plan = preview(root.path(), &[]).unwrap();
+    assert_eq!(plan.candidates().map(|m| m.id).collect::<Vec<_>>(), [apply.id(), updated.id(), noted.id(), active.id()]);
+
+    fs::write(updated.video(), b"new media after preview").unwrap();
+    fs::write(noted.directory().join("note.txt"), b"new note after preview").unwrap();
+    let unpreviewed = age(&lib, finalized(&lib, "not approved"), 6);
+    assert!(matches!(plan.apply(&[active.id()]).unwrap().as_slice(), [
+        PruneOutcome::Removed(a), PruneOutcome::Skipped(b), PruneOutcome::Skipped(c), PruneOutcome::Skipped(d)
+    ] if (*a, *b, *c, *d) == (apply.id(), updated.id(), noted.id(), active.id())));
+    assert_eq!(fs::read(updated.video()).unwrap(), b"new media after preview");
+    assert_eq!(fs::read(noted.directory().join("note.txt")).unwrap(), b"new note after preview");
+    assert_eq!(fs::read(active.video()).unwrap(), b"fixture media");
+    assert_eq!(fs::read(unpreviewed.video()).unwrap(), b"fixture media");
+}
+
+#[cfg(any(windows, unix))]
+#[test]
+fn prune_never_traverses_a_linked_package_or_root() {
+    fn link(target: &Path, name: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, name).unwrap();
+        #[cfg(windows)]
+        {
+            let result = std::process::Command::new("cmd.exe")
+                .args(["/C", "mklink", "/J"])
+                .arg(name).arg(target).output().unwrap();
+            assert!(result.status.success(), "{:?}", result);
+        }
+    }
+
+    let temp = TempRoot::new();
+    let root = temp.path().join("library");
+    let outside = temp.path().join("outside");
+    let lib = Library::open(&root).unwrap();
+    let external = Library::open(&outside).unwrap();
+    let linked = age(&external, finalized(&external, "outside"), 2);
+    link(linked.directory(), &root.join(linked.id().to_string()));
+    let old = age(&lib, finalized(&lib, "old"), 3);
+    let alias = temp.path().join("alias");
+    link(&root, &alias);
+    assert!(preview(&alias, &[]).is_err());
+    assert!(preview(&temp.path().join("missing"), &[]).is_err());
+    assert!(!temp.path().join("missing").exists());
+    let plan = preview(&root, &[]).unwrap();
+    assert_eq!(plan.candidates().map(|m| m.id).collect::<Vec<_>>(), [old.id()]);
+
+    let moved = temp.path().join("moved");
+    fs::rename(old.directory(), &moved).unwrap();
+    link(&moved, old.directory());
+    assert!(matches!(plan.apply(&[]).unwrap().as_slice(), [PruneOutcome::Skipped(id)] if *id == old.id()));
+    assert_eq!(fs::read(moved.join("video.mp4")).unwrap(), b"fixture media");
+    assert_eq!(fs::read(linked.video()).unwrap(), b"fixture media");
 }
 
 #[test]

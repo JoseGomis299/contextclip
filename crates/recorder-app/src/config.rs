@@ -1,4 +1,4 @@
-//! Shortcut, audio, and video configuration: a small TOML subset with the
+//! Shortcut, audio, video, and library configuration: a small TOML subset with the
 //! documented defaults.
 //!
 //! ```toml
@@ -14,13 +14,15 @@
 //! max_width = 1920            # optional cap in pixels (default: native capture width)
 //! max_height = 1080           # optional cap in pixels (default: native capture height)
 //! bitrate_kbps = 6000         # optional target bitrate in kbps (default: size-based)
+//!
+//! [library]
+//! retention_days = 30         # optional: /rec prune only, never automatic
 //! ```
 //!
-//! Only `[shortcuts]` with `action = "Chord"` lines, `[audio]` with
-//! `setting = true|false` lines, and `[video]` with `setting = integer` lines
-//! are accepted; anything left out keeps its default.
+//! Anything left out keeps its default.
 
 use std::fmt;
+use std::num::NonZeroU32;
 use std::path::Path;
 
 use crate::hotkey::{Chord, ChordError};
@@ -57,6 +59,7 @@ enum Section {
     Shortcuts,
     Audio,
     Video,
+    Library,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,6 +123,7 @@ pub struct Config {
     shortcuts: [Chord; 8],
     audio: AudioSettings,
     video: VideoSettings,
+    retention_days: Option<NonZeroU32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -137,6 +141,9 @@ pub enum ConfigError {
     UnknownVideoSetting { line: usize, name: String },
     VideoSyntax { line: usize },
     InvalidVideoValue { line: usize, name: &'static str, min: u32, max: u32 },
+    UnknownLibrarySetting { line: usize, name: String },
+    LibrarySyntax { line: usize },
+    InvalidRetentionDays { line: usize },
     RepeatedSetting { line: usize, name: &'static str },
     Conflict { chord: String, first: Action, second: Action },
 }
@@ -147,10 +154,10 @@ impl fmt::Display for ConfigError {
             Self::Io { path, message } => write!(f, "cannot read config {path}: {message}"),
             Self::Syntax { line } => write!(f, "config line {line}: expected action = \"Modifier+Key\""),
             Self::OutsideSection { line } => {
-                write!(f, "config line {line}: settings must be inside a [shortcuts], [audio] or [video] section")
+                write!(f, "config line {line}: settings must be inside a [shortcuts], [audio], [video] or [library] section")
             }
             Self::UnknownSection { line, name } => {
-                write!(f, "config line {line}: unknown section [{name}] (expected [shortcuts], [audio] or [video])")
+                write!(f, "config line {line}: unknown section [{name}] (expected [shortcuts], [audio], [video] or [library])")
             }
             Self::UnknownAudioSetting { line, name } => write!(
                 f,
@@ -165,6 +172,13 @@ impl fmt::Display for ConfigError {
             Self::VideoSyntax { line } => write!(f, "config line {line}: expected setting = integer"),
             Self::InvalidVideoValue { line, name, min, max } => {
                 write!(f, "config line {line}: {name} expects an integer from {min} to {max}")
+            }
+            Self::UnknownLibrarySetting { line, name } => {
+                write!(f, "config line {line}: unknown library setting `{name}` (expected retention_days)")
+            }
+            Self::LibrarySyntax { line } => write!(f, "config line {line}: expected retention_days = integer"),
+            Self::InvalidRetentionDays { line } => {
+                write!(f, "config line {line}: retention_days expects a positive integer in days")
             }
             Self::RepeatedSetting { line, name } => write!(f, "config line {line}: {name} is set twice"),
             Self::UnknownAction { line, name } => write!(
@@ -190,6 +204,7 @@ impl Default for Config {
             shortcuts: Action::ALL.map(|action| action.default_chord().parse().expect("valid default")),
             audio: AudioSettings::default(),
             video: VideoSettings::default(),
+            retention_days: None,
         }
     }
 }
@@ -205,6 +220,11 @@ impl Config {
 
     pub fn video(&self) -> VideoSettings {
         self.video
+    }
+
+    /// When absent, no recording is eligible for retention pruning.
+    pub fn retention_days(&self) -> Option<NonZeroU32> {
+        self.retention_days
     }
 
     /// Reads the file at `path`; a missing file means the defaults.
@@ -233,6 +253,7 @@ impl Config {
                     "shortcuts" => Section::Shortcuts,
                     "audio" => Section::Audio,
                     "video" => Section::Video,
+                    "library" => Section::Library,
                     other => return Err(ConfigError::UnknownSection { line, name: other.into() }),
                 };
                 continue;
@@ -245,6 +266,22 @@ impl Config {
                 }
                 Section::Video => {
                     config.parse_video(line, content, &mut video_set)?;
+                    continue;
+                }
+                Section::Library => {
+                    let (name, value) = content.split_once('=').ok_or(ConfigError::LibrarySyntax { line })?;
+                    if name.trim() != "retention_days" {
+                        return Err(ConfigError::UnknownLibrarySetting { line, name: name.trim().into() });
+                    }
+                    if config.retention_days.is_some() {
+                        return Err(ConfigError::RepeatedSetting { line, name: "retention_days" });
+                    }
+                    let value = value.trim();
+                    config.retention_days = Some(
+                        value.parse::<NonZeroU32>().ok()
+                            .filter(|_| value.bytes().all(|b| b.is_ascii_digit()))
+                            .ok_or(ConfigError::InvalidRetentionDays { line })?,
+                    );
                     continue;
                 }
                 Section::Shortcuts => {}

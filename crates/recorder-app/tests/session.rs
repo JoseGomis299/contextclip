@@ -7,10 +7,11 @@ use std::path::Path;
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use recorder_app::backend::{BackendError, Frame, RecorderBackend};
-use recorder_app::config::VideoSettings;
+use recorder_app::config::{Config, VideoSettings};
+use recorder_app::control::{Decision, PruneResult};
 use recorder_app::session::{
     LibraryBackend, library_root, Media, MediaSession, ProcessingStage, StartRequest, Started, TranscriptOutcome,
     Transcriber, TranscriptionStep,
@@ -20,7 +21,7 @@ use recorder_app::transcription::{PreviewSummary, WhisperTranscriber};
 use recorder_audio::CaptureSource;
 use recorder_interaction::{ComposedFrame, PixelRect, RegionCapture, RgbaLayer, Size};
 use recorder_library::{
-    AudioSource, Finalization, Library, RecordingPackage, RecordingState, Transcript, TranscriptSegment,
+    AudioSource, Finalization, Library, NewRecording, RecordingPackage, RecordingState, Transcript, TranscriptSegment,
 };
 
 type Calls = Rc<RefCell<Vec<String>>>;
@@ -243,6 +244,109 @@ fn rig(script: Script, outcome: TranscriptOutcome) -> Rig {
     let mut backend = LibraryBackend::new(library.clone(), media, transcriber.clone());
     backend.select_source(window()).unwrap();
     Rig { _dir: dir, library, calls, requests, video_requests, overlay_ptrs, transcriber, backend, script_caption }
+}
+
+// Backdate only the synthetic finalized metadata: retention uses finalize
+// time, not the age of the files.
+fn old_recording(library: &Library, finalized_at_ms: u64) -> RecordingPackage {
+    let package = library.create_recording(NewRecording {
+        title: "Synthetic retention fixture".into(),
+        source: "Test audio".into(),
+        audio: vec![],
+    }).unwrap();
+    let mut metadata = library.finalize(package.id(), Finalization {
+        duration: Duration::from_secs(1), encoder: "fake".into(), frames_written: 1, frames_dropped: 0,
+    }).unwrap();
+    metadata.created_at_ms = 1;
+    metadata.finalized_at_ms = Some(finalized_at_ms);
+    std::fs::write(package.metadata(), serde_json::to_vec(&metadata).unwrap()).unwrap();
+    std::fs::write(package.video(), b"fake bytes").unwrap();
+    package
+}
+
+#[test]
+fn prune_requires_policy_and_a_timely_confirmation_of_the_unchanged_plan() {
+    let rig = rig(Script::default(), TranscriptOutcome::Completed(transcript()));
+    let first = old_recording(&rig.library, 2);
+    let second = old_recording(&rig.library, 3);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let days = Config::parse("[library]\nretention_days = 7").unwrap().retention_days();
+    let not_asked = |_: &str, _: Duration| panic!("should not open a confirmation");
+    assert_eq!(
+        rig.backend.prune_recordings(None, deadline, not_asked),
+        Decision::Failed("Retention is off. Set [library] retention_days in config.toml and restart Video Prompting.".into())
+    );
+    assert_eq!(rig.backend.prune_recordings(days, Instant::now(), not_asked), Decision::TimedOut);
+    for refused in [Decision::Declined, Decision::TimedOut] {
+        assert_eq!(rig.backend.prune_recordings(days, deadline, |_, _| Err(refused.clone())), refused);
+        assert_eq!(std::fs::read(first.video()).unwrap(), b"fake bytes");
+        assert_eq!(std::fs::read(second.video()).unwrap(), b"fake bytes");
+        assert_eq!(rig.library.list().unwrap().recordings.len(), 2);
+    }
+
+    let mut newcomer = None;
+    let result = rig.backend.prune_recordings(days, deadline, |prompt, remaining| {
+        assert!(remaining <= Duration::from_secs(30));
+        assert_eq!(
+            prompt,
+            format!(
+                "Permanently delete these 2 finalized recordings from this app's library?\n\n{}\n{}\n\nOnly the listed recordings are eligible. Cancel keeps all files.",
+                first.id(), second.id()
+            )
+        );
+        std::fs::write(second.video(), b"edited fixture bytes").unwrap();
+        newcomer = Some(old_recording(&rig.library, 4));
+        Ok(())
+    });
+    assert_eq!(result, Decision::Pruned(PruneResult { removed: 1, skipped: 1, failed: 0 }));
+    assert!(!first.directory().exists());
+    assert_eq!(std::fs::read(second.video()).unwrap(), b"edited fixture bytes");
+    assert_eq!(std::fs::read(newcomer.unwrap().video()).unwrap(), b"fake bytes");
+    assert_eq!(rig.library.list().unwrap().recordings.len(), 2);
+}
+
+#[test]
+fn prune_refuses_active_capture_and_any_running_transcription_without_asking() {
+    let mut rig = rig(recorded_mic(), TranscriptOutcome::Completed(transcript()));
+    let old = old_recording(&rig.library, 2);
+    let days = Config::parse("[library]\nretention_days = 1").unwrap().retention_days();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let not_asked = |_: &str, _: Duration| panic!("should not open a confirmation during processing");
+    let refused = Decision::Failed("Wait for recording and transcription to finish, then run /rec prune again.".into());
+    let (release, gate) = mpsc::channel();
+    *rig.transcriber.gate.lock().unwrap() = Some(gate);
+
+    rig.backend.start().unwrap();
+    assert_eq!(rig.backend.prune_recordings(days, deadline, not_asked), refused);
+    assert_eq!(std::fs::read(old.video()).unwrap(), b"fake bytes");
+    rig.backend.stop().unwrap();
+    assert_eq!(rig.backend.prune_recordings(days, deadline, not_asked), refused);
+    assert_eq!(std::fs::read(old.video()).unwrap(), b"fake bytes");
+    release.send(()).unwrap();
+    rig.backend.wait_for_transcriptions();
+    assert_eq!(
+        rig.backend.prune_recordings(days, deadline, |_, _| Ok(())),
+        Decision::Pruned(PruneResult { removed: 1, skipped: 0, failed: 0 })
+    );
+    assert!(!old.directory().exists());
+    let newest = rig.library.latest().unwrap().unwrap();
+    assert!(rig.library.get(newest.id).unwrap().transcript_available);
+}
+
+#[test]
+fn prune_does_not_confirm_a_partial_display_or_an_empty_list() {
+    let rig = rig(Script::default(), TranscriptOutcome::Completed(transcript()));
+    let days = Config::parse("[library]\nretention_days = 1").unwrap().retention_days();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let not_asked = |_: &str, _: Duration| panic!("no safely displayable candidate list");
+    assert_eq!(rig.backend.prune_recordings(days, deadline, not_asked), Decision::Pruned(PruneResult::default()));
+    let packages: Vec<_> = (2..11).map(|time| old_recording(&rig.library, time)).collect();
+    assert_eq!(
+        rig.backend.prune_recordings(days, deadline, not_asked),
+        Decision::Failed("Too many candidates to display safely. Increase retention_days, restart Video Prompting, and try again.".into())
+    );
+    assert!(packages.iter().all(|package| std::fs::read(package.video()).unwrap() == b"fake bytes"));
+    assert_eq!(rig.library.list().unwrap().recordings.len(), packages.len());
 }
 
 fn recorded_mic() -> Script {

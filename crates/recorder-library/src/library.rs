@@ -283,18 +283,7 @@ impl Library {
 
     /// Metadata of an existing recording in any state.
     fn metadata(&self, id: RecordingId) -> Result<RecordingMetadata> {
-        let path = self.package(id).metadata();
-        let metadata: RecordingMetadata = match read_optional(&path)? {
-            Some(metadata) => metadata,
-            None => return Err(LibraryError::NotFound(id)),
-        };
-        if metadata.id != id {
-            return Err(LibraryError::Corrupt {
-                path,
-                reason: format!("records id {} instead of {id}", metadata.id),
-            });
-        }
-        Ok(metadata)
+        read_metadata(&self.package(id))
     }
 
     /// Metadata of a visible (finalized) recording.
@@ -326,7 +315,23 @@ fn read_optional<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
     }
 }
 
-fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
+pub(crate) fn read_metadata(package: &RecordingPackage) -> Result<RecordingMetadata> {
+    let id = package.id();
+    let path = package.metadata();
+    let metadata: RecordingMetadata = match read_optional(&path)? {
+        Some(metadata) => metadata,
+        None => return Err(LibraryError::NotFound(id)),
+    };
+    if metadata.id != id {
+        return Err(LibraryError::Corrupt {
+            path,
+            reason: format!("records id {} instead of {id}", metadata.id),
+        });
+    }
+    Ok(metadata)
+}
+
+pub(crate) fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
     read_optional(path)?.ok_or_else(|| LibraryError::Corrupt {
         path: path.to_path_buf(),
         reason: "disappeared while reading".into(),
