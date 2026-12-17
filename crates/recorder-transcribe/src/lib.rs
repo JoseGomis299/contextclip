@@ -1,13 +1,19 @@
-//! Local Whisper transcription through the whisper.cpp CLI (`whisper-cli`).
+//! Local Whisper transcription through whisper.cpp.
 //!
+//! [`WhisperEngine`] keeps the model loaded in a private `whisper-server`
+//! (the one shipped next to `whisper-cli`), bound to 127.0.0.1 on an
+//! OS-chosen port behind a random request path, and falls back to one
+//! `whisper-cli` run per request when the server is missing or fails.
 //! Runs entirely on this machine; nothing is sent to a network service.
 //! A missing executable or model yields [`TranscriptionStatus::Unavailable`]
 //! so the recorder keeps the finalized video and marks transcription
 //! unavailable instead of failing.
 
 mod audio;
+mod engine;
 mod live;
 mod runner;
+mod server;
 mod whisper_json;
 
 use std::path::{Path, PathBuf};
@@ -18,14 +24,25 @@ use std::time::Duration;
 pub use recorder_library::{AudioSource, Transcript, TranscriptSegment};
 
 pub use audio::{WHISPER_SAMPLE_RATE, downmix_resample, normalize_wav};
+pub use engine::{EngineBackend, EngineNotice, EngineProfile, WhisperEngine};
 pub use live::{LiveUpdate, LiveWhisper};
 pub use runner::{TranscriptionStep, transcribe, transcribe_with_steps};
-pub use whisper_json::parse_whisper_json;
+pub use whisper_json::{parse_server_json, parse_whisper_json};
 
 /// Environment variable naming the `whisper-cli` executable.
 pub const CLI_ENV: &str = "VIDEO_PROMPTING_WHISPER_CLI";
 /// Environment variable naming the ggml model file.
 pub const MODEL_ENV: &str = "VIDEO_PROMPTING_WHISPER_MODEL";
+/// Environment variable naming a Silero VAD ggml model; overrides the
+/// `ggml-silero-*.bin` found next to the Whisper model.
+pub const VAD_MODEL_ENV: &str = "VIDEO_PROMPTING_WHISPER_VAD_MODEL";
+
+/// File name of the server shipped next to `whisper-cli` in whisper.cpp releases.
+#[cfg(windows)]
+pub const SERVER_FILE_NAME: &str = "whisper-server.exe";
+/// File name of the server shipped next to `whisper-cli` in whisper.cpp releases.
+#[cfg(not(windows))]
+pub const SERVER_FILE_NAME: &str = "whisper-server";
 
 /// Location of the whisper.cpp executable and model plus run options.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,8 +51,15 @@ pub struct WhisperConfig {
     pub model: PathBuf,
     /// Passed as `-l`; `"auto"` lets whisper detect the spoken language.
     pub language: String,
-    /// The whisper process is killed when it runs longer than this.
+    /// The whisper process is killed when it runs longer than this. A
+    /// persistent server gets the same bound per request and for startup
+    /// (startup is additionally capped at 30 s).
     pub timeout: Duration,
+    /// Silero VAD ggml model. When it names an existing file, whisper skips
+    /// non-speech (`--vad -vm <file>`); segment times stay in input time.
+    /// [`WhisperConfig::new`] leaves it unset; [`WhisperConfig::from_parts`]
+    /// and [`WhisperConfig::from_env`] fill it in.
+    pub vad_model: Option<PathBuf>,
 }
 
 /// Why transcription cannot run on this machine.
@@ -97,36 +121,51 @@ impl WhisperConfig {
             model: model.into(),
             language: "auto".to_owned(),
             timeout: DEFAULT_TIMEOUT,
+            vad_model: None,
         }
     }
 
-    /// Builds a config from optional paths; either missing or nonexistent is `Unavailable`.
+    /// Builds a config from optional paths; either missing or nonexistent is
+    /// `Unavailable`. A `ggml-silero-*.bin` next to the model enables VAD.
     pub fn from_parts(cli: Option<PathBuf>, model: Option<PathBuf>) -> Result<Self, Unavailable> {
         let cli = cli.filter(|p| !p.as_os_str().is_empty());
         let model = model.filter(|p| !p.as_os_str().is_empty());
-        let config = Self::new(
+        let mut config = Self::new(
             cli.ok_or(Unavailable::CliNotConfigured)?,
             model.ok_or(Unavailable::ModelNotConfigured)?,
         );
         config.check()?;
+        config.vad_model = config.model.parent().and_then(Self::discover_vad_in);
         Ok(config)
     }
 
+    /// `whisper-server` in the same folder as the configured CLI, where
+    /// whisper.cpp releases ship it. It may not exist.
+    pub fn server_path(&self) -> PathBuf {
+        self.cli.with_file_name(SERVER_FILE_NAME)
+    }
+
+    /// The VAD model to pass to whisper: [`Self::vad_model`] if it exists.
+    pub fn vad_model_file(&self) -> Option<&Path> {
+        self.vad_model.as_deref().filter(|path| path.is_file())
+    }
+
+    /// First (sorted) `ggml-silero-*.bin` Silero VAD model inside `dir`.
+    pub fn discover_vad_in(dir: &Path) -> Option<PathBuf> {
+        let mut found: Vec<PathBuf> = ggml_bins(dir).into_iter().filter(|p| is_vad_model(p)).collect();
+        found.sort();
+        found.into_iter().next()
+    }
+
     /// Looks for `whisper-cli.exe` (or `whisper-cli`/`main.exe`) and a `.bin`
-    /// ggml model file inside `dir`.
+    /// ggml model file inside `dir`. Silero VAD models (`ggml-silero-*.bin`)
+    /// are never chosen as the Whisper model.
     pub fn discover_in(dir: &Path) -> (Option<PathBuf>, Option<PathBuf>) {
         let cli = ["whisper-cli.exe", "whisper-cli", "main.exe"]
             .into_iter()
             .map(|name| dir.join(name))
             .find(|path| path.is_file());
-        let mut bins: Vec<PathBuf> = std::fs::read_dir(dir)
-            .ok()
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.is_file() && p.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("bin")))
-            .collect();
+        let mut bins: Vec<PathBuf> = ggml_bins(dir).into_iter().filter(|p| !is_vad_model(p)).collect();
         bins.sort();
         // Prefer `ggml-*.bin` over arbitrary `.bin` files.
         let model = bins
@@ -138,8 +177,17 @@ impl WhisperConfig {
     }
 
     /// Reads [`CLI_ENV`] and [`MODEL_ENV`], falling back for any unset variable
-    /// to `%LOCALAPPDATA%\video-prompting\whisper\`.
+    /// to `%LOCALAPPDATA%\video-prompting\whisper\`. [`VAD_MODEL_ENV`], when
+    /// set, replaces the VAD model found next to the Whisper model.
     pub fn from_env() -> Result<Self, Unavailable> {
+        let mut config = Self::from_env_paths()?;
+        if let Some(vad) = std::env::var_os(VAD_MODEL_ENV).map(PathBuf::from).filter(|p| !p.as_os_str().is_empty()) {
+            config.vad_model = Some(vad);
+        }
+        Ok(config)
+    }
+
+    fn from_env_paths() -> Result<Self, Unavailable> {
         let env_cli = std::env::var_os(CLI_ENV).map(PathBuf::from).filter(|p| !p.as_os_str().is_empty());
         let env_model = std::env::var_os(MODEL_ENV).map(PathBuf::from).filter(|p| !p.as_os_str().is_empty());
         let (auto_cli, auto_model) = if env_cli.is_none() || env_model.is_none() {
@@ -163,4 +211,21 @@ impl WhisperConfig {
         }
         Ok(())
     }
+}
+
+fn ggml_bins(dir: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && p.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("bin")))
+        .collect()
+}
+
+fn is_vad_model(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.to_ascii_lowercase().starts_with("ggml-silero-"))
 }

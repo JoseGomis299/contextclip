@@ -16,16 +16,23 @@ Local Whisper transcription for recordings, using the
    `ggerganov/whisper.cpp` repository on Hugging Face. Multilingual models
    (`ggml-base.bin`, `ggml-small.bin`, ...) support language auto-detection;
    `.en` models are English-only.
-3. Point the recorder at both files:
+3. Point the recorder at the files (and optionally a Silero VAD model):
 
    ```powershell
-   setx VIDEO_PROMPTING_WHISPER_CLI   "C:\tools\whisper\whisper-cli.exe"
-   setx VIDEO_PROMPTING_WHISPER_MODEL "C:\tools\whisper\ggml-base.bin"
+   setx VIDEO_PROMPTING_WHISPER_CLI       "C:\tools\whisper\whisper-cli.exe"
+   setx VIDEO_PROMPTING_WHISPER_MODEL     "C:\tools\whisper\ggml-base.bin"
+   setx VIDEO_PROMPTING_WHISPER_VAD_MODEL "C:\tools\whisper\ggml-silero-v6.2.0.bin"
    ```
 
    Restart the tray recorder after changing its environment (an already running
    process won't see variables set by `setx`). For variables left unset the
-   recorder also looks in `%LOCALAPPDATA%\video-prompting\whisper\`.
+   recorder also looks in `%LOCALAPPDATA%\video-prompting\whisper\`. A
+   `ggml-silero-*.bin` file in the same directory as the Whisper model is
+   discovered automatically (and never chosen as the Whisper model); setting
+   `VIDEO_PROMPTING_WHISPER_VAD_MODEL` overrides it. When `whisper-server.exe`
+   is present next to `whisper-cli.exe` (as in official whisper.cpp releases),
+   `WhisperEngine` keeps the model loaded across requests; otherwise it falls
+   back transparently to `whisper-cli.exe`.
    Library callers may pass an explicit `WhisperConfig`. If either file is missing,
    `transcribe` returns `TranscriptionStatus::Unavailable`; the recording is
    still finalized and simply has no transcript.
@@ -87,6 +94,48 @@ request's media-time origin; text is trimmed and empty segments are dropped.
 A missing output, non-zero exit, or exceeding `WhisperConfig::timeout` is a typed
 error with the tail of whisper's stderr. Temporary files are removed afterwards.
 
+## Persistent server, CUDA, and VAD
+
+`WhisperEngine` keeps the model loaded across preview windows and the final
+archive pass by launching the sibling `whisper-server` bound exclusively to
+`127.0.0.1` on an OS-chosen ephemeral port behind a fresh 128-bit random
+`--inference-path` per session. Requests are sent over loopback HTTP/1.1
+`multipart/form-data` using `std::net::TcpStream` (no extra HTTP crate, no
+external network calls). Per-request fields switch between `EngineProfile::Preview`
+(`beam_size=1`, `best_of=1`, `temperature_inc=0.0`, `audio_ctx=256`) and
+`EngineProfile::Final` (`beam_size=5`, `best_of=5`, `temperature_inc=0.2`,
+`audio_ctx=0`) without reloading the model. If `whisper-server` is missing,
+exits, times out, or returns an error, `WhisperEngine` reaps it, emits a
+one-time `EngineNotice`, and transparently serves the request via `whisper-cli`.
+Dropping `WhisperEngine` kills and reaps the server before returning.
+
+When a Silero VAD model (`ggml-silero-*.bin`) is configured or discovered next
+to the Whisper model, both `whisper-server` and `whisper-cli` receive
+`--vad -vm <model>`, skipping silence while preserving input-relative segment
+timestamps.
+
+Measured on this development machine (28 logical CPUs, NVIDIA GeForce RTX 4070
+Laptop GPU 8 GiB, driver 621.47, no system CUDA Toolkit installed; official
+whisper.cpp v1.9.2 CPU and self-contained `cublas-12.4.0` builds,
+`ggml-tiny-q5_1.bin`, `ggml-silero-v6.2.0.bin`, synthetic 16 kHz Spanish SAPI
+WAVs: `4.5 s` speech and `57.47 s` audio with `13.48 s` speech / `43.99 s`
+silence):
+
+| Mode | Startup | 4.5 s Preview (3 runs) | 57.5 s Final (3 runs) |
+| --- | --- | --- | --- |
+| CPU `whisper-cli` (no VAD) | per run | 1003, 975, 965 ms | 1408, 1429, 1407 ms |
+| CPU `whisper-cli` (Silero VAD) | per run | — | 1275, 1293, 1326 ms |
+| CPU `whisper-server` (no VAD) | 607 ms | 341, 157, 170 ms | 1117, 1332, 1285 ms |
+| CPU `whisper-server` (Silero VAD) | 540 ms | 364, 200, 181 ms | 977, 1169, 1151 ms |
+| CUDA `whisper-cli` (no VAD) | per run | 855, 786, 824 ms | 1263, 1278, 1185 ms |
+| CUDA `whisper-cli` (Silero VAD) | per run | — | 1134, 1127, 1083 ms |
+| CUDA `whisper-server` (no VAD) | 584 ms | 286, 116, 100 ms | 1843, 731, 682 ms |
+| CUDA `whisper-server` (Silero VAD) | 547 ms | 236, 179, 207 ms | 1174, 605, 759 ms |
+
+`whisper-cublas-12.4.0-bin-x64.zip` bundles `ggml-cuda.dll`, `cublas64_12.dll`,
+`cublasLt64_12.dll`, `cudart64_12.dll`, `nvblas64_12.dll`, and `nvrtc*.dll`
+self-contained; verified with `PATH=C:\Windows\System32` only.
+
 ## Live preview
 
 `LiveWhisper` takes borrowed PCM from the recorder's already selected audio
@@ -101,16 +150,15 @@ A missing installation or failed attempt ends preview for that session rather
 than repeatedly relaunching the CLI.
 
 This is best-effort partial text during capture, **not native streaming**.
-The configured `whisper-cli` reloads the same local model for each roughly
-four-second window; model and hardware determine the delay. Preview limits
-Whisper to two threads and runs it at below-normal process priority on Windows.
-No alternate engine or new service is required. Stop cancels preview and its
-in-flight process; normal full-archive transcription runs independently with
-its existing settings and can recover words dropped or split by preview.
-`cancel` returns immediately; dropping the `LiveWhisper` handle also waits
-for the worker (it polls every 20 ms), so the CLI process is reaped and its
-temporary directory removed before the drop returns, even when the owner is
-exiting.
+`LiveWhisper::start` uses an internal `WhisperEngine` (keeping `whisper-server`
+loaded across windows when present, or falling back to `whisper-cli`), and
+`LiveWhisper::start_with_engine` shares a caller-owned `Arc<WhisperEngine>` so
+preview and post-Stop final transcription reuse one loaded model. Stop cancels
+preview and its in-flight request; normal full-archive transcription runs
+independently with its existing settings and can recover words dropped or split
+by preview. `cancel` returns immediately; dropping the `LiveWhisper` handle
+also waits for the worker, reaping any active subprocess and scratch directory
+before the drop returns.
 
 ## Tests
 

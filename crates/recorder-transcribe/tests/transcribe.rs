@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use recorder_transcribe::{
     AudioSource, TranscribeError, Transcript, TranscriptSegment, TranscriptionRequest, TranscriptionStatus,
-    TranscriptionStep, Unavailable, WhisperConfig, downmix_resample, normalize_wav, parse_whisper_json,
-    transcribe, transcribe_with_steps,
+    TranscriptionStep, Unavailable, WhisperConfig, downmix_resample, normalize_wav, parse_server_json,
+    parse_whisper_json, transcribe, transcribe_with_steps,
 };
 
 fn fixture() -> PathBuf {
@@ -434,4 +434,125 @@ fn discovers_whisper_cli_and_ggml_model_inside_a_directory() {
 
     let missing = dir.path().join("does-not-exist");
     assert_eq!(WhisperConfig::discover_in(&missing), (None, None));
+}
+
+#[test]
+fn discovers_vad_model_separately_from_whisper_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let cli = dir.path().join("whisper-cli.exe");
+    let vad = dir.path().join("ggml-silero-v6.2.0.bin");
+    let whisper = dir.path().join("ggml-tiny-q5_1.bin");
+    std::fs::write(&cli, b"fake").unwrap();
+    std::fs::write(&vad, b"fake vad").unwrap();
+    std::fs::write(&whisper, b"fake model").unwrap();
+
+    let (found_cli, found_model) = WhisperConfig::discover_in(dir.path());
+    assert_eq!(found_cli.as_deref(), Some(cli.as_path()));
+    assert_eq!(found_model.as_deref(), Some(whisper.as_path()));
+    assert_eq!(WhisperConfig::discover_vad_in(dir.path()).as_deref(), Some(vad.as_path()));
+
+    let config = WhisperConfig::from_parts(found_cli, found_model).unwrap();
+    assert_eq!(config.vad_model_file(), Some(vad.as_path()));
+}
+
+#[test]
+fn passes_vad_flags_to_cli_only_when_vad_model_exists() {
+    let fx = fixture().display().to_string();
+    let fx_win = fx.replace('/', "\\");
+    let windows = format!(
+        "set \"ARGS=%*\"\n> \"@DIR@\\args.txt\" echo %ARGS%\n\
+         set \"OUT=%~7\"\ncopy /Y \"{fx_win}\" \"%OUT%.json\" >nul\nexit /b 0"
+    );
+    let unix = format!(
+        "printf '%s' \"$*\" > \"@DIR@/args.txt\"\ncp \"{fx}\" \"$7.json\""
+    );
+    let (dir, mut config, request) = fake_setup(&windows, &unix);
+    let vad = dir.path().join("ggml-silero-v6.2.0.bin");
+    std::fs::write(&vad, b"fake vad").unwrap();
+    config.vad_model = Some(vad.clone());
+
+    assert!(matches!(transcribe(Some(&config), &request).unwrap(), TranscriptionStatus::Completed(_)));
+    let args = std::fs::read_to_string(dir.path().join("args.txt")).unwrap();
+    assert!(args.contains("--vad"), "expected --vad in CLI args: {args:?}");
+    assert!(args.contains("-vm"), "expected -vm in CLI args: {args:?}");
+    assert!(args.contains("ggml-silero-v6.2.0.bin"), "expected VAD path in CLI args: {args:?}");
+
+    // Non-existent VAD file must be ignored rather than passed to whisper-cli.
+    config.vad_model = Some(dir.path().join("ggml-silero-missing.bin"));
+    assert!(matches!(transcribe(Some(&config), &request).unwrap(), TranscriptionStatus::Completed(_)));
+    let args = std::fs::read_to_string(dir.path().join("args.txt")).unwrap();
+    assert!(!args.contains("--vad"), "unexpected --vad for missing file: {args:?}");
+    assert!(!args.contains("-vm"), "unexpected -vm for missing file: {args:?}");
+}
+
+#[test]
+fn parses_server_verbose_json_with_origin_trimming_and_detected_language() {
+    let json = br#"{
+        "task": "transcribe",
+        "language": "auto",
+        "detected_language": "spanish",
+        "duration": 7.52,
+        "text": " Vamos a grabar la pantalla. Ahora pausamos. ",
+        "segments": [
+            {"id": 0, "start": -0.25, "end": 3.24, "text": " Vamos a grabar la pantalla. "},
+            {"id": 1, "start": 3.24, "end": 4.0, "text": "   "},
+            {"id": 2, "start": 5.0, "end": 4.5, "text": "Ahora pausamos."}
+        ]
+    }"#;
+    let transcript =
+        parse_server_json(json, AudioSource::Microphone, Duration::from_millis(10_000)).unwrap();
+    assert_eq!(transcript.language.as_deref(), Some("spanish"));
+    assert_eq!(
+        transcript.segments,
+        [
+            TranscriptSegment {
+                start_ms: 10_000,
+                end_ms: 13_240,
+                source: AudioSource::Microphone,
+                text: "Vamos a grabar la pantalla.".to_owned(),
+            },
+            TranscriptSegment {
+                start_ms: 15_000,
+                end_ms: 15_000,
+                source: AudioSource::Microphone,
+                text: "Ahora pausamos.".to_owned(),
+            },
+        ]
+    );
+}
+
+#[test]
+fn parses_server_empty_segments_and_plain_json_shapes() {
+    let silent = br#"{"task":"transcribe","language":"es","duration":4.0,"text":"","segments":[]}"#;
+    let transcript = parse_server_json(silent, AudioSource::System, Duration::from_secs(2)).unwrap();
+    assert_eq!(transcript.language.as_deref(), Some("es"));
+    assert!(transcript.segments.is_empty());
+
+    let plain = br#"{"language":"es","duration":2.5,"text":"  Hola mundo.  "}"#;
+    let transcript = parse_server_json(plain, AudioSource::Application, Duration::from_secs(1)).unwrap();
+    assert_eq!(transcript.language.as_deref(), Some("es"));
+    assert_eq!(
+        transcript.segments,
+        [TranscriptSegment {
+            start_ms: 1_000,
+            end_ms: 3_500,
+            source: AudioSource::Application,
+            text: "Hola mundo.".to_owned(),
+        }]
+    );
+}
+
+#[test]
+fn rejects_incomplete_or_malformed_server_json() {
+    for bogus in [
+        br#"{"language":"es"}"#.as_slice(),
+        br#"{"error":"failed to read WAV file"}"#.as_slice(),
+        br#"{"text":"ok","segments":[{"bad":1}]}"#.as_slice(),
+    ] {
+        assert!(
+            parse_server_json(bogus, AudioSource::Microphone, Duration::ZERO).is_err(),
+            "expected error for {}",
+            String::from_utf8_lossy(bogus)
+        );
+    }
 }

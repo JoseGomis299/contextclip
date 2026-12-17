@@ -6,9 +6,11 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle, Thread};
 use std::time::Duration;
 
-use crate::audio::normalize_pcm;
-use crate::runner::{resolve_config, run_whisper};
-use crate::{AudioSource, TranscribeError, Transcript, Unavailable, WhisperConfig};
+use crate::runner::resolve_config;
+use crate::{
+    AudioSource, EngineProfile, TranscribeError, Transcript, Unavailable, WhisperConfig,
+    WhisperEngine,
+};
 
 const WINDOW_SECS: usize = 4;
 // One additional quarter-second for an unsplit WASAPI packet (the capture
@@ -28,10 +30,11 @@ pub enum LiveUpdate {
 }
 
 /// A preview session for a single selected audio source. No device is opened.
-/// The final archive transcription is independent of this handle.
+/// The final archive transcription is independent of this handle, though both
+/// may share a persistent [`WhisperEngine`] via [`Self::start_with_engine`].
 ///
-/// Dropping the handle cancels and waits for the worker, so no `whisper-cli`
-/// process or temporary directory outlives it (e.g. when the owner exits).
+/// Dropping the handle cancels and waits for the worker, so no active
+/// transcription subprocess or temporary directory outlives it.
 pub struct LiveWhisper {
     shared: Arc<Shared>,
     worker: Thread,
@@ -72,10 +75,28 @@ impl Window {
     }
 }
 
+enum WorkerSource {
+    Config(Option<WhisperConfig>),
+    Engine(Arc<WhisperEngine>),
+}
+
 impl LiveWhisper {
-    /// Starts a worker. `None` uses the same installation discovery as the
+    /// Starts a worker with its own [`WhisperEngine`] (reusing a persistent
+    /// `whisper-server` when present next to `whisper-cli`, or falling back to
+    /// `whisper-cli`). `None` uses the same installation discovery as the
     /// archive runner. Installation status is reported asynchronously.
     pub fn start(config: Option<WhisperConfig>, source: AudioSource) -> io::Result<Self> {
+        Self::spawn_worker(WorkerSource::Config(config), source)
+    }
+
+    /// Starts a worker backed by a caller-owned shared [`WhisperEngine`] so
+    /// preview windows and the post-Stop final pass can reuse the same loaded
+    /// `whisper-server` without reloading the model.
+    pub fn start_with_engine(engine: Arc<WhisperEngine>, source: AudioSource) -> io::Result<Self> {
+        Self::spawn_worker(WorkerSource::Engine(engine), source)
+    }
+
+    fn spawn_worker(engine_source: WorkerSource, source: AudioSource) -> io::Result<Self> {
         let shared = Arc::new(Shared {
             pending: Mutex::new(Window::new()),
             update: Mutex::new(None),
@@ -85,7 +106,7 @@ impl LiveWhisper {
         let worker_shared = Arc::clone(&shared);
         let join = thread::Builder::new()
             .name("recorder-whisper-preview".to_owned())
-            .spawn(move || worker(&worker_shared, source, config.as_ref()))?;
+            .spawn(move || worker(&worker_shared, source, engine_source))?;
         Ok(Self { shared, worker: join.thread().clone(), join: Some(join) })
     }
 
@@ -158,7 +179,7 @@ impl LiveWhisper {
     }
 
     /// Cancels without processing queued PCM. The worker kills and reaps
-    /// an active CLI asynchronously; the caller need not hold capture open.
+    /// an active request asynchronously; the caller need not hold capture open.
     pub fn cancel(&self) {
         self.shared.stopped.store(true, Ordering::Release);
         self.worker.unpark();
@@ -167,7 +188,7 @@ impl LiveWhisper {
 
 impl Drop for LiveWhisper {
     /// Cancels, then joins the worker. The wait is short: the worker checks
-    /// cancellation every 20 ms while the CLI runs, then kills and reaps it
+    /// cancellation frequently while running, then reaps any active subprocess
     /// and removes its scratch directory; normalizing one window is bounded.
     fn drop(&mut self) {
         self.cancel();
@@ -178,12 +199,21 @@ impl Drop for LiveWhisper {
     }
 }
 
-fn worker(shared: &Shared, source: AudioSource, config: Option<&WhisperConfig>) {
-    let config = match resolve_config(config) {
-        Ok(config) => config,
-        Err(reason) => {
-            finish(shared, LiveUpdate::Unavailable(reason));
-            return;
+fn worker(shared: &Shared, source: AudioSource, engine_source: WorkerSource) {
+    let engine = match engine_source {
+        WorkerSource::Config(config) => match resolve_config(config.as_ref()) {
+            Ok(config) => Arc::new(WhisperEngine::for_preview(config)),
+            Err(reason) => {
+                finish(shared, LiveUpdate::Unavailable(reason));
+                return;
+            }
+        },
+        WorkerSource::Engine(engine) => {
+            if let Err(reason) = engine.config().check() {
+                finish(shared, LiveUpdate::Unavailable(reason));
+                return;
+            }
+            engine
         }
     };
     let mut window = Window::new();
@@ -199,13 +229,14 @@ fn worker(shared: &Shared, source: AudioSource, config: Option<&WhisperConfig>) 
             continue;
         }
         if !window.samples.iter().all(|sample| *sample == 0.0) {
-            let transcript = run_whisper(
-                &config,
+            let transcript = engine.transcribe_pcm(
+                &window.samples,
+                window.channels,
+                window.sample_rate,
                 source,
                 window.origin,
-                |_| {},
+                EngineProfile::Preview,
                 Some(&shared.stopped),
-                |wav| normalize_pcm(&window.samples, window.channels, window.sample_rate, wav),
             );
             match transcript {
                 Ok(Some(transcript)) if !transcript.segments.is_empty() => {
