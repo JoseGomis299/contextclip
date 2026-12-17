@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 
 export const PIPE_NAME = String.raw`\\.\pipe\video-prompting-control`;
 
-export type RecordingMode = "selected" | "audio_mic" | "audio_mic_and_system" | "audio_system";
+export type RecordingMode = "setup" | "selected" | "audio_mic" | "audio_mic_and_system" | "audio_system";
 
 export interface ControlReply {
 	id: string | number | null;
@@ -84,7 +84,7 @@ function sleep(ms: number): Promise<void> {
 /**
  * Requests Video Prompting to start a recording over the local named pipe,
  * launching `video-prompting.exe` first if it is not yet running.
- * The app still shows its local confirmation dialog before capturing anything.
+ * The app still requires a local Start action in setup or confirmation in a direct mode.
  */
 export async function requestRecording(options: RequestRecordingOptions): Promise<ControlReply> {
 	const pipeName = options.pipeName ?? PIPE_NAME;

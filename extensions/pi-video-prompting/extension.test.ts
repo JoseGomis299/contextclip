@@ -3,10 +3,11 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
+import type { Component, TUI, TuiMouseEvent } from "@earendil-works/pi-tui";
 import { createVideoPromptingExtension } from "./index.ts";
 import { listFinalizedIds, loadRecording, waitForNewRecording, waitForTranscript } from "./library.ts";
-import { requestRecording } from "./pipe.ts";
+import { requestRecording, type RequestRecordingOptions } from "./pipe.ts";
 import {
 	buildStagedRecording,
 	editorPrefillFor,
@@ -32,6 +33,7 @@ function writeRecording(
 		title?: string;
 		source?: string;
 		encoder?: string;
+		audio?: string[];
 		video?: boolean;
 		narration?: boolean;
 		systemAudio?: boolean;
@@ -50,7 +52,7 @@ function writeRecording(
 			id,
 			title: opts.title ?? "Demo",
 			source: opts.source ?? "monitor \"Monitor 1\" (1920x1080)",
-			audio: ["microphone"],
+			audio: opts.audio ?? ["microphone"],
 			state,
 			created_at_ms: 1_000,
 			finalized_at_ms: state === "finalized" ? (opts.finalizedAt ?? 5_000) : null,
@@ -168,7 +170,7 @@ test("staging pastes spoken transcript without sending and transforms input on E
 	}
 });
 
-test("Pi extension stages recording into editor without sending, attaches on Enter, and supports /rec clear", async () => {
+test("bare /rec stages a desktop recording without sending, attaches on Enter, and supports /rec clear", async () => {
 	const root = makeTempRoot();
 	try {
 		const id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -207,7 +209,7 @@ test("Pi extension stages recording into editor without sending, attaches on Ent
 					statusText = text;
 				},
 				notify: () => {},
-				select: async () => "Audio only (microphone) — voice prompt",
+				select: async () => assert.fail("Bare /rec must not show a Pi picker"),
 			},
 		};
 
@@ -215,7 +217,7 @@ test("Pi extension stages recording into editor without sending, attaches on Ent
 			libraryRoot: () => root,
 			transcriptWaitMs: 500,
 			requestRecording: async (opts) => {
-				assert.equal(opts.mode, "audio_mic");
+				assert.deepEqual(opts, { mode: "setup", description: "Recording for chat", client: "pi" });
 				setTimeout(() => {
 					writeRecording(root, id, {
 						title: "Audio only (microphone)",
@@ -231,7 +233,7 @@ test("Pi extension stages recording into editor without sending, attaches on Ent
 		});
 		ext(mockPi as never);
 
-		await commands.get("rec")!.handler("audio", mockCtx);
+		await commands.get("rec")!.handler("", mockCtx);
 		// Wait for background watcher to pick up the finalized recording.
 		for (let i = 0; i < 40 && !widgetLines; i++) {
 			await new Promise((r) => setTimeout(r, 25));
@@ -288,7 +290,7 @@ test("requestRecording sends newline-framed JSON with mode over a named pipe and
 			const reply =
 				msg.mode === "audio_system"
 					? { id: "wrong-id", approved: true }
-					: { id: msg.id, approved: msg.mode === "audio_mic" };
+					: { id: msg.id, approved: msg.mode === "audio_mic" || msg.mode === "setup" };
 			socket.end(`${JSON.stringify(reply)}\n`, "utf8");
 		});
 	});
@@ -311,6 +313,10 @@ test("requestRecording sends newline-framed JSON with mode over a named pipe and
 		assert.equal(received[0]?.mode, "audio_mic");
 		assert.equal(received[0]?.description, "Voice prompt");
 
+		const setup = await requestRecording({ pipeName, description: "Recording for chat", mode: "setup", replyTimeoutMs: 5_000 });
+		assert.equal(setup.approved, true);
+		assert.deepEqual(received[1], { id: setup.id, type: "request_recording", client: "pi", description: "Recording for chat", mode: "setup" });
+
 		const denied = await requestRecording({
 			pipeName,
 			description: "Screen recording",
@@ -332,87 +338,344 @@ test("requestRecording sends newline-framed JSON with mode over a named pipe and
 	}
 });
 
-test("Pi extension guards concurrent /rec requests (including during select) and rejects unfinalized/traversal attach", async () => {
+function mountRec(t: TestContext, deps: NonNullable<Parameters<typeof createVideoPromptingExtension>[0]>) {
 	const root = makeTempRoot();
-	try {
-		const unfinalizedId = "cccccccccccccccccccccccccccccccc";
-		writeRecording(root, unfinalizedId, { state: "recording" });
+	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+	let command!: (args: string, ctx: unknown) => Promise<void>;
+	let shortcut!: (ctx: unknown) => Promise<void>;
+	const events = new Map<string, (event: unknown, ctx: unknown) => unknown>();
+	const widgets = new Map<string, unknown>();
+	const notifications: Array<[string, string]> = [];
+	let status: string | undefined;
+	let editor = "draft";
+	const ctx = {
+		mode: "tui", hasUI: true,
+		ui: {
+			getEditorText: () => editor,
+			pasteToEditor: (text: string) => { editor += text; },
+			notify: (message: string, kind: string) => notifications.push([message, kind]),
+			setStatus: (_key: string, value: string | undefined) => { status = value; },
+			setWidget: (key: string, content: unknown) => widgets.set(key, content),
+			select: async () => undefined,
+		},
+	};
+	createVideoPromptingExtension({ libraryRoot: () => root, ...deps })({
+		registerCommand(name: string, def: { handler: typeof command }) {
+			assert.equal(name, "rec");
+			command = def.handler;
+		},
+		registerShortcut(key: string, def: { handler: typeof shortcut }) {
+			assert.equal(key, "alt+r");
+			shortcut = def.handler;
+		},
+		on(event: string, fn: (event: unknown, ctx: unknown) => unknown) {
+			events.set(event, fn);
+			return () => {};
+		},
+		sendUserMessage() { assert.fail("Recording must not auto-send"); },
+	} as never);
+	return {
+		root, widgets, notifications, status: () => status,
+		run: (args: string) => command(args, ctx),
+		shortcut: () => shortcut(ctx),
+		emit: (event: string, data = {}) => events.get(event)?.(data, ctx),
+		editor: () => editor,
+		input: () => events.get("input")?.({ text: editor }, ctx),
+	};
+}
 
-		const commands = new Map<string, { handler: (args: string, ctx: unknown) => Promise<void> }>();
-		let widgetLines: string[] | undefined;
-		const warnings: string[] = [];
-		let reqCount = 0;
-		let releaseReq!: () => void;
-		let releaseSelect!: (choice: string | undefined) => void;
+test("Alt+R and an unmodified fullscreen Rec click share desktop setup; regular UI only shows a hint", async (t) => {
+	const requests: RequestRecordingOptions[] = [];
+	const rec = mountRec(t, {
+		requestRecording: async (request) => {
+			requests.push(request);
+			return { id: "1", approved: false };
+		},
+	});
+	rec.emit("session_start");
+	const widget = rec.widgets.get("video-prompting-rec") as (tui: Pick<TUI, "mode" | "hasOverlay">, theme: unknown) => Component & { dispose?(): void };
+	assert.equal(typeof widget, "function");
+	let overlay = false;
+	const theme = { fg: (_color: string, label: string) => label };
+	const regular = widget({ mode: "regular", hasOverlay: () => overlay }, theme);
+	const fullscreen = widget({ mode: "fullscreen", hasOverlay: () => overlay }, theme);
+	const click: TuiMouseEvent = {
+		type: "click", button: "left", x: 2, y: 0, screenX: 2, screenY: 23, width: 80, height: 1,
+		alt: false, ctrl: false, shift: false, clickCount: 1,
+	};
 
-		const mockPi = {
-			registerCommand(name: string, def: { handler: (args: string, ctx: unknown) => Promise<void> }) {
-				commands.set(name, def);
-			},
-			registerShortcut() {},
-			sendUserMessage() {
-				throw new Error("sendUserMessage must never be called");
-			},
-			on() {
-				return () => {};
-			},
-		};
-
-		const mockCtx = {
-			hasUI: true,
-			ui: {
-				getEditorText: () => "",
-				pasteToEditor: () => {},
-				setWidget: (_k: string, lines: string[] | undefined) => {
-					widgetLines = lines;
-				},
-				setStatus: () => {},
-				notify: (msg: string, kind: string) => {
-					if (kind === "warning") warnings.push(msg);
-				},
-				select: () =>
-					new Promise<string | undefined>((resolve) => {
-						releaseSelect = resolve;
-					}),
-			},
-		};
-
-		const ext = createVideoPromptingExtension({
-			libraryRoot: () => root,
-			requestRecording: async () => {
-				reqCount += 1;
-				await new Promise<void>((resolve) => {
-					releaseReq = resolve;
-				});
-				return { id: "1", approved: false };
-			},
-		});
-		ext(mockPi as never);
-
-		// Unfinalized ID and traversal path must never stage a recording.
-		await commands.get("rec")!.handler(`attach ${unfinalizedId}`, mockCtx);
-		await commands.get("rec")!.handler("attach ../../etc/passwd", mockCtx);
-		assert.equal(widgetLines, undefined);
-		assert.equal(warnings.length, 2);
-
-		// Start interactive picker, then fire a direct /rec video while picker is still open.
-		const selectFlow = commands.get("rec")!.handler("", mockCtx);
-		const directFlow = commands.get("rec")!.handler("video", mockCtx);
-		await new Promise((r) => setTimeout(r, 15));
-		assert.equal(reqCount, 1);
-
-		// Resolving the picker while directFlow is still confirming must NOT send a second request.
-		releaseSelect("Audio only (microphone) — voice prompt");
-		await selectFlow;
-		assert.equal(reqCount, 1);
-
-		// Another concurrent /rec while confirmation is still pending is also refused.
-		await commands.get("rec")!.handler("audio", mockCtx);
-		assert.equal(reqCount, 1);
-
-		releaseReq();
-		await directFlow;
-	} finally {
-		fs.rmSync(root, { recursive: true, force: true });
+	assert.deepEqual(regular.render(80), ["Rec  Alt+R"]);
+	assert.equal(regular.handleMouse?.(click), undefined);
+	assert.deepEqual(fullscreen.render(80), ["[ Rec ]  Alt+R"]);
+	assert.deepEqual(fullscreen.render(6), []);
+	for (const miss of [{ ...click, width: 6 }, { ...click, x: 7 }, { ...click, y: 1 }, { ...click, button: "right" as const }, { ...click, shift: true }, { ...click, type: "drag" as const }]) {
+		assert.equal(fullscreen.handleMouse?.(miss), undefined);
 	}
+	overlay = true;
+	assert.deepEqual(fullscreen.render(80), []);
+	assert.equal(fullscreen.handleMouse?.(click), undefined);
+	overlay = false;
+	assert.deepEqual(fullscreen.handleMouse?.({ ...click, type: "press" }), { handled: true });
+	assert.deepEqual(requests, []);
+	assert.deepEqual(fullscreen.handleMouse?.(click), { handled: true });
+	await rec.shortcut();
+	assert.equal(requests.length, 1, "shortcut is guarded while the click's request is in flight");
+	assert.deepEqual(rec.notifications.splice(0), [
+		["A recording setup or request is already open in Video Prompting.", "warning"],
+		["Capture setup canceled.", "info"],
+	]);
+
+	await rec.shortcut();
+	await rec.run("  ");
+	const expected = { mode: "setup", description: "Recording for chat", client: "pi" };
+	assert.deepEqual(requests, [expected, expected, expected]);
+	assert.deepEqual(rec.notifications, Array(2).fill(["Capture setup canceled.", "info"]));
+	assert.equal(rec.status(), undefined);
+	assert.deepEqual(rec.input(), { action: "continue" });
+	fullscreen.dispose?.();
+	assert.deepEqual(fullscreen.render(80), []);
+	assert.equal(fullscreen.handleMouse?.(click), undefined);
+});
+
+test("direct arguments and aliases retain their request modes and descriptions", async (t) => {
+	const requests: RequestRecordingOptions[] = [];
+	const rec = mountRec(t, {
+		requestRecording: async (request) => {
+			requests.push(request);
+			return { id: "1", approved: false };
+		},
+	});
+	for (const [aliases, mode, description] of [
+		["video screen", "selected", "Screen recording for chat"],
+		["audio mic voice", "audio_mic", "Audio voice note for chat"],
+		["audio+sys both meeting", "audio_mic_and_system", "Audio recording (mic + system) for chat"],
+		["system sys", "audio_system", "System audio recording for chat"],
+	]) {
+		for (const alias of aliases.split(" ")) {
+			await rec.run(alias);
+			assert.deepEqual(requests.splice(0), [{ mode, description, client: "pi" }]);
+			assert.deepEqual(rec.notifications.splice(0), [["Recording request declined.", "warning"]]);
+			assert.equal(rec.status(), undefined);
+		}
+	}
+	await rec.run("setup");
+	assert.deepEqual(requests, []);
+	assert.deepEqual(rec.notifications, [[
+		"Usage: /rec [video|audio|mic|audio+sys|system|attach [id]|clear|ready]", "warning",
+	]]);
+});
+
+test("ready skips the transcript wait and a live watch blocks another start", async (t) => {
+	const id = "cccccccccccccccccccccccccccccccc";
+	let calls = 0;
+	const rec = mountRec(t, {
+		requestRecording: async () => { calls++; return { id: "1", approved: true }; },
+		waitForNewRecording: async (root) => loadRecording(root, id),
+	});
+	writeRecording(rec.root, id, { title: "No transcript yet" });
+	await rec.run("audio");
+	assert.match(rec.status() ?? "", /Waiting for Whisper/);
+	await rec.run("video");
+	assert.equal(calls, 1);
+	await rec.run("ready");
+	await new Promise<void>((resolve) => setImmediate(resolve));
+	assert.deepEqual(rec.notifications, [
+		["Recording started — stop it when ready and results will be staged into your chat box.", "info"],
+		["Already waiting for an active recording. Stop it in Video Prompting, or run /rec clear.", "warning"],
+		["Attaching recording immediately without waiting longer for Whisper.", "info"],
+		['Attached "No transcript yet" — press Enter to send or /rec clear to detach.', "info"],
+	]);
+	assert.equal(rec.status(), undefined);
+	assert.match((rec.input() as { text: string }).text, /<video-prompting-recording/);
+});
+
+const recordingId = "dddddddddddddddddddddddddddddddd";
+const whisperStatus = "⏳ Waiting for Whisper transcript (/rec ready to skip)…";
+const stagedHint = "   Edit your message and press Enter to send with attachments, or run /rec clear to detach.";
+const nextTurn = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+for (const source of ["system", "application"]) {
+	test(`/rec waits after finalize for ${source} transcription and attaches it only on Enter`, async (t) => {
+		t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+		const rec = mountRec(t, { requestRecording: async () => ({ id: "1", approved: true }) });
+		const video = source === "application";
+		const target = video ? "window: Demo" : "audio only (system)";
+		const media = video ? "video" : "audio";
+		const dir = path.join(rec.root, recordingId);
+		const writePackage = (state: "recording" | "finalized") => writeRecording(rec.root, recordingId, {
+			state, source: target, audio: [source], video, narration: false, systemAudio: !video,
+		});
+		writePackage("recording");
+		if (video) fs.writeFileSync(path.join(dir, "loopback.wav"), "RIFF....WAVE");
+		await rec.run(video ? "" : "system");
+		assert.equal(rec.status(), "● REC (stop in Video Prompting to attach to chat)");
+		assert.deepEqual(rec.input(), { action: "continue" });
+		assert.equal(rec.widgets.get("video-prompting"), undefined);
+
+		writePackage("finalized");
+		t.mock.timers.tick(300);
+		await nextTurn();
+		assert.equal(rec.status(), whisperStatus);
+		assert.deepEqual(rec.input(), { action: "continue" });
+		assert.equal(rec.widgets.get("video-prompting"), undefined);
+
+		fs.writeFileSync(path.join(dir, "transcript.json"), JSON.stringify({
+			segments: [{ start_ms: 2_000, end_ms: 3_000, source, text: "Recorded speech" }],
+		}));
+		t.mock.timers.tick(250);
+		await nextTurn();
+		assert.equal(rec.status(), undefined);
+		assert.equal(rec.editor(), "draft");
+		assert.deepEqual(rec.notifications.at(-1), ['Attached "Demo" — press Enter to send or /rec clear to detach.', "info"]);
+		assert.deepEqual(rec.widgets.get("video-prompting"), [
+			`📎 Video Prompting staged: "Demo" (00:15 · ${media} · transcript) [id: dddddddd…]`,
+			stagedHint,
+		]);
+		assert.deepEqual(rec.input(), {
+			action: "transform",
+			text: [
+				"draft\n",
+				`<video-prompting-recording id="${recordingId}" media="${media}" title="Demo" duration="00:15">`,
+				`target: ${target}`,
+				video ? `video: ${path.join(dir, "video.mp4")}` : `system_wav: ${path.join(dir, "system.wav")}`,
+				"transcript:",
+				`[00:02 ${source}] Recorded speech`,
+				"</video-prompting-recording>",
+			].join("\n"),
+			images: undefined,
+		});
+		assert.equal(rec.widgets.get("video-prompting"), undefined);
+		assert.deepEqual(rec.input(), { action: "continue" });
+	});
+}
+
+test("/rec attach prefills only microphone dictation and preserves all sources in the attachment", async (t) => {
+	const rec = mountRec(t, {});
+	writeRecording(rec.root, recordingId);
+	fs.writeFileSync(path.join(rec.root, recordingId, "transcript.json"), JSON.stringify({
+		segments: [
+			{ start_ms: 0, end_ms: 1_000, source: "system", text: "System speech" },
+			{ start_ms: 1_000, end_ms: 2_000, source: "microphone", text: "My narration" },
+			{ start_ms: 2_000, end_ms: 3_000, source: "application", text: "Application speech" },
+			{ start_ms: 3_000, end_ms: 4_000, source: "microphone", text: " [BLANK_AUDIO] " },
+		],
+	}));
+	await rec.run(`attach ${recordingId}`);
+	assert.equal(rec.editor(), "draft My narration");
+	assert.equal(rec.status(), undefined);
+	assert.deepEqual(rec.notifications, [['Attached "Demo" — transcript pasted into chat (not sent).', "info"]]);
+	assert.deepEqual(rec.widgets.get("video-prompting"), [
+		'📎 Video Prompting staged: "Demo" (00:15 · video · transcript) [id: dddddddd…]',
+		stagedHint,
+	]);
+	const input = rec.input() as { action: string; text: string };
+	assert.equal(input.action, "transform");
+	assert.match(input.text, /^draft My narration\n\n<video-prompting-recording /);
+	assert.match(input.text, /\ntranscript:\n\[00:00 system\] System speech\n\[00:01 microphone\] My narration\n\[00:02 application\] Application speech\n<\/video-prompting-recording>$/);
+	assert.equal(rec.widgets.get("video-prompting"), undefined);
+});
+
+for (const exit of ["ready", "timeout", "no audio file"]) {
+	test(`/rec stages without a transcript on ${exit}`, async (t) => {
+		t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+		const rec = mountRec(t, {
+			requestRecording: async () => ({ id: "1", approved: true }),
+			waitForNewRecording: async (root) => loadRecording(root, recordingId),
+			transcriptWaitMs: 250,
+		});
+		writeRecording(rec.root, recordingId, { audio: ["system"], narration: false });
+		const loopback = path.join(rec.root, recordingId, "loopback.wav");
+		if (exit === "no audio file") fs.mkdirSync(loopback);
+		else fs.writeFileSync(loopback, "RIFF....WAVE");
+		await rec.run("video");
+		if (exit !== "no audio file") {
+			assert.equal(rec.status(), whisperStatus);
+			assert.deepEqual(rec.input(), { action: "continue" });
+			assert.equal(rec.widgets.get("video-prompting"), undefined);
+			if (exit === "ready") {
+				await rec.run("ready");
+			} else {
+				t.mock.timers.tick(249);
+				await nextTurn();
+				assert.equal(rec.status(), whisperStatus);
+				t.mock.timers.tick(1);
+			}
+			await nextTurn();
+		}
+		assert.equal(rec.status(), undefined);
+		assert.equal(rec.editor(), "draft");
+		assert.deepEqual(rec.notifications.slice(1), [
+			...(exit === "ready" ? [["Attaching recording immediately without waiting longer for Whisper.", "info"]] : []),
+			['Attached "Demo" — press Enter to send or /rec clear to detach.', "info"],
+		]);
+		assert.deepEqual(rec.widgets.get("video-prompting"), [
+			'📎 Video Prompting staged: "Demo" (00:15 · video) [id: dddddddd…]',
+			stagedHint,
+		]);
+		const input = rec.input() as { action: string; text: string };
+		assert.equal(input.action, "transform");
+		assert.match(input.text, /^draft\n\n<video-prompting-recording /);
+		assert.doesNotMatch(input.text, /transcript:|loopback\.wav/);
+		assert.equal(rec.widgets.get("video-prompting"), undefined);
+	});
+}
+
+test("cancel detaches an in-flight request without letting its late approval restart the watch", async (t) => {
+	const unfinalizedId = "cccccccccccccccccccccccccccccccc";
+	let approve!: (reply: { id: string; approved: boolean }) => void;
+	let requests = 0;
+	let watches = 0;
+	const rec = mountRec(t, {
+		requestRecording: () => {
+			requests++;
+			return new Promise((resolve) => { approve = resolve; });
+		},
+		waitForNewRecording: async () => { watches++; return undefined; },
+	});
+	writeRecording(rec.root, unfinalizedId, { state: "recording" });
+
+	await rec.run(`attach ${unfinalizedId}`);
+	await rec.run("attach ../../etc/passwd");
+	assert.deepEqual(rec.notifications.splice(0), [
+		[`Recording ${unfinalizedId} not found or not finalized.`, "warning"],
+		["Recording ../../etc/passwd not found or not finalized.", "warning"],
+	]);
+	assert.deepEqual(rec.input(), { action: "continue" });
+
+	const pending = rec.run("video");
+	assert.equal(requests, 1);
+	await rec.run("system");
+	await rec.run("cancel");
+	await rec.run("audio");
+	assert.equal(requests, 1);
+	approve({ id: "1", approved: true });
+	await pending;
+	assert.equal(watches, 0);
+	assert.equal(rec.status(), undefined);
+	assert.deepEqual(rec.input(), { action: "continue" });
+	assert.deepEqual(rec.notifications, [
+		["A recording setup or request is already open in Video Prompting.", "warning"],
+		["Detached staged Video Prompting recording.", "info"],
+		["A recording setup or request is already open in Video Prompting.", "warning"],
+	]);
+});
+
+test("a failed request clears the transient status and releases the next request", async (t) => {
+	let requests = 0;
+	const rec = mountRec(t, {
+		requestRecording: async () => {
+			if (++requests === 1) throw new Error("App unavailable");
+			return { id: "2", approved: false };
+		},
+		waitForNewRecording: async () => assert.fail("A failed setup must not watch for recordings"),
+	});
+	await rec.run("audio");
+	await rec.run("video");
+	assert.equal(requests, 2);
+	assert.equal(rec.status(), undefined);
+	assert.deepEqual(rec.input(), { action: "continue" });
+	assert.deepEqual(rec.notifications, [
+		["Recording not started: App unavailable", "warning"],
+		["Recording request declined.", "warning"],
+	]);
 });

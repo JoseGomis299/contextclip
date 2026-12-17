@@ -194,10 +194,27 @@ export async function waitForNewRecording(
 	return undefined;
 }
 
+export function shouldWaitForTranscript(recording: LoadedRecording, timeoutMs: number): boolean {
+	if (recording.transcript || timeoutMs <= 0) return false;
+
+	// The video loopback WAV is a local Whisper input, not an attachment.
+	const loopback = recording.media === "audio"
+		? recording.systemAudioPath
+		: recording.videoPath && path.join(recording.dir, "loopback.wav");
+	return [recording.narrationPath, loopback].some((candidate) => {
+		if (!candidate) return false;
+		try {
+			return fs.statSync(candidate).isFile();
+		} catch {
+			return false;
+		}
+	});
+}
+
 /**
- * Briefly waits for `transcript.json` after finalization when `narration.wav`
- * exists (background Whisper). Returns the reloaded recording whether or not
- * Whisper completed before `timeoutMs`.
+ * Briefly waits for `transcript.json` after finalization when a recorded WAV
+ * is available to background Whisper. Returns the reloaded recording whether
+ * or not Whisper completed before `timeoutMs`.
  */
 export async function waitForTranscript(
 	root: string,
@@ -205,7 +222,7 @@ export async function waitForTranscript(
 	timeoutMs: number,
 	options: WaitOptions = {},
 ): Promise<LoadedRecording> {
-	if (recording.transcript || !recording.narrationPath || timeoutMs <= 0) {
+	if (!shouldWaitForTranscript(recording, timeoutMs)) {
 		return recording;
 	}
 	const pollMs = options.pollMs ?? 250;

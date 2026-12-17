@@ -1,5 +1,5 @@
 import fs from "node:fs";
-import type { LoadedRecording } from "./library.ts";
+import type { LoadedRecording, TranscriptSegment } from "./library.ts";
 
 export interface ImageAttachment {
 	type: "image";
@@ -9,7 +9,7 @@ export interface ImageAttachment {
 
 export interface StagedRecording {
 	recording: LoadedRecording;
-	transcriptText: string;
+	dictationText: string;
 	images: ImageAttachment[];
 }
 
@@ -25,11 +25,16 @@ export function formatClock(ms: number | null | undefined): string {
 	return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
 }
 
+function hasTranscriptText(segment: TranscriptSegment): boolean {
+	const text = segment.text.trim();
+	return text.length > 0 && text !== "[BLANK_AUDIO]";
+}
+
 export function extractSpokenText(recording: LoadedRecording): string {
 	const segments = recording.transcript?.segments ?? [];
 	const parts = segments
-		.map((s) => s.text.trim())
-		.filter((t) => t.length > 0 && t !== "[BLANK_AUDIO]");
+		.filter((s) => s.source === "microphone" && hasTranscriptText(s))
+		.map((s) => s.text.trim());
 	return parts.join(" ").replace(/\s+/g, " ").trim();
 }
 
@@ -49,7 +54,7 @@ export function buildStagedRecording(recording: LoadedRecording): StagedRecordin
 	}
 	return {
 		recording,
-		transcriptText: extractSpokenText(recording),
+		dictationText: extractSpokenText(recording),
 		images,
 	};
 }
@@ -60,7 +65,7 @@ export function buildStagedRecording(recording: LoadedRecording): StagedRecordin
  * to edit or extend before the user presses Enter.
  */
 export function editorPrefillFor(staged: StagedRecording): string {
-	return staged.transcriptText;
+	return staged.dictationText;
 }
 
 /**
@@ -70,7 +75,7 @@ export function editorPrefillFor(staged: StagedRecording): string {
 export function widgetLinesFor(staged: StagedRecording): string[] {
 	const rec = staged.recording;
 	const parts: string[] = [formatClock(rec.metadata.duration_ms), rec.media];
-	if (staged.transcriptText) parts.push("transcript");
+	if (rec.transcript?.segments.some(hasTranscriptText)) parts.push("transcript");
 	if (staged.images.length > 0) {
 		parts.push(`${staged.images.length} screenshot${staged.images.length === 1 ? "" : "s"}`);
 	}
@@ -116,7 +121,7 @@ export function transformInputWithStaged(
 
 	if (rec.transcript && rec.transcript.segments.length > 0) {
 		const segLines = rec.transcript.segments
-			.filter((s) => s.text.trim().length > 0 && s.text.trim() !== "[BLANK_AUDIO]")
+			.filter(hasTranscriptText)
 			.map((s) => `[${formatClock(s.start_ms)} ${s.source}] ${s.text.trim()}`);
 		if (segLines.length > 0) {
 			let joined = segLines.join("\n");

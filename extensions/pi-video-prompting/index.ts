@@ -4,11 +4,12 @@ import {
 	listFinalizedIds,
 	loadRecording,
 	resolveLibraryRoot,
+	shouldWaitForTranscript,
 	waitForNewRecording,
 	waitForTranscript,
 	type LoadedRecording,
 } from "./library.ts";
-import { requestRecording, type RecordingMode } from "./pipe.ts";
+import { requestRecording, type ControlReply, type RecordingMode } from "./pipe.ts";
 import {
 	buildStagedRecording,
 	editorPrefillFor,
@@ -20,6 +21,7 @@ import {
 
 const STATUS_KEY = "video-prompting";
 const WIDGET_KEY = "video-prompting";
+const REC_WIDGET_KEY = "video-prompting-rec";
 const DEFAULT_TRANSCRIPT_WAIT_MS = 12_000;
 
 export interface PluginDeps {
@@ -29,13 +31,6 @@ export interface PluginDeps {
 	waitForTranscript?: typeof waitForTranscript;
 	transcriptWaitMs?: number;
 }
-
-const MODE_CHOICES: Array<{ label: string; mode: RecordingMode; description: string }> = [
-	{ label: "Audio only (microphone) — voice prompt", mode: "audio_mic", description: "Audio voice note for chat" },
-	{ label: "Audio only (microphone + system)", mode: "audio_mic_and_system", description: "Audio recording (mic + system) for chat" },
-	{ label: "Audio only (system)", mode: "audio_system", description: "System audio recording for chat" },
-	{ label: "Screen / window (current app source)", mode: "selected", description: "Screen recording for chat" },
-];
 
 function parseModeArg(raw: string): { mode: RecordingMode; description: string } | undefined {
 	switch (raw.toLowerCase()) {
@@ -69,7 +64,7 @@ export function createVideoPromptingExtension(deps: PluginDeps = {}) {
 		let staged: StagedRecording | undefined;
 		let activeWatch: AbortController | undefined;
 		let transcriptSkip: AbortController | undefined;
-		let requesting = false;
+		let requesting: AbortController | undefined;
 
 		function clearUi(ctx: ExtensionContext) {
 			if (!ctx.hasUI) return;
@@ -83,7 +78,7 @@ export function createVideoPromptingExtension(deps: PluginDeps = {}) {
 			ctx.ui.setStatus(STATUS_KEY, undefined);
 			ctx.ui.setWidget(WIDGET_KEY, widgetLinesFor(staged), { placement: "aboveEditor" });
 
-			// Paste spoken transcript into the editor WITHOUT submitting (Codex-style).
+			// Paste microphone dictation into the editor WITHOUT submitting (Codex-style).
 			const prefill = editorPrefillFor(staged);
 			if (prefill) {
 				const existing = ctx.ui.getEditorText?.() ?? "";
@@ -91,7 +86,7 @@ export function createVideoPromptingExtension(deps: PluginDeps = {}) {
 				ctx.ui.pasteToEditor(`${separator}${prefill}`);
 			}
 			ctx.ui.notify(
-				staged.transcriptText
+				prefill
 					? `Attached "${rec.metadata.title}" — transcript pasted into chat (not sent).`
 					: `Attached "${rec.metadata.title}" — press Enter to send or /rec clear to detach.`,
 				"info",
@@ -99,6 +94,8 @@ export function createVideoPromptingExtension(deps: PluginDeps = {}) {
 		}
 
 		function cancelWatch(ctx?: ExtensionContext) {
+			// The desktop still owns its dialog. Ignore late replies, but keep the request guard until it settles.
+			requesting?.abort();
 			activeWatch?.abort();
 			activeWatch = undefined;
 			transcriptSkip?.abort();
@@ -151,52 +148,42 @@ export function createVideoPromptingExtension(deps: PluginDeps = {}) {
 			if (requesting || activeWatch) {
 				ctx.ui.notify(
 					requesting
-						? "A recording confirmation dialog is already open in Video Prompting."
+						? "A recording setup or request is already open in Video Prompting."
 						: "Already waiting for an active recording. Stop it in Video Prompting, or run /rec clear.",
 					"warning",
 				);
 				return;
 			}
 
-			let chosen = sub ? parseModeArg(sub) : undefined;
+			const chosen = sub ? parseModeArg(sub) : { mode: "setup" as const, description: "Recording for chat" };
 			if (!chosen) {
-				if (sub) {
-					ctx.ui.notify("Usage: /rec [video|audio|mic|audio+sys|system|attach [id]|clear|ready]", "warning");
-					return;
-				}
-				const picked = await ctx.ui.select(
-					"Record with Video Prompting (added to chat without sending)",
-					MODE_CHOICES.map((c) => c.label),
-				);
-				if (!picked) return;
-				const match = MODE_CHOICES.find((c) => c.label === picked);
-				if (!match) return;
-				if (requesting || activeWatch) {
-					ctx.ui.notify(
-						requesting
-							? "A recording confirmation dialog is already open in Video Prompting."
-							: "Already waiting for an active recording. Stop it in Video Prompting, or run /rec clear.",
-						"warning",
-					);
-					return;
-				}
-				chosen = { mode: match.mode, description: match.description };
+				ctx.ui.notify("Usage: /rec [video|audio|mic|audio+sys|system|attach [id]|clear|ready]", "warning");
+				return;
 			}
 
 			const root = getRoot();
 			const baselineIds = new Set(listFinalizedIds(root).map((m) => m.id));
 
-			ctx.ui.setStatus(STATUS_KEY, "⏳ Confirm recording in Video Prompting…");
-			requesting = true;
-			let reply;
+			const request = new AbortController();
+			requesting = request;
+			ctx.ui.setStatus(
+				STATUS_KEY,
+				chosen.mode === "setup" ? "⏳ Choose what to record in Video Prompting…" : "⏳ Confirm recording in Video Prompting…",
+			);
+			let reply: ControlReply;
 			try {
-				reply = await reqRec({ mode: chosen.mode, description: chosen.description, client: "pi" });
+				reply = await reqRec({ ...chosen, client: "pi" });
+			} catch (error) {
+				reply = { id: null, approved: false, error: error instanceof Error ? error.message : String(error) };
 			} finally {
-				requesting = false;
+				requesting = undefined;
 			}
+			if (request.signal.aborted) return;
 			if (!reply.approved) {
 				ctx.ui.setStatus(STATUS_KEY, undefined);
-				ctx.ui.notify(reply.error ? `Recording not started: ${reply.error}` : "Recording request declined.", "warning");
+				if (reply.error) ctx.ui.notify(`Recording not started: ${reply.error}`, "warning");
+				else if (chosen.mode === "setup") ctx.ui.notify("Capture setup canceled.", "info");
+				else ctx.ui.notify("Recording request declined.", "warning");
 				return;
 			}
 
@@ -212,7 +199,7 @@ export function createVideoPromptingExtension(deps: PluginDeps = {}) {
 					if (!finished || watchController.signal.aborted) return;
 
 					let finalRec = finished;
-					if (finished.narrationPath && !finished.transcript && transcriptWaitMs > 0) {
+					if (shouldWaitForTranscript(finished, transcriptWaitMs)) {
 						ctx.ui.setStatus(STATUS_KEY, "⏳ Waiting for Whisper transcript (/rec ready to skip)…");
 						const skipCtrl = new AbortController();
 						transcriptSkip = skipCtrl;
@@ -231,15 +218,50 @@ export function createVideoPromptingExtension(deps: PluginDeps = {}) {
 			})();
 		}
 
+		pi.on("session_start", (_event, ctx) => {
+			if (!ctx.hasUI || ctx.mode !== "tui") return;
+			ctx.ui.setWidget(REC_WIDGET_KEY, (tui, theme) => {
+				const button = "[ Rec ]";
+				const hint = "  Alt+R";
+				let disposed = false;
+				const visible = () => !disposed && !tui.hasOverlay();
+				return {
+					render(width) {
+						if (!visible()) return [];
+						const fullscreen = tui.mode === "fullscreen";
+						const label = fullscreen ? button : "Rec";
+						if (width >= label.length + hint.length) {
+							return [theme.fg(fullscreen ? "accent" : "dim", label) + theme.fg("dim", hint)];
+						}
+						return fullscreen && width >= button.length ? [theme.fg("accent", button)] : [];
+					},
+					invalidate() {},
+					dispose() { disposed = true; },
+					handleMouse(event) {
+						if (!visible() || tui.mode !== "fullscreen" || event.width < button.length) return;
+						if (
+							event.button !== "left" || event.shift || event.alt || event.ctrl ||
+							event.y !== 0 || event.x < 0 || event.x >= button.length
+						) return;
+						// Pi sends `click` only after a handled press and a release without a drag.
+						if (event.type === "press") return { handled: true };
+						if (event.type !== "click") return;
+						void startFlow(ctx, "").catch((error) => ctx.ui.notify(String(error), "error"));
+						return { handled: true };
+					},
+				};
+			}, { placement: "belowEditor" });
+		});
+
 		pi.registerCommand("rec", {
-			description: "Record audio or video with Video Prompting and stage results into the chat without sending.",
+			description: "Open Video Prompting recording setup, or use /rec with a direct mode, attach, ready, or clear.",
 			handler: async (args, ctx) => {
 				await startFlow(ctx, args);
 			},
 		});
 
 		pi.registerShortcut("alt+r", {
-			description: "Record audio or video with Video Prompting (stages into chat without sending)",
+			description: "Open Video Prompting recording setup (stages results without sending)",
 			handler: async (ctx) => {
 				await startFlow(ctx, "");
 			},
