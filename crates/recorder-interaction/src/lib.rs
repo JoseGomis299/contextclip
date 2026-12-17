@@ -16,7 +16,9 @@ use std::time::Duration;
 pub use canvas::{AnnotationSurface, Color, FrozenCanvas, Mark, Tool};
 pub use geometry::{FramePoint, PixelRect, PreviewPoint, PreviewRect, Size};
 pub use region::{ConfirmError, RegionCapture, RegionPicker};
-pub use render::{RgbaLayer, TRAIL_COLOR, TRAIL_LIFETIME, TRAIL_WIDTH, render_marks, render_trail};
+pub use render::{
+    HIGHLIGHTER_ALPHA, RgbaLayer, TRAIL_COLOR, TRAIL_LIFETIME, TRAIL_WIDTH, brush_covers, render_marks, render_trail,
+};
 
 /// A composed recording frame, as supplied by the recorder.
 ///

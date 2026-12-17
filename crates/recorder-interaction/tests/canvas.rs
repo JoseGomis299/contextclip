@@ -256,6 +256,10 @@ fn bench_canvas_moves_at_1080p() {
     for (name, tool, start, tips, moves) in [
         ("long diagonal arrow", ARROW, at(20, 20), [at(1900, 1060), at(1890, 1040)], 80),
         ("short pen", PEN, at(100, 100), [at(100, 100), at(102, 102)], 100_000),
+        ("long diagonal line", Tool::Line { color: RED, width: 4 }, at(20, 20), [at(1900, 1060), at(1890, 1040)], 80),
+        ("large rectangle", Tool::Rectangle { color: RED, width: 4 }, at(100, 100), [at(1800, 1000), at(1790, 990)], 80),
+        ("large ellipse", Tool::Ellipse { color: RED, width: 4 }, at(100, 100), [at(1800, 1000), at(1790, 990)], 80),
+        ("short highlighter", Tool::Highlighter { color: RED, width: 24 }, at(100, 100), [at(100, 100), at(102, 102)], 100_000),
     ] {
         let mut samples = [Duration::ZERO; 5];
         for sample in &mut samples {

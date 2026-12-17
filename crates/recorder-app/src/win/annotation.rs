@@ -1,6 +1,6 @@
 //! Retained presentation of the frozen canvas, and hover tips shared with the toolbar.
 
-use recorder_interaction::{FrozenCanvas, PixelRect, PreviewPoint, PreviewRect, RgbaLayer};
+use recorder_interaction::{PixelRect, RgbaLayer};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::UI::Controls::{
     ICC_WIN95_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, TOOLTIPS_CLASSW, TTF_TRACK, TTF_TRANSPARENT,
@@ -13,107 +13,64 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{Error, PCWSTR, PWSTR, Result};
 
 use crate::backend::Frame;
-use crate::canvas::{Brush, CanvasKey, PALETTE_ORIGIN, close_hit, close_tooltip, palette_hit, render_palette};
+use crate::canvas::{Board, bounding};
 use crate::config::Config;
-use crate::pixels::{canvas_window_damage, compose_canvas_region};
 use crate::win::layered::{Dib, Overlay};
 
+/// The canvas window: a [`Board`] presented through a retained DIB.
 pub(super) struct Canvas {
     pub(super) tip: Option<HoverTip>, // Destroy before the owning overlay.
     pub(super) overlay: Overlay,
-    pub(super) canvas: FrozenCanvas<Vec<u8>>,
-    brush: Brush,
-    palette: RgbaLayer,
+    pub(super) board: Board,
     dib: Dib,
-    recording_dirty: bool,
     needs_full_present: bool,
 }
 
 impl Canvas {
     pub(super) fn new(overlay: Overlay, frame: Frame) -> Result<Self> {
         let size = overlay.size();
-        let brush = Brush::default();
         let mut this = Self {
             tip: None,
             overlay,
-            canvas: FrozenCanvas::new(frame, PreviewRect::new(0, 0, size)),
-            brush,
-            palette: render_palette(&brush),
+            board: Board::new(frame, size),
             dib: Dib::new(size, None)?,
-            recording_dirty: false,
             needs_full_present: true,
         };
-        this.paint(None)?;
+        this.present()?;
         Ok(this)
     }
 
-    pub(super) fn begin(&mut self, at: PreviewPoint) {
-        self.canvas.begin(self.brush.tool(), at);
-    }
-
-    pub(super) fn apply(&mut self, key: CanvasKey) -> Result<()> {
-        if key == CanvasKey::Undo {
-            self.canvas.undo();
-            return self.redraw();
-        }
-        let previous = self.brush;
-        self.brush.apply(key);
-        if previous != self.brush {
-            self.palette = render_palette(&self.brush);
-            let (x, y) = PALETTE_ORIGIN;
-            let size = self.palette.size();
-            self.paint(Some(PixelRect { x, y, width: size.width(), height: size.height() }))?;
-        }
-        Ok(())
-    }
-
-    /// Processes raster damage without rebuilding the frozen image or uploading the whole window.
-    pub(super) fn redraw(&mut self) -> Result<()> {
-        if let Some(damage) = self.canvas.take_damage() {
-            self.recording_dirty = true;
-            if let Some(dirty) = canvas_window_damage(damage, self.canvas.base().size, self.overlay.size()) {
-                self.paint(Some(dirty))?;
-            }
-        }
-        Ok(())
-    }
-
-    /// The recorder still takes an owned full raster. Drain once per capture tick and
-    /// at stroke boundaries, not on every pointer movement. `Some(None)` clears ink.
-    pub(super) fn take_recording_update(&mut self) -> Option<Option<RgbaLayer>> {
-        std::mem::take(&mut self.recording_dirty)
-            .then(|| (!self.canvas.marks().is_empty()).then(|| self.canvas.layer().clone()))
-    }
-
-    pub(super) fn hover(&mut self, point: Option<PreviewPoint>, config: &Config) {
-        let Some(tip) = self.tip.as_mut() else { return };
-        let text = point.and_then(|at| {
-            if close_hit(at.x, at.y) {
-                Some(close_tooltip(config))
-            } else {
-                palette_hit(at.x, at.y).map(|item| item.tooltip())
-            }
-        });
-        tip.set(text.as_deref());
-    }
-
-    fn paint(&mut self, dirty: Option<PixelRect>) -> Result<()> {
+    /// Recomposes only the board's damaged regions into the DIB and uploads
+    /// their bounds, without rebuilding the frozen image.
+    pub(super) fn present(&mut self) -> Result<()> {
+        let regions = self.board.take_damage();
+        let Some(bounds) = regions.iter().copied().reduce(bounding) else { return Ok(()) };
         let size = self.overlay.size();
-        let full = PixelRect { x: 0, y: 0, width: size.width(), height: size.height() };
-        let dirty = dirty.filter(|_| !self.needs_full_present).map(|r| PixelRect {
-            width: r.width.min(size.width().saturating_sub(r.x)),
-            height: r.height.min(size.height().saturating_sub(r.y)),
-            ..r
-        });
-        if dirty.is_some_and(|r| r.width == 0 || r.height == 0) {
-            return Ok(());
-        }
-        compose_canvas_region(self.canvas.base(), self.canvas.layer(), &self.palette, PALETTE_ORIGIN,
-            size, dirty.unwrap_or(full), self.dib.pixels_mut());
+        let dirty = if self.needs_full_present {
+            self.board.compose(PixelRect { x: 0, y: 0, width: size.width(), height: size.height() }, self.dib.pixels_mut());
+            None
+        } else {
+            for r in &regions {
+                self.board.compose(*r, self.dib.pixels_mut());
+            }
+            Some(bounds)
+        };
         let result = self.overlay.present_dib(&self.dib, dirty);
         // If a paint fails, the window may be behind the DIB. Resync on the next change.
         self.needs_full_present = result.is_err();
         result
+    }
+
+    /// Drained once per capture tick and at stroke boundaries; see [`Board::take_recording_update`].
+    pub(super) fn take_recording_update(&mut self) -> Option<Option<RgbaLayer>> {
+        self.board.take_recording_update()
+    }
+
+    /// Shows or hides the hover tip for the control under the pointer.
+    pub(super) fn update_tip(&mut self, config: &Config) {
+        if let Some(tip) = self.tip.as_mut() {
+            tip.set(self.board.tooltip(config).as_deref());
+        }
     }
 }
 

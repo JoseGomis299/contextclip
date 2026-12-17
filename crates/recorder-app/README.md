@@ -18,12 +18,33 @@ Windows tray shell (`video-prompting.exe`) wired to the real pipeline:
   over a control to see what it does and its configured shortcut, if any. Uses
   `WS_EX_NOACTIVATE` so clicking never steals focus, and `WDA_EXCLUDEFROMCAPTURE`
   so it never appears in the recording.
-- Frozen drawing canvas: use the palette or press **P** for pen, **A** for arrow,
-  **E** for eraser, **1–6** for color, or **Ctrl+Z** to undo. Hover over the
-  palette for shortcut reminders. Click the red **×** at the left of the
-  palette or press the configured freeze shortcut again to return to live
-  video and clear the marks. Marks drawn while frozen are still recorded;
-  palette and close clicks do not create click ripples.
+- Frozen drawing canvas: a two-row palette at the top left. Top row: the red
+  **×**, the tools, then history; second row: colors, then size. Hover over
+  any control for what it does and its shortcut.
+  - Tools: **P** pen, **H** highlighter (translucent; overlapping parts of one
+    stroke never darken), **L** straight line, **A** arrow, **R** rectangle,
+    **O** ellipse, **E** eraser. Rectangles and ellipses are outlines. Hold
+    **Shift** while dragging for a square or circle, or to snap lines and
+    arrows to 45°; pressing or releasing Shift mid-drag reshapes at once.
+  - Colors: **1–6** (also numpad). Picking a color while erasing returns to
+    the pen.
+  - Size: **[** / **]** (also **-** / **+**), the mouse wheel, or the
+    palette's − and + buttons step through 1–128 px. Strokes and shapes,
+    the highlighter and the eraser each keep their own size; the palette
+    shows the current one.
+  - A ring under the pointer outlines exactly the pixels a press will paint
+    or erase, in the ink color (white for the eraser) with a contrasting
+    halo. It follows moves and size changes, hides over the palette, and,
+    like the palette, never appears in the recording.
+  - History: **Ctrl+Z** undo, **Ctrl+Y** or **Ctrl+Shift+Z** redo,
+    **Delete** clears all marks as one step that **Ctrl+Z** brings back.
+    Unavailable actions are dimmed.
+
+  Click the red **×** or press the configured freeze shortcut again to
+  return to live video and clear the marks. Marks drawn while frozen are
+  still recorded; palette and close clicks do not create click ripples.
+  Only changed pixels are recomposed while drawing, so long lines and large
+  shapes stay responsive.
 - Click ripples & keystroke HUD: enabled by default while recording, composited
   into the video (cyan = left click, orange = right click, violet = middle click;
   bottom-center keycap chips for all pressed keys and shortcut chords). Toggle

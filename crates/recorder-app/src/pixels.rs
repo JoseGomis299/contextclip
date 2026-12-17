@@ -133,7 +133,7 @@ fn over(dst: &mut [u8], src: [u8; 4]) {
 }
 
 /// Maps a window pixel to the frame pixel under it (nearest neighbour).
-fn to_frame(x: u32, y: u32, frame: Size, screen: Size) -> (u32, u32) {
+pub(crate) fn to_frame(x: u32, y: u32, frame: Size, screen: Size) -> (u32, u32) {
     let scale = |v: u32, from: u32, to: u32| (u64::from(v) * u64::from(to) / u64::from(from)) as u32;
     (scale(x, screen.width(), frame.width()), scale(y, screen.height(), frame.height()))
 }
@@ -174,25 +174,64 @@ pub fn compose_canvas_region(
     base: &Frame, marks: &RgbaLayer, palette: &RgbaLayer, palette_at: (u32, u32),
     screen: Size, dirty: PixelRect, out: &mut [u8],
 ) {
+    compose_canvas_region_with(base, marks, None, palette, palette_at, screen, dirty, out);
+}
+
+/// [`compose_canvas_region`] with an optional window-space `sprite` (such as
+/// the brush ring) at its top-left position, between the marks and the palette.
+#[allow(clippy::too_many_arguments)]
+pub fn compose_canvas_region_with(
+    base: &Frame, marks: &RgbaLayer, sprite: Option<(&RgbaLayer, (u32, u32))>, palette: &RgbaLayer,
+    palette_at: (u32, u32), screen: Size, dirty: PixelRect, out: &mut [u8],
+) {
     let stride = screen.width() as usize * 4;
     assert_eq!(out.len(), stride * screen.height() as usize, "overlay buffer size");
     let right = dirty.x.saturating_add(dirty.width).min(screen.width());
     let bottom = dirty.y.saturating_add(dirty.height).min(screen.height());
+    if dirty.x >= right || dirty.y >= bottom {
+        return;
+    }
+    let scale = |v: u32, from: u32, to: u32| (u64::from(v) * u64::from(to) / u64::from(from)) as u32;
+    // Column mappings are the same on every row; compute them once per region.
+    let columns = |size: Size| -> Vec<u32> { (dirty.x..right).map(|x| scale(x, screen.width(), size.width())).collect() };
+    let base_columns = columns(base.size);
+    let mark_columns = (marks.size() != base.size).then(|| columns(marks.size()));
+    let mark_columns = mark_columns.as_deref().unwrap_or(&base_columns);
+    let has_image = base.image.len() == base.size.width() as usize * base.size.height() as usize * 4;
+    let (base_width, mark_width) = (base.size.width() as usize, marks.size().width() as usize);
+    // A layer pixel over `px`: transparent keeps it and opaque replaces it,
+    // exactly as the general premultiplied blend would.
+    let layer_over = |px: &mut [u8; 4], rgba: &[u8]| match rgba[3] {
+        0 => {}
+        255 => *px = [rgba[2], rgba[1], rgba[0], 255],
+        _ => over(px, premultiply(rgba)),
+    };
+    fn window_row(layer: &RgbaLayer, (left, top): (u32, u32), y: u32) -> Option<(&[u8], u32)> {
+        let row = y.checked_sub(top).filter(|&row| row < layer.size().height())?;
+        let start = row as usize * layer.size().width() as usize * 4;
+        Some((&layer.pixels()[start..start + layer.size().width() as usize * 4], left))
+    }
     for y in dirty.y..bottom {
-        for x in dirty.x..right {
-            let (fx, fy) = to_frame(x, y, base.size, screen);
-            let mut px = base_pixel(base, fx, fy).unwrap_or(CATCH_INPUT);
-            let (mx, my) = to_frame(x, y, marks.size(), screen);
-            if let Some(mark) = marks.pixel(mx, my) {
-                over(&mut px, premultiply(&mark));
+        let fy = scale(y, screen.height(), base.size.height()) as usize;
+        let my = scale(y, screen.height(), marks.size().height()) as usize;
+        let sprite_row = sprite.and_then(|(layer, at)| window_row(layer, at, y));
+        let palette_row = window_row(palette, palette_at, y);
+        let out_row = &mut out[y as usize * stride..(y as usize + 1) * stride];
+        for (i, x) in (dirty.x..right).enumerate() {
+            let mut px = if has_image {
+                let b = (fy * base_width + base_columns[i] as usize) * 4;
+                [base.image[b], base.image[b + 1], base.image[b + 2], 255]
+            } else {
+                CATCH_INPUT
+            };
+            let m = (my * mark_width + mark_columns[i] as usize) * 4;
+            layer_over(&mut px, &marks.pixels()[m..m + 4]);
+            for (row, left) in [sprite_row, palette_row].into_iter().flatten() {
+                if let Some(local) = x.checked_sub(left).map(|lx| lx as usize * 4).filter(|&lx| lx < row.len()) {
+                    layer_over(&mut px, &row[local..local + 4]);
+                }
             }
-            if let (Some(px_x), Some(px_y)) = (x.checked_sub(palette_at.0), y.checked_sub(palette_at.1))
-                && let Some(palette_pixel) = palette.pixel(px_x, px_y)
-            {
-                over(&mut px, premultiply(&palette_pixel));
-            }
-            let i = y as usize * stride + x as usize * 4;
-            out[i..i + 4].copy_from_slice(&px);
+            out_row[x as usize * 4..x as usize * 4 + 4].copy_from_slice(&px);
         }
     }
 }

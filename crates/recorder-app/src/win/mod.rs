@@ -25,7 +25,7 @@ use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetCapture, GetKeyState, HOT_KEY_MODIFIERS, MOD_NOREPEAT, RegisterHotKey, ReleaseCapture, SetCapture, TME_LEAVE,
-    TRACKMOUSEEVENT, TrackMouseEvent, UnregisterHotKey, VK_CONTROL, VK_ESCAPE, VK_RETURN,
+    TRACKMOUSEEVENT, TrackMouseEvent, UnregisterHotKey, VIRTUAL_KEY, VK_CONTROL, VK_ESCAPE, VK_RETURN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CS_DBLCLKS, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
@@ -34,7 +34,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, PostQuitMessage, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SetCursor,
     SetForegroundWindow, SetTimer, TPM_RETURNCMD, TrackPopupMenu, TranslateMessage, WM_APP, WM_CAPTURECHANGED,
     WM_CONTEXTMENU, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
-    WM_MOUSEMOVE, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+    WM_MOUSEMOVE, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP, WM_CHAR, WM_KEYUP,
+    WM_MOUSEWHEEL,
 };
 use windows::core::{Error, PCWSTR, Result, w};
 
@@ -43,7 +44,7 @@ use recorder_library::{InputEventKind, MouseButtonKind};
 
 use crate::backend::{Frame, RecorderBackend};
 use crate::camera::{CameraFrame, CameraHit, CameraLayerPool, CameraOverlayState, render_camera_window_into};
-use crate::canvas::{CanvasKey, PaletteItem, canvas_key, close_hit, palette_hit};
+use crate::canvas::{canvas_char, canvas_shortcut, close_hit, palette_hit};
 use crate::config::{Action, Config};
 use crate::control::{Decision, OneAtATime, RecordingMode, recording_prompt};
 use crate::controller::{Controller, Outcome, Phase, Request};
@@ -85,6 +86,7 @@ const CANVAS_TIMER: usize = 5;
 /// Temporary hotkey registered ONLY while the camera box is fullscreen so `Esc` always exits it.
 const CAMERA_ESC_HOTKEY: i32 = 100;
 const MK_LBUTTON: usize = 0x1;
+const MK_SHIFT: usize = 0x4;
 /// Menu ids of the source submenu entries start here.
 const SOURCE_MENU_BASE: usize = 100;
 /// Menu ids of the camera device submenu entries start here.
@@ -1477,69 +1479,76 @@ impl App {
         }
 
         let Some(canvas) = self.canvas.as_mut() else { return false };
+        // Mouse messages carry the modifier state; key messages read it.
+        let shift = wparam.0 & MK_SHIFT != 0;
+        // SAFETY: reads keyboard state; no preconditions.
+        let down = |key: VIRTUAL_KEY| unsafe { GetKeyState(i32::from(key.0)) } < 0;
         let mut flush = false;
-        let result = match msg {
-            WM_LBUTTONDOWN => {
-                canvas.hover(None, &self.config);
-                match palette_hit(at.x, at.y) {
-                    Some(PaletteItem::Tool(kind)) => canvas.apply(CanvasKey::Tool(kind)),
-                    Some(PaletteItem::Color(index)) => canvas.apply(CanvasKey::Color(index)),
-                    Some(PaletteItem::Undo) => {
-                        flush = true;
-                        canvas.apply(CanvasKey::Undo)
-                    }
-                    None => {
-                        // SAFETY: capture and ownership check on our UI thread.
-                        unsafe {
-                            SetCapture(hwnd);
-                            if GetCapture() == hwnd {
-                                canvas.begin(at);
-                            }
+        match msg {
+            WM_LBUTTONDOWN => match palette_hit(at.x, at.y) {
+                Some(item) => flush = canvas.board.press_item(item),
+                None => {
+                    // SAFETY: capture and ownership check on our UI thread.
+                    unsafe {
+                        SetCapture(hwnd);
+                        if GetCapture() == hwnd {
+                            canvas.board.begin(at, shift);
                         }
-                        canvas.redraw()
                     }
                 }
-            }
-            WM_MOUSEMOVE if wparam.0 & MK_LBUTTON != 0 => {
-                canvas.hover(None, &self.config);
-                canvas.canvas.extend(at);
-                canvas.redraw()
-            }
+            },
+            WM_MOUSEMOVE if wparam.0 & MK_LBUTTON != 0 => canvas.board.drag(at, shift),
             WM_MOUSEMOVE => {
                 track_mouse_leave(hwnd);
-                canvas.hover(Some(at), &self.config);
-                return true;
+                canvas.board.hover(Some(at));
             }
-            WM_MOUSELEAVE => {
-                canvas.hover(None, &self.config);
-                return true;
-            }
-            WM_LBUTTONUP | WM_CAPTURECHANGED => {
-                if msg == WM_LBUTTONUP {
-                    // SAFETY: checking capture for this UI thread has no preconditions.
-                    if unsafe { GetCapture() } != hwnd {
-                        return true;
-                    }
-                    canvas.canvas.extend(at);
+            WM_MOUSELEAVE => canvas.board.hover(None),
+            WM_LBUTTONUP => {
+                // SAFETY: checking capture for this UI thread has no preconditions.
+                if unsafe { GetCapture() } != hwnd {
+                    return true;
                 }
-                canvas.canvas.finish();
-                if msg == WM_LBUTTONUP {
-                    // SAFETY: the canvas still owns the capture taken on button down.
-                    let _ = unsafe { ReleaseCapture() };
-                }
+                canvas.board.release(Some(at), shift);
+                // SAFETY: the canvas still owns the capture taken on button down.
+                let _ = unsafe { ReleaseCapture() };
                 flush = true;
-                canvas.redraw()
             }
+            WM_CAPTURECHANGED => {
+                canvas.board.release(None, false);
+                flush = true;
+            }
+            // Each notch steps the size; the high word is the signed delta.
+            WM_MOUSEWHEEL => canvas.board.wheel(i32::from((wparam.0 >> 16) as u16 as i16)),
+            WM_KEYDOWN | WM_KEYUP if wparam.0 == usize::from(VK_SHIFT.0) => canvas.board.set_shift(msg == WM_KEYDOWN),
             WM_KEYDOWN => {
-                // SAFETY: reads keyboard state; no preconditions.
-                let ctrl = unsafe { GetKeyState(i32::from(VK_CONTROL.0)) } < 0;
-                let Some(key) = canvas_key(wparam.0 as u32, ctrl) else { return false };
-                flush = key == CanvasKey::Undo;
-                canvas.apply(key)
+                let Some(key) = canvas_shortcut(wparam.0 as u32, down(VK_CONTROL), down(VK_SHIFT)) else { return false };
+                flush = canvas.board.key(key);
+            }
+            WM_CHAR => {
+                let Some(key) = char::from_u32(wparam.0 as u32).and_then(canvas_char) else { return false };
+                flush = canvas.board.key(key);
+            }
+            WM_SETCURSOR => {
+                // Arrow over the controls; the class crosshair marks the ring centre elsewhere.
+                let (mut cursor, mut bounds) = (POINT::default(), RECT::default());
+                // SAFETY: valid out parameters; the canvas window is live on this thread.
+                let located = unsafe { GetCursorPos(&mut cursor).is_ok() && GetWindowRect(hwnd, &mut bounds).is_ok() };
+                let (x, y) = (cursor.x - bounds.left, cursor.y - bounds.top);
+                if !located || !(close_hit(x, y) || palette_hit(x, y).is_some()) {
+                    return false;
+                }
+                // SAFETY: loading a system cursor and setting it during `WM_SETCURSOR`.
+                unsafe {
+                    if let Ok(arrow) = LoadCursorW(None, IDC_ARROW) {
+                        let _ = SetCursor(Some(arrow));
+                    }
+                }
+                return true;
             }
             _ => return false,
-        };
-        if let Err(error) = result {
+        }
+        canvas.update_tip(&self.config);
+        if let Err(error) = canvas.present() {
             log(&format!("canvas draw failed: {error}"));
         }
         if flush {
