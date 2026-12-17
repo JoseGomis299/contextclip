@@ -1,0 +1,508 @@
+//! Continuous recorder: free-threaded WGC frame pool -> D3D11 staging readback
+//! -> overlay composition -> Sink Writer, paced on the pause-free media clock.
+
+use crate::{
+    compose::{blend_pixels, check_overlay, encoded_size, make_opaque, ComposedFrame, FrameError, FrameSize, RgbaLayer},
+    d3d_device,
+    media::{default_bitrate, pcm16, AudioError, AudioFormat, FramePacer},
+    pick,
+    writer::{EncoderInfo, MediaFoundation, Writer},
+    Apartment,
+};
+use recorder_session::{ClockError, RecordingClock, RecordingState};
+use std::{
+    fmt,
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc, Arc, Mutex, MutexGuard, OnceLock,
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+use windows::{
+    core::Interface,
+    Foundation::TypedEventHandler,
+    Graphics::{
+        Capture::{Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession},
+        DirectX::DirectXPixelFormat,
+        SizeInt32,
+    },
+    Win32::{
+        Foundation::POINT,
+        Graphics::{
+            Direct3D11::*,
+            Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC},
+            Gdi::{MonitorFromPoint, MONITOR_DEFAULTTOPRIMARY},
+        },
+        System::Com::CoIncrementMTAUsage,
+        System::WinRT::{
+            Direct3D11::IDirect3DDxgiInterfaceAccess, Graphics::Capture::IGraphicsCaptureItemInterop,
+            RO_INIT_MULTITHREADED,
+        },
+    },
+};
+
+const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(3);
+const PAUSED_POLL: Duration = Duration::from_millis(20);
+
+#[derive(Debug)]
+pub enum RecorderError {
+    Windows(windows::core::Error),
+    Frame(FrameError),
+    Audio(AudioError),
+    Clock(ClockError),
+    Unsupported(&'static str),
+    NoSourceFrame,
+    WorkerFailed,
+}
+
+impl fmt::Display for RecorderError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Windows(err) => write!(f, "Windows media error: {err}"),
+            Self::Frame(err) => err.fmt(f),
+            Self::Audio(err) => err.fmt(f),
+            Self::Clock(err) => write!(f, "invalid recording transition: {err:?}"),
+            Self::Unsupported(what) => f.write_str(what),
+            Self::NoSourceFrame => f.write_str("the capture source delivered no frame"),
+            Self::WorkerFailed => f.write_str("the recorder thread stopped unexpectedly"),
+        }
+    }
+}
+
+impl std::error::Error for RecorderError {}
+
+impl From<windows::core::Error> for RecorderError {
+    fn from(err: windows::core::Error) -> Self {
+        Self::Windows(err)
+    }
+}
+impl From<FrameError> for RecorderError {
+    fn from(err: FrameError) -> Self {
+        Self::Frame(err)
+    }
+}
+impl From<AudioError> for RecorderError {
+    fn from(err: AudioError) -> Self {
+        Self::Audio(err)
+    }
+}
+impl From<ClockError> for RecorderError {
+    fn from(err: ClockError) -> Self {
+        Self::Clock(err)
+    }
+}
+
+/// A window or display chosen by the user (or the primary monitor).
+pub struct CaptureTarget {
+    item: GraphicsCaptureItem,
+}
+
+impl CaptureTarget {
+    /// Non-interactive target for automation and tests.
+    pub fn primary_monitor() -> Result<Self, RecorderError> {
+        on_mta(|| {
+            let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
+            // SAFETY: MonitorFromPoint with DEFAULTTOPRIMARY always yields a monitor handle.
+            let item = unsafe {
+                let monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+                interop.CreateForMonitor(monitor)?
+            };
+            Ok(Self { item })
+        })
+    }
+
+    pub fn display_name(&self) -> Option<String> {
+        self.item.DisplayName().ok().map(|name| name.to_string())
+    }
+}
+
+/// Opens the system picker. Cancelling returns `None` and captures nothing.
+pub fn pick_target() -> Result<Option<CaptureTarget>, RecorderError> {
+    on_mta(|| {
+        if !GraphicsCaptureSession::IsSupported()? {
+            return Err(RecorderError::Unsupported("Windows Graphics Capture is unavailable"));
+        }
+        let item = thread::spawn(pick).join().map_err(|_| RecorderError::WorkerFailed)??;
+        Ok(item.map(|item| CaptureTarget { item }))
+    })
+}
+
+/// Keeps the process MTA alive for the process lifetime, so capture items and
+/// recorder objects stay valid after the thread that created them exits.
+fn keep_mta_alive() -> Result<(), RecorderError> {
+    static MTA: OnceLock<Result<(), windows::core::Error>> = OnceLock::new();
+    // SAFETY: no preconditions; the usage cookie is intentionally never released.
+    let usage = MTA.get_or_init(|| unsafe { CoIncrementMTAUsage().map(drop) });
+    usage.clone().map_err(RecorderError::Windows)
+}
+
+/// Runs `job` on a fresh MTA thread so callers may live in any apartment.
+fn on_mta<T: Send + 'static>(job: impl FnOnce() -> Result<T, RecorderError> + Send + 'static) -> Result<T, RecorderError> {
+    keep_mta_alive()?;
+    thread::spawn(move || {
+        let _apartment = Apartment::new(RO_INIT_MULTITHREADED)?;
+        job()
+    })
+    .join()
+    .map_err(|_| RecorderError::WorkerFailed)?
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct TrackId(usize);
+
+#[derive(Clone, Debug)]
+pub struct RecordingOptions {
+    pub output: PathBuf,
+    pub frame_rate: u32,
+    /// Bits per second; `None` picks a size-based default.
+    pub video_bitrate: Option<u32>,
+    audio_tracks: Vec<AudioFormat>,
+}
+
+impl RecordingOptions {
+    pub fn new(output: impl Into<PathBuf>) -> Self {
+        Self { output: output.into(), frame_rate: 30, video_bitrate: None, audio_tracks: Vec::new() }
+    }
+
+    /// Declares an AAC track before `Recorder::start`: the MP4 sink writer
+    /// cannot add streams once writing has begun.
+    pub fn add_audio_track(&mut self, format: AudioFormat) -> Result<TrackId, AudioError> {
+        self.audio_tracks.push(format.validate()?);
+        Ok(TrackId(self.audio_tracks.len() - 1))
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct RecordingReport {
+    pub duration: Duration,
+    pub encoder: EncoderInfo,
+    pub frames_written: u64,
+    pub frames_dropped: u64,
+}
+
+#[derive(Default)]
+struct Frames {
+    live: Option<Vec<u8>>,
+    frozen: Option<Vec<u8>>,
+    overlay: Option<RgbaLayer>,
+}
+
+impl Frames {
+    fn base(&self) -> Option<&Vec<u8>> {
+        self.frozen.as_ref().or(self.live.as_ref())
+    }
+}
+
+struct Shared {
+    size: FrameSize,
+    clock: Mutex<RecordingClock>,
+    frames: Mutex<Frames>,
+    written: AtomicU64,
+    dropped: AtomicU64,
+}
+
+impl Shared {
+    fn clock(&self) -> MutexGuard<'_, RecordingClock> {
+        self.clock.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn frames(&self) -> MutexGuard<'_, Frames> {
+        self.frames.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn snapshot(&self) -> (RecordingState, Duration) {
+        let clock = self.clock();
+        (clock.state(), clock.position(Instant::now()).unwrap_or_default())
+    }
+}
+
+enum Command {
+    Audio { track: usize, pcm: Vec<u8>, pts: Duration, duration: Duration },
+    Stop,
+}
+
+pub struct Recorder {
+    shared: Arc<Shared>,
+    tracks: Vec<AudioFormat>,
+    commands: mpsc::Sender<Command>,
+    worker: Option<JoinHandle<Result<(), RecorderError>>>,
+    encoder: EncoderInfo,
+}
+
+impl Recorder {
+    /// Starts capturing and encoding; media time zero is the first source frame.
+    pub fn start(target: CaptureTarget, options: RecordingOptions) -> Result<Self, RecorderError> {
+        if !(1..=120).contains(&options.frame_rate) {
+            return Err(RecorderError::Unsupported("frame rate must be 1-120 fps"));
+        }
+        keep_mta_alive()?;
+        let (commands, inbox) = mpsc::channel();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let tracks = options.audio_tracks.clone();
+        let worker = thread::spawn(move || run(target, options, inbox, ready_tx));
+        match ready_rx.recv() {
+            Ok(Ok((shared, encoder))) => Ok(Self { shared, tracks, commands, worker: Some(worker), encoder }),
+            Ok(Err(err)) => {
+                let _ = worker.join();
+                Err(err)
+            }
+            Err(_) => Err(worker.join().ok().and_then(Result::err).unwrap_or(RecorderError::WorkerFailed)),
+        }
+    }
+
+    pub fn source_size(&self) -> FrameSize {
+        self.shared.size
+    }
+
+    pub fn encoder(&self) -> &EncoderInfo {
+        &self.encoder
+    }
+
+    pub fn state(&self) -> RecordingState {
+        self.shared.clock().state()
+    }
+
+    /// Current media time; paused intervals are excluded.
+    pub fn position(&self) -> Duration {
+        self.shared.snapshot().1
+    }
+
+    pub fn pause(&self) -> Result<Duration, RecorderError> {
+        Ok(self.shared.clock().pause(Instant::now())?)
+    }
+
+    pub fn resume(&self) -> Result<Duration, RecorderError> {
+        Ok(self.shared.clock().resume(Instant::now())?)
+    }
+
+    /// Holds the current source frame as the base; overlays keep compositing.
+    pub fn freeze(&self) -> Result<(), RecorderError> {
+        let mut frames = self.shared.frames();
+        if frames.frozen.is_none() {
+            frames.frozen = Some(frames.live.clone().ok_or(RecorderError::NoSourceFrame)?);
+        }
+        Ok(())
+    }
+
+    pub fn unfreeze(&self) {
+        self.shared.frames().frozen = None;
+    }
+
+    /// Straight-alpha RGBA layer of exactly `source_size()`, or `None` to clear.
+    pub fn set_overlay(&self, overlay: Option<RgbaLayer>) -> Result<(), RecorderError> {
+        if let Some(layer) = &overlay {
+            check_overlay(self.shared.size, layer)?;
+        }
+        self.shared.frames().overlay = overlay;
+        Ok(())
+    }
+
+    /// Owned copy of the frame as it is being recorded now, at source size.
+    pub fn latest_composed_frame(&self) -> Result<ComposedFrame, RecorderError> {
+        let media_time = self.position();
+        let frames = self.shared.frames();
+        let mut bgra = frames.base().ok_or(RecorderError::NoSourceFrame)?.clone();
+        if let Some(overlay) = &frames.overlay {
+            blend_pixels(&mut bgra, overlay.pixels());
+        }
+        drop(frames);
+        make_opaque(&mut bgra);
+        Ok(ComposedFrame { size: self.shared.size, bgra, media_time })
+    }
+
+    /// Muxes interleaved samples at `media_time`. Returns `false` (nothing
+    /// written) unless the recorder is recording: paused audio is discarded.
+    pub fn write_audio(&self, track: TrackId, samples: &[f32], media_time: Duration) -> Result<bool, RecorderError> {
+        let format = *self.tracks.get(track.0).ok_or(AudioError::UnknownTrack(track.0))?;
+        let duration = format.chunk_duration(samples)?;
+        if self.state() != RecordingState::Recording || samples.is_empty() {
+            return Ok(false);
+        }
+        let command = Command::Audio { track: track.0, pcm: pcm16(samples), pts: media_time, duration };
+        self.commands.send(command).map_err(|_| RecorderError::WorkerFailed)?;
+        Ok(true)
+    }
+
+    /// Stops (also while paused) and finalizes a playable MP4.
+    pub fn stop(mut self) -> Result<RecordingReport, RecorderError> {
+        let duration = self.shared.clock().stop(Instant::now())?;
+        self.finish()?;
+        Ok(RecordingReport {
+            duration,
+            encoder: self.encoder.clone(),
+            frames_written: self.shared.written.load(Ordering::Relaxed),
+            frames_dropped: self.shared.dropped.load(Ordering::Relaxed),
+        })
+    }
+
+    fn finish(&mut self) -> Result<(), RecorderError> {
+        let Some(worker) = self.worker.take() else { return Ok(()) };
+        let _ = self.commands.send(Command::Stop);
+        worker.join().map_err(|_| RecorderError::WorkerFailed)?
+    }
+}
+
+impl Drop for Recorder {
+    fn drop(&mut self) {
+        let _ = self.shared.clock().stop(Instant::now());
+        let _ = self.finish();
+    }
+}
+
+type Ready = Result<(Arc<Shared>, EncoderInfo), RecorderError>;
+
+fn run(target: CaptureTarget, options: RecordingOptions, inbox: mpsc::Receiver<Command>, ready: mpsc::Sender<Ready>) -> Result<(), RecorderError> {
+    let started = (|| {
+        let apartment = Apartment::new(RO_INIT_MULTITHREADED)?;
+        let mf = MediaFoundation::startup()?;
+        let item = target.item.Size()?;
+        let size = FrameSize::new(item.Width.max(0) as u32, item.Height.max(0) as u32);
+        let encoded = encoded_size(size)?;
+        let bitrate = options.video_bitrate.unwrap_or_else(|| default_bitrate(encoded.width, encoded.height, options.frame_rate));
+        let writer = Writer::create(&options.output, encoded, options.frame_rate, bitrate, &options.audio_tracks)?;
+        let shared = Arc::new(Shared {
+            size,
+            clock: Mutex::new(RecordingClock::start(Instant::now())),
+            frames: Mutex::default(),
+            written: AtomicU64::new(0),
+            dropped: AtomicU64::new(0),
+        });
+        let (first_tx, first_rx) = mpsc::sync_channel(1);
+        let capture = Capture::start(&target.item, Arc::clone(&shared), first_tx)?;
+        if first_rx.recv_timeout(FIRST_FRAME_TIMEOUT).is_err() {
+            capture.stop();
+            return Err(RecorderError::NoSourceFrame);
+        }
+        *shared.clock() = RecordingClock::start(Instant::now());
+        Ok((apartment, mf, writer, shared, capture, encoded))
+    })();
+    let (apartment, mf, writer, shared, capture, encoded) = match started {
+        Ok(parts) => parts,
+        Err(err) => {
+            let _ = ready.send(Err(err));
+            return Ok(());
+        }
+    };
+    let _ = ready.send(Ok((Arc::clone(&shared), writer.encoder.clone())));
+    let result = encode(&writer, &shared, &inbox, options.frame_rate, encoded);
+    capture.stop();
+    let finalized = writer.finalize();
+    drop(shared);
+    drop(mf); // MFShutdown after every Media Foundation object is released,
+    drop(apartment); // and before this thread leaves the MTA.
+    result?;
+    Ok(finalized?)
+}
+
+fn encode(writer: &Writer, shared: &Shared, inbox: &mpsc::Receiver<Command>, fps: u32, encoded: FrameSize) -> Result<(), RecorderError> {
+    let mut pacer = FramePacer::new(fps);
+    let source_row = shared.size.width as usize * 4;
+    let encoded_row = encoded.width as usize * 4;
+    loop {
+        let (state, position) = shared.snapshot();
+        let wait = if state == RecordingState::Recording { pacer.until_next(position) } else { PAUSED_POLL };
+        match inbox.recv_timeout(wait) {
+            Ok(Command::Audio { track, pcm, pts, duration }) => writer.write_audio(track, &pcm, pts, duration)?,
+            Ok(Command::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        let (state, position) = shared.snapshot();
+        if state != RecordingState::Recording {
+            continue;
+        }
+        let Some(due) = pacer.poll(position) else { continue };
+        let frames = shared.frames();
+        let Some(base) = frames.base() else { continue };
+        writer.write_video(due.pts, pacer.frame_duration(), |sample| {
+            for (y, row) in sample.chunks_exact_mut(encoded_row).enumerate() {
+                let start = y * source_row;
+                row.copy_from_slice(&base[start..start + encoded_row]);
+                if let Some(overlay) = &frames.overlay {
+                    blend_pixels(row, &overlay.pixels()[start..start + encoded_row]);
+                }
+            }
+        })?;
+        shared.written.fetch_add(1, Ordering::Relaxed);
+        shared.dropped.fetch_add(due.skipped, Ordering::Relaxed);
+    }
+}
+
+struct Capture {
+    pool: Direct3D11CaptureFramePool,
+    session: GraphicsCaptureSession,
+    token: i64,
+}
+
+impl Capture {
+    fn start(item: &GraphicsCaptureItem, shared: Arc<Shared>, first: mpsc::SyncSender<()>) -> Result<Self, RecorderError> {
+        let (device, context, winrt) = d3d_device()?;
+        let size = SizeInt32 { Width: shared.size.width as i32, Height: shared.size.height as i32 };
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: shared.size.width,
+            Height: shared.size.height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+        };
+        let mut staging = None;
+        // SAFETY: desc is a valid local; the out pointer receives an owned texture.
+        unsafe { device.CreateTexture2D(&desc, None, Some(&mut staging))? };
+        let staging = staging.ok_or(RecorderError::NoSourceFrame)?;
+        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&winrt, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, size)?;
+        let session = pool.CreateCaptureSession(item)?;
+        let token = pool.FrameArrived(&TypedEventHandler::new(move |pool: windows::core::Ref<Direct3D11CaptureFramePool>, _| {
+            let frame = pool.ok()?.TryGetNextFrame()?;
+            let copied = read_frame(&frame, size, &context, &staging, &shared);
+            frame.Close()?;
+            if copied? {
+                let _ = first.try_send(());
+            }
+            Ok(())
+        }))?;
+        session.StartCapture()?;
+        Ok(Self { pool, session, token })
+    }
+
+    fn stop(self) {
+        let _ = self.session.Close();
+        let _ = self.pool.RemoveFrameArrived(self.token);
+        let _ = self.pool.Close();
+    }
+}
+
+/// Copies a source frame into `shared.frames.live`. Frames whose content size
+/// differs from the recording size are skipped, never padded or clipped.
+fn read_frame(frame: &Direct3D11CaptureFrame, size: SizeInt32, context: &ID3D11DeviceContext, staging: &ID3D11Texture2D, shared: &Shared) -> windows::core::Result<bool> {
+    if frame.ContentSize()? != size {
+        return Ok(false);
+    }
+    let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
+    let row = shared.size.width as usize * 4;
+    let rows = shared.size.height as usize;
+    // SAFETY: both textures are BGRA of the pool size on the same device; the
+    // callback is the only user of `context`. The mapped pointer is read only
+    // between Map and Unmap, within RowPitch * (rows - 1) + row bytes.
+    unsafe {
+        let texture: ID3D11Texture2D = access.GetInterface()?;
+        context.CopyResource(staging, &texture);
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        context.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+        let pitch = mapped.RowPitch as usize;
+        let source = std::slice::from_raw_parts(mapped.pData as *const u8, pitch * (rows - 1) + row);
+        let mut frames = shared.frames();
+        let live = frames.live.get_or_insert_with(|| vec![0; row * rows]);
+        for (y, dst) in live.chunks_exact_mut(row).enumerate() {
+            dst.copy_from_slice(&source[y * pitch..y * pitch + row]);
+        }
+        drop(frames);
+        context.Unmap(staging, 0);
+    }
+    Ok(true)
+}

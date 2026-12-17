@@ -1,0 +1,235 @@
+//! Windows screen recorder: Windows.Graphics.Capture source frames, overlay
+//! composition and Media Foundation H.264/AAC MP4 encoding. Also keeps the
+//! original single-frame PNG probe.
+
+mod compose;
+mod media;
+mod recorder;
+mod writer;
+
+pub use compose::{blend_over_bgra, ComposedFrame, FrameError, FrameSize, RgbaLayer};
+pub use media::{AudioError, AudioFormat};
+pub use recorder::{pick_target, CaptureTarget, Recorder, RecorderError, RecordingOptions, RecordingReport, TrackId};
+pub use recorder_session::RecordingState;
+pub use writer::{EncoderInfo, EncoderKind};
+
+use windows::{
+    Graphics::Imaging::{BitmapEncoder, SoftwareBitmap},
+    Storage::Streams::{DataReader, InMemoryRandomAccessStream},
+    Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED, RO_INIT_TYPE},
+};
+
+type ProbeResult<T> = Result<T, Box<dyn std::error::Error>>;
+
+struct Apartment(std::marker::PhantomData<*mut ()>);
+
+impl Apartment {
+    fn new(kind: RO_INIT_TYPE) -> windows::core::Result<Self> {
+        // SAFETY: balanced by Drop on this thread; the guard is not Send.
+        unsafe { RoInitialize(kind)? };
+        Ok(Self(std::marker::PhantomData))
+    }
+}
+
+impl Drop for Apartment {
+    fn drop(&mut self) {
+        // SAFETY: paired with the successful RoInitialize in `new` on this thread.
+        unsafe { RoUninitialize() };
+    }
+}
+
+/// Owned source pixels encoded losslessly, before composition or cropping.
+pub struct SourceFrame {
+    pub width: i32,
+    pub height: i32,
+    pub png: Vec<u8>,
+}
+
+impl SourceFrame {
+    fn encode(bitmap: &SoftwareBitmap) -> ProbeResult<Self> {
+        let stream = InMemoryRandomAccessStream::new()?;
+        let encoder = BitmapEncoder::CreateAsync(BitmapEncoder::PngEncoderId()?, &stream)?.get()?;
+        encoder.SetSoftwareBitmap(bitmap)?;
+        encoder.FlushAsync()?.get()?;
+        let size = u32::try_from(stream.Size()?)?;
+        let reader = DataReader::CreateDataReader(&stream.GetInputStreamAt(0)?)?;
+        if size == 0 || reader.LoadAsync(size)?.get()? != size {
+            return Err("Incomplete PNG stream".into());
+        }
+        let mut png = vec![0; size as usize];
+        reader.ReadBytes(&mut png)?;
+        Ok(Self {
+            width: bitmap.PixelWidth()?,
+            height: bitmap.PixelHeight()?,
+            png,
+        })
+    }
+}
+
+use std::{sync::mpsc, thread, time::Duration};
+use windows_future::AsyncStatus;
+use windows::{
+    core::{w, Error, Interface},
+    Foundation::TypedEventHandler,
+    Graphics::{
+        Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCapturePicker, GraphicsCaptureSession},
+        DirectX::{Direct3D11::IDirect3DDevice, DirectXPixelFormat},
+    },
+    Win32::{
+        Foundation::{HMODULE, HWND},
+        Graphics::{
+            Direct3D::D3D_DRIVER_TYPE_HARDWARE,
+            Direct3D11::{
+                D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                D3D11_SDK_VERSION,
+            },
+            Dxgi::IDXGIDevice,
+        },
+        System::WinRT::{Direct3D11::CreateDirect3D11DeviceFromDXGIDevice, RO_INIT_SINGLETHREADED},
+        UI::{Shell::IInitializeWithWindow, WindowsAndMessaging::*},
+    },
+};
+
+/// Invoke from a fresh thread or MTA. Only the system picker can supply a source.
+/// Cancelling returns None and never creates a capture session.
+pub fn pick_first_frame() -> ProbeResult<Option<SourceFrame>> {
+    let _apartment = Apartment::new(RO_INIT_MULTITHREADED)?;
+    if !GraphicsCaptureSession::IsSupported()? {
+        return Err("Windows Graphics Capture is unavailable".into());
+    }
+    let selection = thread::spawn(pick)
+        .join()
+        .map_err(|_| "Picker thread failed")??;
+    let Some(item) = selection else {
+        return Ok(None);
+    };
+    let bitmap = capture(&item)?;
+    SourceFrame::encode(&bitmap).map(Some)
+}
+
+fn pick() -> windows::core::Result<Option<GraphicsCaptureItem>> {
+    let _apartment = Apartment::new(RO_INIT_SINGLETHREADED)?;
+    // SAFETY: this dedicated STA owns the window and pumps only its own queue.
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE::default(), w!("STATIC"), w!("Select a window or display to capture"),
+            WS_CAPTION | WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT, 450, 80,
+            None, None, None, None,
+        )?
+    };
+    let result = pick_with_owner(hwnd);
+    // SAFETY: the window was created on this thread and is destroyed once.
+    let _ = unsafe { DestroyWindow(hwnd) };
+    result
+}
+
+fn pick_with_owner(hwnd: HWND) -> windows::core::Result<Option<GraphicsCaptureItem>> {
+    let picker = GraphicsCapturePicker::new()?;
+    // SAFETY: hwnd belongs to this STA and lives until the picker returns.
+    unsafe { picker.cast::<IInitializeWithWindow>()?.Initialize(hwnd)? };
+    let operation = picker.PickSingleItemAsync()?;
+    while operation.Status()? == AsyncStatus::Started {
+        let mut msg = MSG::default();
+        // SAFETY: msg is initialized and not retained by any of these calls.
+        unsafe {
+            if PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                if msg.message == WM_QUIT || (msg.hwnd == hwnd && msg.message == WM_CLOSE) {
+                    operation.Cancel()?;
+                    return Ok(None);
+                }
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            } else {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+    if operation.Status()? == AsyncStatus::Canceled {
+        return Ok(None);
+    }
+    match operation.GetResults() {
+        // windows-core represents a successful null interface as an empty error.
+        Err(err) if err.code().0 == 0 => Ok(None),
+        result => result.map(Some),
+    }
+}
+
+/// Hardware D3D11 device with BGRA support, plus its WinRT wrapper.
+fn d3d_device() -> windows::core::Result<(ID3D11Device, ID3D11DeviceContext, IDirect3DDevice)> {
+    let mut device = None;
+    let mut context = None;
+    // SAFETY: default adapter, no software module, valid out pointers.
+    unsafe {
+        D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, HMODULE::default(),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION,
+            Some(&mut device), None, Some(&mut context))?;
+    }
+    let missing = || Error::from(windows::Win32::Foundation::E_POINTER);
+    let device = device.ok_or_else(missing)?;
+    let context = context.ok_or_else(missing)?;
+    let dxgi: IDXGIDevice = device.cast()?;
+    // SAFETY: dxgi is a live DXGI device obtained from the device above.
+    let winrt = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi)? }.cast()?;
+    Ok((device, context, winrt))
+}
+
+fn capture(item: &GraphicsCaptureItem) -> ProbeResult<SoftwareBitmap> {
+    let size = item.Size()?;
+    if size.Width <= 0 || size.Height <= 0 {
+        return Err("Empty capture source".into());
+    }
+    let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
+        &d3d_device()?.2, DirectXPixelFormat::B8G8R8A8UIntNormalized, 1, size,
+    )?;
+    let session = pool.CreateCaptureSession(item)?;
+    let (tx, rx) = mpsc::sync_channel(1);
+    let token = pool.FrameArrived(&TypedEventHandler::new(move |_, _| {
+        let _ = tx.try_send(());
+        Ok(())
+    }))?;
+    let result = (|| -> ProbeResult<SoftwareBitmap> {
+        session.StartCapture()?;
+        rx.recv_timeout(Duration::from_secs(3))?;
+        let frame = pool.TryGetNextFrame()?;
+        // Never encode padding or clipped pixels if the source changed size.
+        if frame.ContentSize()? != size {
+            return Err("Source resized; please select again".into());
+        }
+        let operation = SoftwareBitmap::CreateCopyFromSurfaceAsync(&frame.Surface()?)?;
+        let started = std::time::Instant::now();
+        while operation.Status()? == AsyncStatus::Started {
+            if started.elapsed() >= Duration::from_secs(3) {
+                operation.Cancel()?;
+                return Err("Frame readback timed out".into());
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        let copy = operation.GetResults()?;
+        frame.Close()?;
+        Ok(copy)
+    })();
+    let stopped = session.Close();
+    let detached = pool.RemoveFrameArrived(token);
+    let closed = pool.Close();
+    stopped?;
+    detached?;
+    closed?;
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Graphics::Imaging::BitmapPixelFormat;
+
+    #[test]
+    fn encodes_a_source_frame_as_png() -> Result<(), Box<dyn std::error::Error>> {
+        let _apartment = Apartment::new(RO_INIT_MULTITHREADED)?;
+        let bitmap = SoftwareBitmap::Create(BitmapPixelFormat::Bgra8, 3, 2)?;
+        let frame = SourceFrame::encode(&bitmap)?;
+        assert_eq!((frame.width, frame.height), (3, 2));
+        assert_eq!(&frame.png[..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!(&frame.png[16..24], &[0, 0, 0, 3, 0, 0, 0, 2]);
+        Ok(())
+    }
+}
