@@ -5,8 +5,8 @@
 use recorder_interaction::{Color, FramePoint, Mark, PixelRect, RgbaLayer, Size, render_marks};
 
 use crate::config::{Action, Config};
-use crate::controller::Phase;
 use crate::pixels::blend_over;
+use crate::session::Phase;
 use crate::sources::ScreenRect;
 
 /// Outer padding around the button strip in pixels.

@@ -42,20 +42,17 @@ use windows::core::{Error, PCWSTR, Result, w};
 use recorder_interaction::{FramePoint, PreviewPoint, PreviewRect, Size, render_trail};
 use recorder_library::{InputEventKind, MouseButtonKind};
 
-use crate::backend::{Frame, RecorderBackend};
 use crate::camera::{CameraFrame, CameraHit, CameraLayerPool, CameraOverlayState, render_camera_window_into};
 use crate::canvas::{canvas_char, canvas_shortcut, close_hit, palette_hit};
 use crate::config::{Action, Config};
 use crate::control::{Decision, OneAtATime, RecordingMode, recording_prompt};
-use crate::controller::{Controller, Outcome, Phase, Request};
 use crate::desktop;
 use crate::input_hud::{InputHudState, KeyToken, MouseButton, render_input_hud};
 use crate::mapping::SourceMapping;
+use crate::media::WindowsMedia;
 use crate::picker::{PickerEvent, PickerSession, PickerStep};
-use crate::remote_setup::{
-    AfterStop, ConfirmedStart, SetupStore, mode_source, run_setup, start_confirmed, time_left,
-};
-use crate::session::{LibraryBackend, ProcessingUpdate};
+use crate::remote_setup::{ConfirmedStart, SetupStore, mode_source, run_setup, time_left};
+use crate::session::{Frame, Outcome, Phase, ProcessingUpdate, RecordingSession, Request};
 use crate::sources::{AudioOnlyMode, ScreenRect, Source};
 use crate::toolbar::{ToolbarItem, ToolbarSnapshot, ToolbarState, render_toolbar};
 use crate::pixels::{compose_picker_window_into, update_picker_window, window_layer_is_video_layer};
@@ -186,11 +183,11 @@ struct Picker {
     needs_full_present: bool,
 }
 
-type AppBackend = Box<LibraryBackend<crate::media::WindowsMedia>>;
+type AppSession = RecordingSession<WindowsMedia>;
 
 struct App {
     hwnd: HWND,
-    controller: Controller<AppBackend>,
+    session: AppSession,
     config: Config,
     screen: Size,
     tray: Tray,
@@ -208,8 +205,6 @@ struct App {
     selected_camera: Option<String>,
     /// Last PiP camera rectangle remembered within this session.
     last_camera_rect: Option<ScreenRect>,
-    /// Local choices to restore after a one-shot remote recording stops.
-    after_stop: AfterStop,
     /// Remembers the last capture setup confirmed with Start across restarts.
     setup_store: SetupStore,
     /// Requests from the control pipe that need the recording library.
@@ -225,7 +220,7 @@ thread_local! {
 /// Runs the shell until Quit. Blocks on the Win32 message loop. With
 /// `control`, AI assistants (the MCP server) can ask for confirmations.
 pub fn run(
-    backend: AppBackend,
+    mut session: AppSession,
     control: Option<ControlPipe>,
     processing: mpsc::Receiver<ProcessingUpdate>,
 ) -> Result<()> {
@@ -268,12 +263,12 @@ pub fn run(
         }
     }
 
-    let mut controller = Controller::new(backend, screen);
-    controller.backend_mut().set_audio_settings(config.audio());
-    controller.backend_mut().set_video_settings(config.video());
+    session.set_screen(screen);
+    session.set_audio_settings(config.audio());
+    session.set_video_settings(config.video());
     match desktop::primary_monitor() {
         Some(primary) => {
-            if let Err(error) = controller.backend_mut().select_source(primary) {
+            if let Err(error) = session.select_source(primary) {
                 warnings.push(format!("cannot select the primary monitor: {error}"));
             }
         }
@@ -281,7 +276,7 @@ pub fn run(
     }
     // SAFETY: timer on our own window, alive as long as the shell.
     unsafe { SetTimer(Some(hwnd), NOTICE_TIMER, 500, None) };
-    let mut tray = Tray::add(hwnd, &controller.tooltip());
+    let mut tray = Tray::add(hwnd, &session.tooltip());
     for warning in &warnings {
         log(warning);
     }
@@ -297,7 +292,7 @@ pub fn run(
     });
     let app = App {
         hwnd,
-        controller,
+        session,
         config,
         screen,
         tray,
@@ -311,7 +306,6 @@ pub fn run(
         cameras: Vec::new(),
         selected_camera: None,
         last_camera_rect: None,
-        after_stop: AfterStop::default(),
         setup_store: SetupStore::from_appdata(std::env::var_os("LOCALAPPDATA")),
         remote,
         processing,
@@ -414,10 +408,9 @@ fn capture_choices_preserve_tray_source_order() {
 }
 
 /// See [`App::mapping`]; a free function so hot paths can borrow app fields disjointly.
-fn source_mapping(controller: &Controller<AppBackend>, screen: Size) -> SourceMapping {
-    let backend = controller.backend();
-    let frame = backend.frame_size();
-    let bounds = match backend.selected_source() {
+fn source_mapping(session: &AppSession, screen: Size) -> SourceMapping {
+    let frame = session.frame_size();
+    let bounds = match session.selected_source() {
         Some(source) => desktop::current_bounds(source, frame),
         None => ScreenRect { x: 0, y: 0, width: screen.width(), height: screen.height() },
     };
@@ -477,9 +470,9 @@ impl App {
         for update in self.processing.try_iter() {
             self.processing_overlay.update(update, now);
         }
-        let live = self.controller.backend_mut().live_caption();
+        let live = self.session.live_caption();
         self.processing_overlay.sync(self.hwnd, now, live.as_deref());
-        for notice in self.controller.backend_mut().take_notices() {
+        for notice in self.session.take_notices() {
             self.warn(&notice);
         }
     }
@@ -493,7 +486,7 @@ impl App {
                     decision
                 }
                 RemoteRequest::Prune(deadline) => {
-                    let decision = self.controller.backend().prune_recordings(
+                    let decision = self.session.prune_recordings(
                         self.config.retention_days(), deadline,
                         |prompt, remaining| match control::ask(
                             "Video Prompting: permanently delete recordings?",
@@ -517,7 +510,7 @@ impl App {
     /// Shows the local confirmation and starts recording the selected source
     /// only if the user accepts before the request's deadline.
     fn remote_start(&mut self, job: &RemoteStart) -> Decision {
-        let remaining = match time_left(job.deadline, Instant::now(), self.controller.state().phase) {
+        let remaining = match time_left(job.deadline, Instant::now(), self.session.state().phase) {
             Ok(remaining) => remaining,
             Err(decision) => return decision,
         };
@@ -525,31 +518,13 @@ impl App {
             Ok(confirmed) => confirmed,
             Err(decision) => return decision,
         };
-        let configured_video = self.config.video();
-        let setup_video = confirmed.setup
-            .map(|setup| setup.video_settings(configured_video))
-            .filter(|&video| video != configured_video);
-        if let Some(video) = setup_video {
-            self.controller.backend_mut().set_video_settings(video);
-        }
+        let plan = confirmed.into_start_plan(self.config.video());
         let mut warnings = Vec::new();
-        let decision = start_confirmed(
-            &mut self.controller,
-            confirmed,
-            &job.request.description,
-            self.config.audio(),
-            &mut self.after_stop,
-            &mut |message| warnings.push(message),
-        );
-        // The backend snapshots settings on start. Preserve the configured
-        // defaults for the next recording even if this start was refused.
-        if setup_video.is_some() {
-            self.controller.backend_mut().set_video_settings(configured_video);
-        }
+        let decision = self.session.start_remote(plan, &job.request.description, &mut |message| warnings.push(message));
         for message in warnings {
             self.warn(&message);
         }
-        let state = self.controller.state();
+        let state = self.session.state();
         if (!state.trail || state.audio_only) && self.trail.take().is_some() {
             // SAFETY: the timer was set on our own window.
             let _ = unsafe { KillTimer(Some(self.hwnd), TRAIL_TIMER) };
@@ -557,14 +532,14 @@ impl App {
         self.sync_toolbar();
         self.sync_input_hud();
         self.sync_camera();
-        self.tray.update(self.controller.state().phase, &self.controller.tooltip());
+        self.tray.update(self.session.state().phase, &self.session.tooltip());
         decision
     }
 
     fn confirm_remote(
         &mut self, job: &RemoteStart, remaining: Duration,
     ) -> std::result::Result<ConfirmedStart, Decision> {
-        let selected = self.controller.backend().selected_source();
+        let selected = self.session.selected_source();
         if job.request.mode == RecordingMode::Setup {
             let sources = selectable_sources(desktop_sources());
             let hwnd = self.hwnd;
@@ -595,7 +570,7 @@ impl App {
     /// The selected source on screen now, and the frames it records (its
     /// on-screen size while idle). Overlays cover exactly these bounds.
     fn mapping(&self) -> SourceMapping {
-        source_mapping(&self.controller, self.screen)
+        source_mapping(&self.session, self.screen)
     }
 
     fn request(&mut self, request: Request) {
@@ -610,14 +585,14 @@ impl App {
         if matches!(request, Request::Screenshot | Request::ToggleFreeze | Request::TogglePause | Request::ToggleRecording) {
             self.flush_canvas_marks();
         }
-        match self.controller.handle(request) {
+        match self.session.handle(request) {
             Ok(Outcome::Frozen(frame)) => self.open_canvas(frame),
             Ok(Outcome::PickRegion(frame)) => self.open_picker(frame),
             Ok(Outcome::TrailOn) => self.open_trail(),
             Ok(_) => {}
             Err(refusal) => self.warn(&format!("{request:?}: {refusal}")),
         }
-        let state = self.controller.state();
+        let state = self.session.state();
         log(&format!("{request:?} -> {state:?}"));
         if !state.frozen {
             self.close_canvas();
@@ -631,12 +606,11 @@ impl App {
         }
         if state.phase == Phase::Idle {
             self.picker = None;
-            self.after_stop.restore(&mut self.controller);
         }
         self.sync_toolbar();
         self.sync_input_hud();
         self.sync_camera();
-        self.tray.update(state.phase, &self.controller.tooltip());
+        self.tray.update(state.phase, &self.session.tooltip());
         self.poll_notices();
     }
 
@@ -645,7 +619,7 @@ impl App {
         let desktop = desktop_sources();
         let audio_start = desktop.len();
         self.sources = selectable_sources(desktop);
-        let selected = self.controller.backend().selected_source().map(|source| source.handle);
+        let selected = self.session.selected_source().map(|source| source.handle);
         // SAFETY: the submenu is owned by the parent menu once appended and
         // destroyed with it; labels are copied by `AppendMenuW`.
         unsafe {
@@ -672,7 +646,7 @@ impl App {
     /// mode to record (microphone, microphone + system, or system only) and
     /// starts immediately; when recording, stops.
     fn trigger_audio_only(&mut self) {
-        if self.controller.state().phase != Phase::Idle {
+        if self.session.state().phase != Phase::Idle {
             self.request(Request::ToggleRecording);
             return;
         }
@@ -693,7 +667,7 @@ impl App {
         let Some(&mode) = (chosen > 0).then(|| AudioOnlyMode::ALL.get((chosen - 1) as usize)).flatten() else {
             return;
         };
-        if let Err(error) = self.controller.backend_mut().select_source(Source::audio_only(mode)) {
+        if let Err(error) = self.session.select_source(Source::audio_only(mode)) {
             self.warn(&format!("cannot select {}: {error}", mode.name()));
             return;
         }
@@ -703,15 +677,14 @@ impl App {
     fn choose_source(&mut self, index: usize) {
         let Some(source) = self.sources.get(index).cloned() else { return };
         let label = source.label();
-        self.after_stop.keep_current_source();
-        match self.controller.backend_mut().select_source(source) {
+        match self.session.select_source(source) {
             Ok(()) => log(&format!("source: {label}")),
             Err(error) => self.warn(&format!("cannot record {label}: {error}")),
         }
     }
 
     fn menu(&mut self) {
-        let state = self.controller.state();
+        let state = self.session.state();
         let active = state.phase != Phase::Idle;
         let label = |text: &str, action| format!("{text}\t{}", self.config.shortcut(action));
         let items = [
@@ -774,7 +747,7 @@ impl App {
                 if active {
                     self.request(Request::ToggleRecording);
                 }
-                self.controller.backend_mut().finish_background_work();
+                self.session.wait_for_transcriptions();
                 self.poll_notices();
                 // SAFETY: ends this thread's message loop.
                 unsafe { PostQuitMessage(0) };
@@ -793,7 +766,7 @@ impl App {
             }
             Err(error) => {
                 self.warn(&format!("cannot show cursor trail: {error}"));
-                let _ = self.controller.handle(Request::ToggleTrail);
+                let _ = self.session.handle(Request::ToggleTrail);
             }
         }
     }
@@ -834,7 +807,7 @@ impl App {
             render_trail(&points(&|x, y| video.to_frame(x, y)), video.frame())
         };
         let visible = trail.visible;
-        self.controller.update_trail(visible.then_some(in_video));
+        self.session.update_trail(visible.then_some(in_video));
     }
 
     fn work_area_for(&self, x: i32, y: i32) -> ScreenRect {
@@ -899,11 +872,11 @@ impl App {
             // SAFETY: timer was set on our own window.
             let _ = unsafe { KillTimer(Some(self.hwnd), CAMERA_TIMER) };
         }
-        self.controller.update_camera(None);
+        self.session.update_camera(None);
     }
 
     fn sync_camera(&mut self) {
-        let state = self.controller.state();
+        let state = self.session.state();
         let active = state.phase != Phase::Idle && state.camera && !state.audio_only;
         if !active {
             self.close_camera();
@@ -916,7 +889,7 @@ impl App {
             Ok(capture) => capture,
             Err(error) => {
                 self.warn(&format!("cannot start camera: {error}"));
-                let _ = self.controller.handle(Request::ToggleCamera);
+                let _ = self.session.handle(Request::ToggleCamera);
                 self.redraw_toolbar();
                 return;
             }
@@ -950,7 +923,7 @@ impl App {
             }
             Err(error) => {
                 self.warn(&format!("cannot show camera window: {error}"));
-                let _ = self.controller.handle(Request::ToggleCamera);
+                let _ = self.session.handle(Request::ToggleCamera);
                 self.redraw_toolbar();
             }
         }
@@ -961,8 +934,8 @@ impl App {
         if let Some(error) = runtime_error {
             self.warn(&error);
             self.close_camera();
-            if self.controller.state().camera {
-                let _ = self.controller.handle(Request::ToggleCamera);
+            if self.session.state().camera {
+                let _ = self.session.handle(Request::ToggleCamera);
                 self.redraw_toolbar();
             }
             return;
@@ -1006,7 +979,7 @@ impl App {
         cam.video_stale = false;
         let Some(frame) = cam.last_frame.clone() else { return };
         let layer = cam.layers.composite(&frame, cam.state.rect(), cam.state.is_fullscreen(), &video);
-        let previous = self.controller.update_camera(layer);
+        let previous = self.session.update_camera(layer);
         cam.layers.recycle(previous);
     }
 
@@ -1177,7 +1150,7 @@ impl App {
     }
 
     fn sync_toolbar(&mut self) {
-        let state = self.controller.state();
+        let state = self.session.state();
         if state.phase == Phase::Idle {
             self.toolbar = None;
             return;
@@ -1202,7 +1175,7 @@ impl App {
     }
 
     fn redraw_toolbar(&mut self) {
-        let state = self.controller.state();
+        let state = self.session.state();
         let Some(toolbar) = self.toolbar.as_mut() else { return };
         let snapshot = ToolbarSnapshot {
             phase: state.phase,
@@ -1242,7 +1215,7 @@ impl App {
                     // SAFETY: capturing the pointer for our own toolbar window.
                     unsafe { SetCapture(hwnd) };
                 } else if let Some(action) = hit.and_then(ToolbarItem::action)
-                    && (!self.controller.state().audio_only || matches!(action, Action::PauseResume | Action::StartStop))
+                    && (!self.session.state().audio_only || matches!(action, Action::PauseResume | Action::StartStop))
                     && let Some(request) = request_for(action)
                 {
                     self.request(request);
@@ -1310,14 +1283,14 @@ impl App {
     }
 
     fn sync_input_hud(&mut self) {
-        let state = self.controller.state();
+        let state = self.session.state();
         let active = state.phase == Phase::Recording && state.input_overlay && !state.audio_only;
         if !active {
             if self.input_hud.take().is_some() {
                 // SAFETY: timer was set on our own window.
                 let _ = unsafe { KillTimer(Some(self.hwnd), INPUT_TIMER) };
             }
-            self.controller.update_input_hud(None);
+            self.session.update_input_hud(None);
             return;
         }
         if self.input_hud.is_some() {
@@ -1340,7 +1313,7 @@ impl App {
             }
             Err(error) => {
                 self.warn(&format!("cannot show clicks and keys overlay: {error}"));
-                let _ = self.controller.handle(Request::ToggleInputOverlay);
+                let _ = self.session.handle(Request::ToggleInputOverlay);
                 self.redraw_toolbar();
             }
         }
@@ -1377,7 +1350,7 @@ impl App {
                     });
                     if !on_toolbar && !on_camera && !on_canvas_controls {
                         hud.state.push_click(x, y, button, now);
-                        let video = video.get_or_insert_with(|| source_mapping(&self.controller, screen));
+                        let video = video.get_or_insert_with(|| source_mapping(&self.session, screen));
                         if let Some(frame_pt) = video.to_frame(x, y) {
                             let btn = match button {
                                 MouseButton::Left => MouseButtonKind::Left,
@@ -1407,13 +1380,13 @@ impl App {
         }
         hud.state.prune(now);
         for event in recorded_events {
-            self.controller.record_input_event(event);
+            self.session.record_input_event(event);
         }
         if hud.state.is_empty() && !hud.visible {
             return;
         }
         hud.visible = !hud.state.is_empty();
-        let video = video.unwrap_or_else(|| source_mapping(&self.controller, screen));
+        let video = video.unwrap_or_else(|| source_mapping(&self.session, screen));
         let window = hud.window;
         let on_window = render_input_hud(&hud.state, now, hud.overlay.size(), |x, y| {
             window.to_window(x, y).map(|(x, y)| FramePoint { x, y })
@@ -1427,7 +1400,7 @@ impl App {
             render_input_hud(&hud.state, now, video.frame(), |x, y| video.to_frame(x, y))
         };
         let visible = hud.visible;
-        self.controller.update_input_hud(visible.then_some(in_video));
+        self.session.update_input_hud(visible.then_some(in_video));
     }
 
     fn open_canvas(&mut self, frame: Frame) {
@@ -1448,7 +1421,7 @@ impl App {
             }
             Err(error) => {
                 self.warn(&format!("cannot show canvas: {error}"));
-                let _ = self.controller.handle(Request::ToggleFreeze);
+                let _ = self.session.handle(Request::ToggleFreeze);
             }
         }
     }
@@ -1467,7 +1440,7 @@ impl App {
 
     fn flush_canvas_marks(&mut self) {
         if let Some(marks) = self.canvas.as_mut().and_then(Canvas::take_recording_update) {
-            self.controller.update_marks(marks);
+            self.session.update_marks(marks);
         }
     }
 
@@ -1622,7 +1595,7 @@ impl App {
             }
             PickerStep::Confirmed(capture) => {
                 drop(overlay);
-                match self.controller.save_screenshot(capture) {
+                match self.session.save_screenshot(capture) {
                     Ok(()) => log("screenshot saved"),
                     Err(refusal) => self.warn(&format!("screenshot not saved: {refusal}")),
                 }

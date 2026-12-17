@@ -6,9 +6,9 @@ use recorder_interaction::{
     render_marks,
 };
 
-use crate::backend::Frame;
 use crate::config::Config;
 use crate::pixels::{blend_over, canvas_window_damage, compose_canvas_region_with, to_frame};
+use crate::session::Frame;
 use crate::toolbar::close_drawing_tooltip;
 
 /// Colours on keys 1–6.

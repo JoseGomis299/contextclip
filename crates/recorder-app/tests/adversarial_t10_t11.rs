@@ -1,39 +1,83 @@
+use std::cell::RefCell;
+use std::path::Path;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use recorder_app::backend::{BackendError, Frame, RecorderBackend};
 use recorder_app::config::{Action, Config, ConfigError};
-use recorder_app::controller::{Controller, Outcome, Phase, Request};
 use recorder_app::input_hud::{
     CLICK_LIFETIME, InputHudState, KEY_LIFETIME, KeyToken, MouseButton, format_key_token, render_input_hud,
 };
-use recorder_app::sources::ScreenRect;
+use recorder_app::session::{
+    Frame, Media, MediaSession, Outcome, Phase, RecordingSession, Request, StartRequest, Started, StartedPackage,
+    TranscriptOutcome, Transcriber,
+};
+use recorder_app::sources::{ScreenRect, Source, SourceKind};
 use recorder_app::toolbar::{
     DOCK_SNAP_PX, DockEdge, Orientation, ToolbarItem, ToolbarSnapshot, ToolbarState, render_toolbar, toolbar_size,
 };
-use recorder_interaction::{ComposedFrame, FramePoint, RegionCapture, RgbaLayer, Size};
+use recorder_interaction::{ComposedFrame, FramePoint, RgbaLayer, Size};
+use recorder_library::{AudioSource, Finalization, Library};
 
 #[derive(Default)]
-struct SpyBackend {
-    overlays: Vec<Option<Arc<RgbaLayer>>>,
+struct SpyMedia {
+    overlays: Rc<RefCell<Vec<Option<Arc<RgbaLayer>>>>>,
 }
 
-impl RecorderBackend for SpyBackend {
-    fn start(&mut self) -> Result<(), BackendError> { Ok(()) }
-    fn stop(&mut self) -> Result<(), BackendError> { Ok(()) }
-    fn pause(&mut self) -> Result<(), BackendError> { Ok(()) }
-    fn resume(&mut self) -> Result<(), BackendError> { Ok(()) }
-    fn screenshot(&mut self, _: RegionCapture<Vec<u8>>) -> Result<(), BackendError> { Ok(()) }
-    fn freeze(&mut self) -> Result<(), BackendError> { Ok(()) }
-    fn unfreeze(&mut self) -> Result<(), BackendError> { Ok(()) }
-    fn set_overlay(&mut self, overlay: Option<Arc<RgbaLayer>>) { self.overlays.push(overlay); }
-    fn latest_composed_frame(&mut self) -> Option<Frame> {
+struct SpyMediaSession {
+    overlays: Rc<RefCell<Vec<Option<Arc<RgbaLayer>>>>>,
+}
+
+impl Media for SpyMedia {
+    type Session = SpyMediaSession;
+
+    fn start(
+        &mut self,
+        _request: StartRequest<'_>,
+        create: &mut dyn FnMut(&[AudioSource]) -> Result<StartedPackage, String>,
+    ) -> Result<Started<Self::Session>, String> {
+        let _ = create(&[])?;
+        Ok(Started { session: SpyMediaSession { overlays: Rc::clone(&self.overlays) }, notices: Vec::new() })
+    }
+
+    fn encode_png(&self, _width: u32, _height: u32, _bgra: &[u8]) -> Result<Vec<u8>, String> {
+        Ok(Vec::new())
+    }
+}
+
+impl MediaSession for SpyMediaSession {
+    fn pause(&mut self) -> Result<(), String> { Ok(()) }
+    fn resume(&mut self) -> Result<(), String> { Ok(()) }
+    fn freeze(&mut self) -> Result<(), String> { Ok(()) }
+    fn unfreeze(&mut self) {}
+    fn set_overlay(&mut self, overlay: Option<Arc<RgbaLayer>>) {
+        self.overlays.borrow_mut().push(overlay);
+    }
+    fn latest_frame(&mut self) -> Option<Frame> {
         Some(ComposedFrame {
             id: 1,
             media_time: Duration::from_secs(1),
             size: Size::new(4, 4).unwrap(),
             image: vec![0; 4 * 4 * 4],
         })
+    }
+    fn frame_size(&self) -> Size {
+        Size::new(4, 4).unwrap()
+    }
+    fn stop(self) -> Result<Finalization, String> {
+        Ok(Finalization {
+            duration: Duration::from_secs(1),
+            frames_written: 1,
+            frames_dropped: 0,
+            encoder: "fake".into(),
+        })
+    }
+}
+
+struct NoopTranscriber;
+impl Transcriber for NoopTranscriber {
+    fn transcribe(&self, _narration: &Path) -> TranscriptOutcome {
+        TranscriptOutcome::Unavailable("none".into())
     }
 }
 
@@ -172,39 +216,55 @@ fn toolbar_handles_tiny_work_areas_and_all_render_states() {
 
 #[test]
 fn controller_input_overlay_interactions_with_freeze_trail_pause_and_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = Library::open(dir.path()).unwrap();
     let size = Size::new(4, 4).unwrap();
     let solid = |rgba: [u8; 4]| {
         RgbaLayer::from_pixels(size, rgba.into_iter().cycle().take(4 * 4 * 4).collect()).unwrap()
     };
-    let mut ctrl = Controller::new(SpyBackend::default(), size);
+    let overlays = Rc::new(RefCell::new(Vec::new()));
+    let mut session = RecordingSession::new(
+        library,
+        SpyMedia { overlays: Rc::clone(&overlays) },
+        Arc::new(NoopTranscriber),
+    )
+    .with_screen(size);
+    session
+        .select_source(Source {
+            handle: 1,
+            name: "Display 1".into(),
+            kind: SourceKind::Monitor { primary: true },
+            bounds: ScreenRect { x: 0, y: 0, width: 4, height: 4 },
+        })
+        .unwrap();
 
-    assert!(matches!(ctrl.handle(Request::ToggleInputOverlay), Ok(Outcome::InputOverlayOff)));
-    ctrl.handle(Request::ToggleRecording).unwrap();
-    assert!(!ctrl.state().input_overlay);
+    assert!(matches!(session.handle(Request::ToggleInputOverlay), Ok(Outcome::InputOverlayOff)));
+    session.handle(Request::ToggleRecording).unwrap();
+    assert!(!session.state().input_overlay);
 
-    ctrl.handle(Request::ToggleInputOverlay).unwrap();
-    ctrl.handle(Request::ToggleTrail).unwrap();
-    ctrl.handle(Request::ToggleFreeze).unwrap();
-    ctrl.update_trail(Some(solid([10, 0, 0, 255])));
-    ctrl.update_input_hud(Some(solid([0, 200, 0, 128])));
-    ctrl.update_marks(Some(solid([0, 0, 10, 128])));
+    session.handle(Request::ToggleInputOverlay).unwrap();
+    session.handle(Request::ToggleTrail).unwrap();
+    session.handle(Request::ToggleFreeze).unwrap();
+    session.update_trail(Some(solid([10, 0, 0, 255])));
+    session.update_input_hud(Some(solid([0, 200, 0, 128])));
+    session.update_marks(Some(solid([0, 0, 10, 128])));
 
-    ctrl.handle(Request::ToggleInputOverlay).unwrap();
-    let after_off = ctrl.backend().overlays.last().unwrap().as_ref().unwrap().pixel(0, 0).unwrap();
+    session.handle(Request::ToggleInputOverlay).unwrap();
+    let after_off = overlays.borrow().last().unwrap().as_ref().unwrap().pixel(0, 0).unwrap();
     assert_eq!(after_off[1], 0);
     assert!(after_off[0] > 0 && after_off[2] > 0);
 
-    ctrl.handle(Request::ToggleInputOverlay).unwrap();
-    ctrl.update_input_hud(Some(solid([0, 200, 0, 255])));
-    ctrl.handle(Request::TogglePause).unwrap();
-    assert_eq!(ctrl.backend().overlays.last().unwrap().as_ref().unwrap().pixel(0, 0).unwrap()[1], 0);
+    session.handle(Request::ToggleInputOverlay).unwrap();
+    session.update_input_hud(Some(solid([0, 200, 0, 255])));
+    session.handle(Request::TogglePause).unwrap();
+    assert_eq!(overlays.borrow().last().unwrap().as_ref().unwrap().pixel(0, 0).unwrap()[1], 0);
 
-    ctrl.handle(Request::TogglePause).unwrap();
-    ctrl.update_input_hud(Some(solid([0, 200, 0, 255])));
-    ctrl.handle(Request::ToggleRecording).unwrap();
-    ctrl.handle(Request::ToggleRecording).unwrap();
-    ctrl.update_trail(Some(solid([10, 0, 0, 255])));
-    assert_eq!(ctrl.backend().overlays.last().unwrap().as_ref().unwrap().pixel(0, 0).unwrap(), [10, 0, 0, 255]);
+    session.handle(Request::TogglePause).unwrap();
+    session.update_input_hud(Some(solid([0, 200, 0, 255])));
+    session.handle(Request::ToggleRecording).unwrap();
+    session.handle(Request::ToggleRecording).unwrap();
+    session.update_trail(Some(solid([10, 0, 0, 255])));
+    assert_eq!(overlays.borrow().last().unwrap().as_ref().unwrap().pixel(0, 0).unwrap(), [10, 0, 0, 255]);
 }
 
 #[test]

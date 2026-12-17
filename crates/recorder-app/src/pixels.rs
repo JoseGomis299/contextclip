@@ -3,8 +3,8 @@
 
 use recorder_interaction::{PixelRect, RgbaLayer, Size};
 
-use crate::backend::Frame;
 use crate::mapping::SourceMapping;
+use crate::session::Frame;
 
 /// Whether an overlay window of `window_size` placed by `window` shows exactly
 /// the video layer of `video`: same bounds and a one-to-one frame. Then a

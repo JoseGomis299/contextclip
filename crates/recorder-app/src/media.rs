@@ -1,4 +1,4 @@
-//! Windows media for [`crate::session::LibraryBackend`]: Windows.Graphics.
+//! Windows media for [`crate::session::RecordingSession`]: Windows.Graphics.
 //! Capture video (`recorder_capture`) and WASAPI audio (`recorder_audio`)
 //! on one timeline (see `crate::audio_mix` for how the clocks are kept
 //! equal).
@@ -24,8 +24,7 @@ use windows::Graphics::Imaging::{BitmapAlphaMode, BitmapEncoder, BitmapPixelForm
 use windows::Storage::Streams::{DataReader, InMemoryRandomAccessStream};
 
 use crate::audio_mix::{StereoConverter, TRACK_FORMAT, aligned_clock};
-use crate::backend::Frame;
-use crate::session::{Media, MediaSession, StartRequest, Started, StartedPackage, video_loopback_wav};
+use crate::session::{Frame, Media, MediaSession, StartRequest, Started, StartedPackage, video_loopback_wav};
 use crate::sources::{SourceKind, library_source, plan_after_audio_error};
 use crate::transcription::LiveAudioTap;
 

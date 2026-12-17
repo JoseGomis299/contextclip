@@ -7,7 +7,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{CreateIcon, DestroyIcon, HICON};
 
-use crate::controller::Phase;
+use crate::session::Phase;
 
 use super::{WM_TRAY, instance};
 

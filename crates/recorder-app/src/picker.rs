@@ -6,7 +6,7 @@
 
 use recorder_interaction::{PixelRect, PreviewPoint, PreviewRect, RegionCapture, RegionPicker};
 
-use crate::backend::Frame;
+use crate::session::Frame;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PickerEvent {

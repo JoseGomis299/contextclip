@@ -1,23 +1,29 @@
 //! Platform-free tests for capture setup persistence, source re-validation,
 //! and one-shot remote start / after-stop restoration (S14(8), S14(12)).
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use recorder_app::backend::{BackendError, Frame, RecorderBackend};
 use recorder_app::config::VideoSettings;
 use recorder_app::control::{Decision, RecordingMode};
-use recorder_app::controller::{Controller, Phase, Request};
 use recorder_app::remote_setup::{
-    AfterStop, ConfirmedStart, SavedAudioMode, SavedSetup, SavedTarget, SetupAnswer, SetupChecks,
-    SetupOptions, SetupStore, VideoQuality, initial_setup, mode_source, run_setup, same_target, start_confirmed,
-    time_left,
+    ConfirmedStart, SavedAudioMode, SavedSetup, SavedTarget, SetupAnswer, SetupChecks, SetupOptions, SetupStore,
+    VideoQuality, initial_setup, mode_source, run_setup, same_target, time_left,
 };
-use recorder_app::sources::{AudioOnlyMode, AudioSettings, ScreenRect, Source, SourceKind};
-use recorder_interaction::{RegionCapture, RgbaLayer, Size};
+use recorder_app::session::{
+    Frame, Media, MediaSession, Phase, RecordingSession, Request, StartRequest, Started, StartedPackage,
+    TranscriptOutcome, Transcriber,
+};
+use recorder_app::sources::{AudioOnlyMode, AudioSettings, ScreenRect, Source, SourceKind, audio_plan};
+use recorder_app::transcription::LivePreview;
+use recorder_audio::CaptureSource;
+use recorder_interaction::{RgbaLayer, Size};
+use recorder_library::{AudioSource, Finalization, Library, Transcript, TranscriptSegment};
+use recorder_transcribe::{LiveUpdate, WhisperEngine};
 
 fn monitor(handle: isize, name: &str, primary: bool, width: u32) -> Source {
     Source {
@@ -43,102 +49,113 @@ fn all_sources(desktop: Vec<Source>) -> Vec<Source> {
     sources
 }
 
-struct FakeBackend {
-    selected: Option<Source>,
-    audio: AudioSettings,
-    audio_at_start: Option<AudioSettings>,
-    live_at_start: Option<bool>,
-    /// The one-shot save-transcript flag, as `LibraryBackend` keeps it.
-    transcript_once: bool,
-    transcript_at_start: Option<bool>,
-    fail_select: bool,
-    fail_start: bool,
-    calls: Vec<String>,
+#[derive(Default, Clone)]
+struct SpyMediaState {
+    fail_start: Rc<Cell<bool>>,
+    audio_at_start: Rc<RefCell<Vec<Vec<CaptureSource>>>>,
+    video_at_start: Rc<RefCell<Vec<VideoSettings>>>,
 }
 
-impl FakeBackend {
-    fn new(selected: Option<Source>, audio: AudioSettings) -> Self {
-        Self {
-            selected,
-            audio,
-            audio_at_start: None,
-            live_at_start: None,
-            transcript_once: true,
-            transcript_at_start: None,
-            fail_select: false,
-            fail_start: false,
-            calls: Vec::new(),
+struct FakeMedia {
+    spy: SpyMediaState,
+}
+
+struct FakeMediaSession;
+
+impl Media for FakeMedia {
+    type Session = FakeMediaSession;
+
+    fn start(
+        &mut self,
+        request: StartRequest<'_>,
+        create: &mut dyn FnMut(&[AudioSource]) -> Result<StartedPackage, String>,
+    ) -> Result<Started<Self::Session>, String> {
+        self.spy.audio_at_start.borrow_mut().push(request.audio.clone());
+        self.spy.video_at_start.borrow_mut().push(request.video);
+        if self.spy.fail_start.get() {
+            return Err("capture failed".into());
         }
+        let started = create(&[AudioSource::Microphone])?;
+        let _ = std::fs::write(started.package.narration(), b"wav");
+        Ok(Started { session: FakeMediaSession, notices: Vec::new() })
+    }
+
+    fn encode_png(&self, _width: u32, _height: u32, _bgra: &[u8]) -> Result<Vec<u8>, String> {
+        Ok(Vec::new())
     }
 }
 
-impl RecorderBackend for FakeBackend {
-    fn start(&mut self) -> Result<(), BackendError> {
-        self.calls.push("start".into());
-        self.audio_at_start = Some(self.audio);
-        self.transcript_at_start = Some(std::mem::replace(&mut self.transcript_once, true));
-        if self.fail_start {
-            return Err(BackendError("capture failed".into()));
-        }
-        Ok(())
-    }
-    fn stop(&mut self) -> Result<(), BackendError> {
-        self.calls.push("stop".into());
-        Ok(())
-    }
-    fn pause(&mut self) -> Result<(), BackendError> {
-        Ok(())
-    }
-    fn resume(&mut self) -> Result<(), BackendError> {
-        Ok(())
-    }
-    fn screenshot(&mut self, _capture: RegionCapture<Vec<u8>>) -> Result<(), BackendError> {
-        Ok(())
-    }
-    fn freeze(&mut self) -> Result<(), BackendError> {
-        Ok(())
-    }
-    fn unfreeze(&mut self) -> Result<(), BackendError> {
-        Ok(())
-    }
+impl MediaSession for FakeMediaSession {
+    fn pause(&mut self) -> Result<(), String> { Ok(()) }
+    fn resume(&mut self) -> Result<(), String> { Ok(()) }
+    fn freeze(&mut self) -> Result<(), String> { Ok(()) }
+    fn unfreeze(&mut self) {}
     fn set_overlay(&mut self, _overlay: Option<Arc<RgbaLayer>>) {}
-    fn latest_composed_frame(&mut self) -> Option<Frame> {
-        None
+    fn latest_frame(&mut self) -> Option<Frame> { None }
+    fn frame_size(&self) -> Size { Size::new(1920, 1080).unwrap() }
+    fn stop(self) -> Result<Finalization, String> {
+        Ok(Finalization {
+            duration: Duration::from_secs(1),
+            frames_written: 1,
+            frames_dropped: 0,
+            encoder: "fake".into(),
+        })
     }
-    fn select_source(&mut self, source: Source) -> Result<(), BackendError> {
-        self.calls.push(format!("select:{}", source.name));
-        if self.fail_select {
-            return Err(BackendError("cannot select source".into()));
-        }
-        self.selected = Some(source);
-        self.live_at_start = None;
-        self.transcript_once = true;
-        Ok(())
+}
+
+struct FakeLive;
+impl LivePreview for FakeLive {
+    fn try_push(&self, _samples: &[f32], _sample_rate: u32, _channels: u16, _start: Duration) -> bool { true }
+    fn mark_discontinuity(&self) {}
+    fn cancel(&self) {}
+    fn try_update(&self) -> Option<LiveUpdate> { None }
+}
+
+#[derive(Default)]
+struct SpyTranscriber {
+    live_started: Mutex<usize>,
+    final_started: Mutex<usize>,
+}
+
+impl Transcriber for SpyTranscriber {
+    fn transcribe(&self, _narration: &Path) -> TranscriptOutcome {
+        *self.final_started.lock().unwrap() += 1;
+        TranscriptOutcome::Completed(Transcript {
+            language: None,
+            segments: vec![TranscriptSegment { start_ms: 0, end_ms: 100, text: "hi".into(), source: AudioSource::Microphone }],
+        })
     }
-    fn set_transcript_once(&mut self, save: bool) {
-        self.calls.push(format!("transcript:save={save}"));
-        self.transcript_once = save;
+
+    fn start_live(&self, _source: AudioSource, _engine: Option<Arc<WhisperEngine>>) -> Result<Box<dyn LivePreview>, String> {
+        *self.live_started.lock().unwrap() += 1;
+        Ok(Box::new(FakeLive))
     }
-    fn select_source_for_setup(&mut self, source: Source, live: bool) -> Result<(), BackendError> {
-        self.calls.push(format!("select_setup:{}:live={live}", source.name));
-        if self.fail_select {
-            return Err(BackendError("cannot select source".into()));
-        }
-        self.selected = Some(source);
-        self.live_at_start = Some(live);
-        self.transcript_once = true;
-        Ok(())
+}
+
+struct SessionRig {
+    _dir: tempfile::TempDir,
+    library: Library,
+    spy: SpyMediaState,
+    transcriber: Arc<SpyTranscriber>,
+    session: RecordingSession<FakeMedia>,
+}
+
+fn rig(selected: Option<Source>, audio: AudioSettings) -> SessionRig {
+    let dir = tempfile::tempdir().unwrap();
+    let library = Library::open(dir.path()).unwrap();
+    let spy = SpyMediaState::default();
+    let transcriber = Arc::new(SpyTranscriber::default());
+    let mut session = RecordingSession::new(
+        library.clone(),
+        FakeMedia { spy: spy.clone() },
+        Arc::clone(&transcriber) as _,
+    )
+    .with_screen(Size::new(1920, 1080).unwrap());
+    session.set_audio_settings(audio);
+    if let Some(source) = selected {
+        session.select_source(source).unwrap();
     }
-    fn selected_source(&self) -> Option<&Source> {
-        self.selected.as_ref()
-    }
-    fn set_audio_settings(&mut self, settings: AudioSettings) {
-        self.audio = settings;
-        self.calls.push(format!(
-            "audio:mic={},app={},sys={}",
-            settings.microphone, settings.application, settings.system
-        ));
-    }
+    SessionRig { _dir: dir, library, spy, transcriber, session }
 }
 
 #[test]
@@ -290,55 +307,61 @@ fn run_setup_carries_save_transcript_for_audio_only_and_remembers_it() {
 }
 
 #[test]
-fn start_confirmed_passes_save_transcript_once_and_plain_confirmation_keeps_saving() {
+fn start_plan_passes_save_transcript_once_and_plain_confirmation_keeps_saving() {
     let m1 = monitor(1, "Display 1", true, 1920);
     let configured = AudioSettings::default();
-    let mut controller = Controller::new(FakeBackend::new(Some(m1.clone()), configured), Size::new(1920, 1080).unwrap());
-    let mut after_stop = AfterStop::default();
+    let mut r = rig(Some(m1), configured);
     let mut warnings = Vec::new();
 
     let audio_only = Source::audio_only(AudioOnlyMode::Microphone);
-    let decision = start_confirmed(
-        &mut controller,
-        ConfirmedStart { source: Some(audio_only.clone()), setup: None, live_transcription: true, save_transcript: false },
-        "voice note",
-        configured,
-        &mut after_stop,
-        &mut |w| warnings.push(w),
-    );
+    let plan = ConfirmedStart {
+        source: Some(audio_only.clone()),
+        setup: None,
+        live_transcription: true,
+        save_transcript: false,
+    }
+    .into_start_plan(VideoSettings::default());
+    let decision = r.session.start_remote(plan, "voice note", &mut |w| warnings.push(w));
     assert_eq!(decision, Decision::Approved);
     assert!(warnings.is_empty(), "{warnings:?}");
-    assert_eq!(controller.backend().transcript_at_start, Some(false));
-    assert_eq!(controller.backend().live_at_start, Some(true), "live captions stay a separate option");
-    assert_eq!(
-        controller.backend().calls,
-        [format!("select_setup:{}:live=true", audio_only.name), "transcript:save=false".into(), "start".into()],
-    );
-    controller.handle(Request::ToggleRecording).unwrap();
-    after_stop.restore(&mut controller);
+    assert_eq!(*r.transcriber.live_started.lock().unwrap(), 1, "live captions stay a separate option");
+    r.session.handle(Request::ToggleRecording).unwrap();
+    r.session.wait_for_transcriptions();
+    let first_id = r.library.latest().unwrap().unwrap().id;
+    assert_eq!(r.library.transcript(first_id).unwrap(), None);
+    assert_eq!(*r.transcriber.final_started.lock().unwrap(), 0);
 
     // A plain confirmation (no capture setup) keeps saving transcripts.
     let plain = ConfirmedStart::from_confirmation(None);
     assert!(plain.save_transcript && !plain.live_transcription && plain.setup.is_none());
     assert_eq!(
-        start_confirmed(&mut controller, plain, "demo", configured, &mut after_stop, &mut |w| warnings.push(w)),
+        r.session.start_remote(plain.into_start_plan(VideoSettings::default()), "demo", &mut |w| warnings.push(w)),
         Decision::Approved,
     );
-    assert_eq!(controller.backend().transcript_at_start, Some(true));
-    controller.handle(Request::ToggleRecording).unwrap();
+    r.session.handle(Request::ToggleRecording).unwrap();
+    r.session.wait_for_transcriptions();
+    let second_id = r.library.latest().unwrap().unwrap().id;
+    assert_ne!(second_id, first_id);
+    assert!(r.library.transcript(second_id).unwrap().is_some());
+    assert_eq!(*r.transcriber.final_started.lock().unwrap(), 1);
 
-    // A refused start never leaves the opt-out armed for a later hotkey start.
-    controller.backend_mut().fail_start = true;
-    let refused = start_confirmed(
-        &mut controller,
-        ConfirmedStart { source: Some(audio_only), setup: None, live_transcription: false, save_transcript: false },
-        "voice note",
-        configured,
-        &mut after_stop,
-        &mut |w| warnings.push(w),
-    );
+    // A refused StartPlan never leaves the opt-out armed for a later hotkey start.
+    r.spy.fail_start.set(true);
+    let refused_plan = ConfirmedStart {
+        source: Some(audio_only),
+        setup: None,
+        live_transcription: false,
+        save_transcript: false,
+    }
+    .into_start_plan(VideoSettings::default());
+    let refused = r.session.start_remote(refused_plan, "voice note", &mut |w| warnings.push(w));
     assert!(matches!(refused, Decision::Failed(_)), "{refused:?}");
-    assert!(controller.backend().transcript_once, "the next start saves a transcript again");
+
+    r.spy.fail_start.set(false);
+    r.session.handle(Request::ToggleRecording).unwrap();
+    r.session.handle(Request::ToggleRecording).unwrap();
+    r.session.wait_for_transcriptions();
+    assert_eq!(*r.transcriber.final_started.lock().unwrap(), 2, "the next start saves a transcript again");
 }
 
 #[test]
@@ -826,164 +849,123 @@ fn run_setup_logs_save_failure_and_still_returns_confirmed_start() {
 }
 
 #[test]
-fn start_confirmed_applies_oneshot_settings_and_restores_after_stop() {
+fn start_plan_applies_oneshot_settings_and_restores_after_stop() {
     let m1 = monitor(1, "Display 1", true, 1920);
     let w1 = window(7, "Firefox", 4242);
     let configured = AudioSettings { microphone: true, application: true, system: false };
     let oneshot = AudioSettings { microphone: false, application: true, system: false };
+    let configured_video = VideoSettings { max_width: None, max_height: None, bitrate_kbps: Some(4_000) };
 
-    let mut controller = Controller::new(FakeBackend::new(Some(m1.clone()), configured), Size::new(1920, 1080).unwrap());
-    let mut after_stop = AfterStop::default();
+    let mut r = rig(Some(m1.clone()), configured);
     let mut warnings = Vec::new();
+    let plan = ConfirmedStart {
+        source: Some(w1.clone()),
+        setup: Some(SetupOptions { audio: oneshot, camera: true, quality: VideoQuality::P720 }),
+        live_transcription: true,
+        save_transcript: true,
+    }
+    .into_start_plan(configured_video);
 
-    let decision = start_confirmed(
-        &mut controller,
-        ConfirmedStart {
-            source: Some(w1.clone()),
-            setup: Some(SetupOptions { audio: oneshot, camera: true, quality: VideoQuality::Original }),
-            live_transcription: true,
-            save_transcript: true,
-        },
-        "record demo",
-        configured,
-        &mut after_stop,
-        &mut |w| warnings.push(w),
-    );
+    let decision = r.session.start_remote(plan, "record demo", &mut |w| warnings.push(w));
 
     assert_eq!(decision, Decision::Approved);
     assert!(warnings.is_empty());
-    assert_eq!(controller.state().phase, Phase::Recording);
-    assert!(controller.state().camera);
-    assert_eq!(controller.backend().selected_source(), Some(&w1));
-    assert_eq!(controller.backend().audio_at_start, Some(oneshot));
-    assert_eq!(controller.backend().audio, configured, "configured audio restored immediately after start");
-    assert_eq!(controller.backend().live_at_start, Some(true));
-    assert_eq!(after_stop, AfterStop { source: Some(m1.clone()), camera: Some(false) });
+    assert_eq!(r.session.state().phase, Phase::Recording);
+    assert!(r.session.state().camera);
+    assert_eq!(r.session.selected_source(), Some(&w1));
+    assert_eq!(*r.spy.audio_at_start.borrow(), [audio_plan(&w1, &oneshot)]);
+    assert_eq!(
+        *r.spy.video_at_start.borrow(),
+        [VideoSettings { max_width: Some(1280), max_height: Some(720), bitrate_kbps: Some(4_000) }],
+    );
+    assert_eq!(*r.transcriber.live_started.lock().unwrap(), 1);
 
-    controller.handle(Request::ToggleRecording).unwrap();
-    assert_eq!(controller.state().phase, Phase::Idle);
-    after_stop.restore(&mut controller);
-    assert_eq!(controller.backend().selected_source(), Some(&m1));
-    assert!(!controller.state().camera);
-    assert_eq!(after_stop, AfterStop::default());
+    r.session.handle(Request::ToggleRecording).unwrap();
+    assert_eq!(r.session.state().phase, Phase::Idle);
+    assert_eq!(r.session.selected_source(), Some(&m1), "prior source restored automatically on stop");
+    assert!(!r.session.state().camera, "prior camera state restored automatically on stop");
+
+    // Next hotkey start uses configured audio & video defaults with m1.
+    r.session.handle(Request::ToggleRecording).unwrap();
+    assert_eq!(r.spy.audio_at_start.borrow().last().unwrap(), &audio_plan(&m1, &configured));
+    assert_eq!(r.spy.video_at_start.borrow().last().unwrap(), &VideoSettings::default());
+    r.session.handle(Request::ToggleRecording).unwrap();
 }
 
 #[test]
-fn start_confirmed_restores_prior_source_and_audio_on_failure_and_warns() {
+fn start_plan_leaves_prior_source_and_audio_untouched_on_failure_and_warns() {
     let m1 = monitor(1, "Display 1", true, 1920);
     let w1 = window(7, "Firefox", 4242);
     let configured = AudioSettings { microphone: true, application: true, system: false };
     let oneshot = AudioSettings { microphone: false, application: false, system: true };
 
-    let mut backend = FakeBackend::new(Some(m1.clone()), configured);
-    backend.fail_start = true;
-    let mut controller = Controller::new(backend, Size::new(1920, 1080).unwrap());
-    let mut after_stop = AfterStop::default();
+    let mut r = rig(Some(m1.clone()), configured);
+    r.spy.fail_start.set(true);
     let mut warnings = Vec::new();
+    let plan = ConfirmedStart {
+        source: Some(w1),
+        setup: Some(SetupOptions { audio: oneshot, camera: true, quality: VideoQuality::Original }),
+        live_transcription: true,
+        save_transcript: true,
+    }
+    .into_start_plan(VideoSettings::default());
 
-    let decision = start_confirmed(
-        &mut controller,
-        ConfirmedStart {
-            source: Some(w1.clone()),
-            setup: Some(SetupOptions { audio: oneshot, camera: true, quality: VideoQuality::Original }),
-            live_transcription: true,
-            save_transcript: true,
-        },
-        "record demo",
-        configured,
-        &mut after_stop,
-        &mut |w| warnings.push(w),
-    );
+    let decision = r.session.start_remote(plan, "record demo", &mut |w| warnings.push(w));
 
     assert!(matches!(decision, Decision::Failed(ref msg) if msg.contains("capture failed")), "{decision:?}");
     assert_eq!(warnings.len(), 1);
-    assert_eq!(controller.state().phase, Phase::Idle);
-    assert!(!controller.state().camera);
-    assert_eq!(controller.backend().selected_source(), Some(&m1));
-    assert_eq!(controller.backend().audio, configured);
-    assert_eq!(after_stop, AfterStop::default());
+    assert_eq!(r.session.state().phase, Phase::Idle);
+    assert!(!r.session.state().camera);
+    assert_eq!(r.session.selected_source(), Some(&m1));
 
-    // Selection failure before start also warns and leaves state untouched.
-    let mut backend2 = FakeBackend::new(Some(m1.clone()), configured);
-    backend2.fail_select = true;
-    let mut controller2 = Controller::new(backend2, Size::new(1920, 1080).unwrap());
-    let mut warnings2 = Vec::new();
-    let decision2 = start_confirmed(
-        &mut controller2,
-        ConfirmedStart {
-            source: Some(w1),
-            setup: Some(SetupOptions { audio: oneshot, camera: true, quality: VideoQuality::Original }),
-            live_transcription: false,
-            save_transcript: true,
-        },
-        "record demo",
-        configured,
-        &mut after_stop,
-        &mut |w| warnings2.push(w),
-    );
-    assert_eq!(decision2, Decision::Failed("cannot select source".into()));
-    assert_eq!(warnings2.len(), 1);
-    assert_eq!(controller2.backend().selected_source(), Some(&m1));
-    assert_eq!(controller2.backend().audio, configured);
+    // Configured audio and source remain intact for a subsequent start.
+    r.spy.fail_start.set(false);
+    r.session.handle(Request::ToggleRecording).unwrap();
+    assert_eq!(*r.spy.audio_at_start.borrow().last().unwrap(), audio_plan(&m1, &configured));
 }
 
 #[test]
-fn start_confirmed_warns_on_camera_refusal_and_respects_keep_current_source() {
+fn start_plan_warns_on_camera_refusal_and_restores_prior_camera_after_stop() {
     let m1 = monitor(1, "Display 1", true, 1920);
     let m2 = monitor(2, "Display 2", false, 2560);
     let configured = AudioSettings::default();
 
     // Audio-only recording refuses camera toggle and emits a warning.
-    let mut controller = Controller::new(FakeBackend::new(Some(m1.clone()), configured), Size::new(1920, 1080).unwrap());
-    let mut after_stop = AfterStop::default();
+    let mut r = rig(Some(m1.clone()), configured);
     let mut warnings = Vec::new();
-    let decision = start_confirmed(
-        &mut controller,
-        ConfirmedStart {
-            source: Some(Source::audio_only(AudioOnlyMode::Microphone)),
-            setup: Some(SetupOptions { audio: configured, camera: true, quality: VideoQuality::Original }),
-            live_transcription: false,
-            save_transcript: true,
-        },
-        "audio note",
-        configured,
-        &mut after_stop,
-        &mut |w| warnings.push(w),
-    );
+    let audio_plan = ConfirmedStart {
+        source: Some(Source::audio_only(AudioOnlyMode::Microphone)),
+        setup: Some(SetupOptions { audio: configured, camera: true, quality: VideoQuality::Original }),
+        live_transcription: false,
+        save_transcript: true,
+    }
+    .into_start_plan(VideoSettings::default());
+    let decision = r.session.start_remote(audio_plan, "audio note", &mut |w| warnings.push(w));
     assert_eq!(decision, Decision::Approved);
     assert_eq!(warnings.len(), 1);
     assert!(warnings[0].contains("Camera overlay not changed"), "{warnings:?}");
-    assert!(!controller.state().camera);
-    controller.handle(Request::ToggleRecording).unwrap();
-    after_stop.restore(&mut controller);
-    assert_eq!(controller.backend().selected_source(), Some(&m1));
+    assert!(!r.session.state().camera);
+    r.session.handle(Request::ToggleRecording).unwrap();
+    assert_eq!(r.session.selected_source(), Some(&m1));
 
-    // When camera was initially ON and remote setup turns it OFF, restore turns it back ON,
-    // while keep_current_source keeps the newly selected source.
-    controller.handle(Request::ToggleCamera).unwrap();
-    assert!(controller.state().camera);
+    // When camera was initially ON and remote setup turns it OFF, stop restores camera back ON.
+    r.session.handle(Request::ToggleCamera).unwrap();
+    assert!(r.session.state().camera);
     warnings.clear();
-    let decision = start_confirmed(
-        &mut controller,
-        ConfirmedStart {
-            source: Some(m2.clone()),
-            setup: Some(SetupOptions { audio: configured, camera: false, quality: VideoQuality::Original }),
-            live_transcription: false,
-            save_transcript: true,
-        },
-        "second demo",
-        configured,
-        &mut after_stop,
-        &mut |w| warnings.push(w),
-    );
+    let video_plan = ConfirmedStart {
+        source: Some(m2.clone()),
+        setup: Some(SetupOptions { audio: configured, camera: false, quality: VideoQuality::Original }),
+        live_transcription: false,
+        save_transcript: true,
+    }
+    .into_start_plan(VideoSettings::default());
+    let decision = r.session.start_remote(video_plan, "second demo", &mut |w| warnings.push(w));
     assert_eq!(decision, Decision::Approved);
     assert!(warnings.is_empty());
-    assert!(!controller.state().camera);
-    assert_eq!(controller.backend().selected_source(), Some(&m2));
+    assert!(!r.session.state().camera);
+    assert_eq!(r.session.selected_source(), Some(&m2));
 
-    after_stop.keep_current_source();
-    controller.handle(Request::ToggleRecording).unwrap();
-    after_stop.restore(&mut controller);
-    assert_eq!(controller.backend().selected_source(), Some(&m2), "kept current source");
-    assert!(controller.state().camera, "restored prior camera state");
+    r.session.handle(Request::ToggleRecording).unwrap();
+    assert_eq!(r.session.selected_source(), Some(&m1), "restored prior source");
+    assert!(r.session.state().camera, "restored prior camera state");
 }

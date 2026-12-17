@@ -8,12 +8,10 @@ use std::sync::Arc;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use recorder_app::controller::{Controller, Outcome, Request};
 use recorder_app::desktop;
 use recorder_app::media::{WindowsMedia, encode_png};
-use recorder_app::session::LibraryBackend;
+use recorder_app::session::{Outcome, RecordingSession, Request};
 use recorder_app::sources::{AudioSettings, SourceKind};
-use recorder_app::backend::RecorderBackend;
 use recorder_app::transcription::WhisperTranscriber;
 use recorder_interaction::{PixelRect, RegionCapture, Size};
 use recorder_library::Library;
@@ -40,10 +38,10 @@ fn the_primary_monitor_is_offered_as_a_source() {
 fn records_pauses_takes_a_screenshot_and_finalizes_into_the_library() {
     let dir = tempfile::tempdir().unwrap();
     let library = Library::open(dir.path()).unwrap();
-    let mut backend = LibraryBackend::new(library.clone(), WindowsMedia, Arc::new(WhisperTranscriber::from_env()));
-    backend.set_audio_settings(AudioSettings { microphone: true, application: false, system: false });
-    backend.select_source(desktop::primary_monitor().unwrap()).unwrap();
-    let mut app = Controller::new(backend, Size::new(1, 1).unwrap());
+    let mut app = RecordingSession::new(library.clone(), WindowsMedia, Arc::new(WhisperTranscriber::from_env()))
+        .with_screen(Size::new(1, 1).unwrap());
+    app.set_audio_settings(AudioSettings { microphone: true, application: false, system: false });
+    app.select_source(desktop::primary_monitor().unwrap()).unwrap();
 
     let started = Instant::now();
     assert!(matches!(app.handle(Request::ToggleRecording), Ok(Outcome::Started)));
@@ -60,9 +58,9 @@ fn records_pauses_takes_a_screenshot_and_finalizes_into_the_library() {
     sleep(Duration::from_millis(1_000));
     assert!(matches!(app.handle(Request::ToggleRecording), Ok(Outcome::Stopped)));
     let wall = started.elapsed();
-    let notices = app.backend_mut().take_notices();
-    app.backend_mut().wait_for_transcriptions();
-    let late_notices = app.backend_mut().take_notices();
+    let notices = app.take_notices();
+    app.wait_for_transcriptions();
+    let late_notices = app.take_notices();
     println!("notices: {notices:?} then {late_notices:?}; wall {wall:?}");
 
     let latest = library.latest().unwrap().expect("the recording is finalized");
@@ -99,9 +97,9 @@ fn records_audio_only_with_pause_and_no_video_file() {
 
     let dir = tempfile::tempdir().unwrap();
     let library = Library::open(dir.path()).unwrap();
-    let mut backend = LibraryBackend::new(library.clone(), WindowsMedia, Arc::new(WhisperTranscriber::from_env()));
-    backend.select_source(Source::audio_only(AudioOnlyMode::MicrophoneAndSystem)).unwrap();
-    let mut app = Controller::new(backend, Size::new(1, 1).unwrap());
+    let mut app = RecordingSession::new(library.clone(), WindowsMedia, Arc::new(WhisperTranscriber::from_env()))
+        .with_screen(Size::new(1, 1).unwrap());
+    app.select_source(Source::audio_only(AudioOnlyMode::MicrophoneAndSystem)).unwrap();
 
     let started = Instant::now();
     assert!(matches!(app.handle(Request::ToggleRecording), Ok(Outcome::Started)));
@@ -113,7 +111,7 @@ fn records_audio_only_with_pause_and_no_video_file() {
     sleep(Duration::from_millis(700));
     assert!(matches!(app.handle(Request::ToggleRecording), Ok(Outcome::Stopped)));
     let wall = started.elapsed();
-    app.backend_mut().wait_for_transcriptions();
+    app.wait_for_transcriptions();
 
     let latest = library.latest().unwrap().expect("audio-only recording finalized");
     let details = library.get(latest.id).unwrap();

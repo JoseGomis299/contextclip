@@ -7,7 +7,7 @@ fn main() {
 
     use recorder_app::control::PIPE_NAME;
     use recorder_app::media::WindowsMedia;
-    use recorder_app::session::{LibraryBackend, library_root_from_env};
+    use recorder_app::session::{RecordingSession, library_root_from_env};
     use recorder_app::transcription::WhisperTranscriber;
     use recorder_app::win;
     use recorder_app::win::control::{BindError, ControlPipe};
@@ -36,11 +36,11 @@ fn main() {
         }
     };
     win::log(&format!("library: {}", root.display()));
-    let mut backend = LibraryBackend::new(library, WindowsMedia, Arc::new(WhisperTranscriber::from_env()));
-    let processing = backend.subscribe_to_processing();
+    let mut session = RecordingSession::new(library, WindowsMedia, Arc::new(WhisperTranscriber::from_env()));
+    let processing = session.subscribe_to_processing();
     // Replaces whatever status a previous run left for Pi (see `recorder_app::status`).
-    backend.publish_idle_status();
-    if let Err(error) = win::run(Box::new(backend), control, processing) {
+    session.publish_idle_status();
+    if let Err(error) = win::run(session, control, processing) {
         win::log(&format!("shell failed: {error}"));
         std::process::exit(1);
     }

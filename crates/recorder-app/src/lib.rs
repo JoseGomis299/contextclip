@@ -4,12 +4,10 @@
 //! pixels) so they test without a desktop; `win` is thin Win32 glue.
 
 pub mod audio_mix;
-pub mod backend;
 pub mod camera;
 pub mod canvas;
 pub mod config;
 pub mod control;
-pub mod controller;
 #[cfg(windows)]
 pub mod desktop;
 pub mod hotkey;

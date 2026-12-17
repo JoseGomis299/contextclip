@@ -9,12 +9,11 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use recorder_app::backend::{BackendError, Frame, RecorderBackend};
 use recorder_app::config::{Config, VideoSettings};
 use recorder_app::control::{Decision, PruneResult};
 use recorder_app::session::{
-    LibraryBackend, library_root, Media, MediaSession, ProcessingStage, StartRequest, Started, StartedPackage,
-    TranscriptOutcome, Transcriber, TranscriptionStep,
+    Frame, Media, MediaSession, Outcome, ProcessingStage, RecordingSession, Refusal, Request, SessionError,
+    StartPlan, StartRequest, Started, StartedPackage, TranscriptOutcome, Transcriber, TranscriptionStep, library_root,
 };
 use recorder_app::sources::{AudioSettings, ScreenRect, Source, SourceKind};
 use recorder_app::transcription::{LiveAudioTap, LivePreview, WhisperTranscriber};
@@ -249,7 +248,7 @@ struct Rig {
     video_requests: Rc<RefCell<Vec<VideoSettings>>>,
     overlay_ptrs: Rc<RefCell<Vec<Option<usize>>>>,
     transcriber: Arc<FakeTranscriber>,
-    backend: LibraryBackend<FakeMedia>,
+    backend: RecordingSession<FakeMedia>,
     script_caption: Arc<Mutex<Option<String>>>,
 }
 
@@ -274,7 +273,7 @@ fn rig(script: Script, outcome: TranscriptOutcome) -> Rig {
         gate: Mutex::default(),
         caption: Arc::clone(&script_caption),
     });
-    let mut backend = LibraryBackend::new(library.clone(), media, transcriber.clone());
+    let mut backend = RecordingSession::new(library.clone(), media, transcriber.clone());
     backend.select_source(window()).unwrap();
     Rig { _dir: dir, library, calls, requests, video_requests, overlay_ptrs, transcriber, backend, script_caption }
 }
@@ -349,10 +348,10 @@ fn prune_refuses_active_capture_and_any_running_transcription_without_asking() {
     let (release, gate) = mpsc::channel();
     *rig.transcriber.gate.lock().unwrap() = Some(gate);
 
-    rig.backend.start().unwrap();
+    rig.backend.handle(Request::ToggleRecording).unwrap();
     assert_eq!(rig.backend.prune_recordings(days, deadline, not_asked), refused);
     assert_eq!(std::fs::read(old.video()).unwrap(), b"fake bytes");
-    rig.backend.stop().unwrap();
+    rig.backend.handle(Request::ToggleRecording).unwrap();
     assert_eq!(rig.backend.prune_recordings(days, deadline, not_asked), refused);
     assert_eq!(std::fs::read(old.video()).unwrap(), b"fake bytes");
     release.send(()).unwrap();
@@ -388,23 +387,31 @@ fn recorded_mic() -> Script {
 
 #[test]
 fn setup_preview_is_local_and_one_shot_while_both_modes_get_final_transcripts() {
-    // The Windows shell holds a boxed backend; exercise that forwarding too.
-    let Rig { _dir, library, transcriber, calls, backend, .. } =
+    let Rig { _dir, library, transcriber, calls, mut backend, .. } =
         rig(recorded_mic(), TranscriptOutcome::Completed(transcript()));
-    let mut backend: Box<dyn RecorderBackend> = Box::new(backend);
 
     for setup in [Some(true), None, Some(false)] {
         if let Some(enabled) = setup {
-            backend.select_source_for_setup(window(), enabled).unwrap();
+            assert!(matches!(
+                backend.start_with_plan(StartPlan {
+                    source: Some(window()),
+                    live_transcription: enabled,
+                    ..StartPlan::default()
+                }),
+                Ok(Outcome::Started),
+            ));
+        } else {
+            assert!(matches!(backend.handle(Request::ToggleRecording), Ok(Outcome::Started)));
         }
-        assert_eq!(backend.start(), Ok(()));
         assert_eq!(backend.live_caption().as_deref(), (setup == Some(true)).then_some("Live: local provisional text"));
         assert!(backend.take_notices().is_empty());
-        assert_eq!(backend.select_source_for_setup(window(), true),
-            Err(BackendError("the source cannot change while recording".into())));
-        assert_eq!(backend.stop(), Ok(()));
+        assert_eq!(
+            backend.select_source(window()),
+            Err(SessionError("the source cannot change while recording".into())),
+        );
+        assert!(matches!(backend.handle(Request::ToggleRecording), Ok(Outcome::Stopped)));
         assert_eq!(backend.live_caption(), None);
-        backend.finish_background_work();
+        backend.wait_for_transcriptions();
         let latest = library.latest().unwrap().unwrap();
         assert_eq!(latest.state, RecordingState::Finalized);
         assert_eq!(library.transcript(latest.id).unwrap(), Some(transcript()));
@@ -419,23 +426,25 @@ fn setup_preview_is_local_and_one_shot_while_both_modes_get_final_transcripts() 
 fn failed_setup_start_consumes_preview_and_new_source_selection_supersedes_it() {
     let script = Script { fail_start: true, ..recorded_mic() };
     let mut rig = rig(script, TranscriptOutcome::Completed(transcript()));
-    rig.backend.select_source_for_setup(window(), true).unwrap();
-    assert_eq!(rig.backend.start(), Err(BackendError("cannot start recording: no capture device".into())));
+    let refusal = rig
+        .backend
+        .start_with_plan(StartPlan { source: Some(window()), live_transcription: true, ..StartPlan::default() })
+        .unwrap_err();
+    assert_eq!(refusal, Refusal::Failed("cannot start recording: no capture device".into()));
     assert_eq!(*rig.calls.borrow(), ["start Bug report - Firefox"]);
     assert_eq!(rig.backend.live_caption(), None);
-    assert_eq!(rig.backend.stop(), Err(BackendError("not recording".into())));
+    assert_eq!(rig.backend.handle(Request::TogglePause).unwrap_err(), Refusal::NotRecording);
     assert!(rig.library.list().unwrap().recordings.is_empty());
     assert!(rig.backend.take_notices().is_empty());
     assert!(rig.transcriber.seen.lock().unwrap().is_empty());
 
-    rig.backend.start().unwrap();
+    rig.backend.handle(Request::ToggleRecording).unwrap();
     assert_eq!(rig.backend.live_caption(), None);
-    rig.backend.stop().unwrap();
-    rig.backend.select_source_for_setup(window(), true).unwrap();
+    rig.backend.handle(Request::ToggleRecording).unwrap();
     rig.backend.select_source(window()).unwrap();
-    rig.backend.start().unwrap();
+    rig.backend.handle(Request::ToggleRecording).unwrap();
     assert_eq!(rig.backend.live_caption(), None);
-    rig.backend.stop().unwrap();
+    rig.backend.handle(Request::ToggleRecording).unwrap();
     rig.backend.wait_for_transcriptions();
     assert_eq!(rig.library.list().unwrap().recordings.len(), 2);
     assert_eq!(*rig.transcriber.seen.lock().unwrap(), ["narration.wav"; 2]);
@@ -445,7 +454,7 @@ fn failed_setup_start_consumes_preview_and_new_source_selection_supersedes_it() 
 #[test]
 fn start_records_the_selected_source_with_its_planned_audio_and_stays_invisible_until_stop() {
     let mut rig = rig(recorded_mic(), TranscriptOutcome::Unavailable("no whisper".into()));
-    rig.backend.start().unwrap();
+    rig.backend.handle(Request::ToggleRecording).unwrap();
     assert_eq!(
         *rig.requests.borrow(),
         [vec![CaptureSource::Microphone, CaptureSource::Application { process_id: 4242 }]]
@@ -455,7 +464,7 @@ fn start_records_the_selected_source_with_its_planned_audio_and_stays_invisible_
     assert!(rig.library.list().unwrap().recordings.is_empty());
     assert!(rig.library.latest().unwrap().is_none());
 
-    rig.backend.stop().unwrap();
+    rig.backend.handle(Request::ToggleRecording).unwrap();
     let latest = rig.library.latest().unwrap().expect("finalized recording");
     assert_eq!(latest.title, "Bug report - Firefox");
     assert_eq!(latest.source, "window \"Bug report - Firefox\" (firefox.exe, pid 4242)");
@@ -471,7 +480,7 @@ fn start_records_the_selected_source_with_its_planned_audio_and_stays_invisible_
 fn audio_settings_change_the_plan() {
     let mut rig = rig(recorded_mic(), TranscriptOutcome::Unavailable("no whisper".into()));
     rig.backend.set_audio_settings(AudioSettings { microphone: false, application: true, system: true });
-    rig.backend.start().unwrap();
+    rig.backend.handle(Request::ToggleRecording).unwrap();
     assert_eq!(*rig.requests.borrow(), [vec![CaptureSource::Application { process_id: 4242 }]]);
 }
 
@@ -492,15 +501,18 @@ fn start_needs_a_source_and_the_source_is_fixed_while_recording() {
         gate: Mutex::default(),
         caption: Arc::default(),
     });
-    let mut backend = LibraryBackend::new(library, media, transcriber);
-    assert_eq!(backend.start(), Err(BackendError("no recording source selected".into())));
+    let mut backend = RecordingSession::new(library, media, transcriber);
+    assert_eq!(
+        backend.handle(Request::ToggleRecording).unwrap_err(),
+        Refusal::Failed("no recording source selected".into()),
+    );
 
     backend.select_source(window()).unwrap();
     assert_eq!(backend.selected_source(), Some(&window()));
-    backend.start().unwrap();
+    backend.handle(Request::ToggleRecording).unwrap();
     assert_eq!(
         backend.select_source(window()),
-        Err(BackendError("the source cannot change while recording".into()))
+        Err(SessionError("the source cannot change while recording".into()))
     );
 }
 
@@ -508,16 +520,19 @@ fn start_needs_a_source_and_the_source_is_fixed_while_recording() {
 fn start_failure_creates_nothing_visible_and_leaves_the_backend_idle() {
     let script = Script { fail_start: true, ..recorded_mic() };
     let mut rig = rig(script, TranscriptOutcome::Unavailable("no whisper".into()));
-    assert_eq!(rig.backend.start(), Err(BackendError("cannot start recording: no capture device".into())));
+    assert_eq!(
+        rig.backend.handle(Request::ToggleRecording).unwrap_err(),
+        Refusal::Failed("cannot start recording: no capture device".into()),
+    );
     assert!(rig.library.list().unwrap().recordings.is_empty());
-    assert_eq!(rig.backend.stop(), Err(BackendError("not recording".into())));
+    assert_eq!(rig.backend.handle(Request::TogglePause).unwrap_err(), Refusal::NotRecording);
 }
 
 #[test]
 fn media_notices_from_start_reach_the_shell() {
     let script = Script { notices: vec!["Application audio is not available (x); recording without it.".into()], ..recorded_mic() };
     let mut rig = rig(script, TranscriptOutcome::Unavailable("no whisper".into()));
-    rig.backend.start().unwrap();
+    rig.backend.handle(Request::ToggleRecording).unwrap();
     assert_eq!(rig.backend.take_notices(), ["Application audio is not available (x); recording without it."]);
     assert!(rig.backend.take_notices().is_empty());
 }
@@ -526,7 +541,7 @@ fn media_notices_from_start_reach_the_shell() {
 fn notices_raised_while_recording_reach_the_shell() {
     let script = Script { runtime_notice: Some("Microphone stopped: audio device for Microphone was lost".into()), ..recorded_mic() };
     let mut rig = rig(script, TranscriptOutcome::Unavailable("no whisper".into()));
-    rig.backend.start().unwrap();
+    rig.backend.handle(Request::ToggleRecording).unwrap();
     assert_eq!(rig.backend.take_notices(), ["Microphone stopped: audio device for Microphone was lost"]);
     assert!(rig.backend.take_notices().is_empty());
 }
@@ -535,9 +550,9 @@ fn notices_raised_while_recording_reach_the_shell() {
 fn closing_summaries_reach_the_shell_once_the_recording_stops() {
     let script = Script { closing_notice: Some("video.mp4 is missing 1.5 s of audio because the encoder fell behind.".into()), ..recorded_mic() };
     let mut rig = rig(script, TranscriptOutcome::Unavailable("no whisper".into()));
-    rig.backend.start().unwrap();
+    rig.backend.handle(Request::ToggleRecording).unwrap();
     assert!(rig.backend.take_notices().is_empty(), "nothing is summarized while recording");
-    rig.backend.stop().unwrap();
+    rig.backend.handle(Request::ToggleRecording).unwrap();
     rig.backend.wait_for_transcriptions();
     let notices = rig.backend.take_notices();
     assert_eq!(notices.first().map(String::as_str), Some("video.mp4 is missing 1.5 s of audio because the encoder fell behind."));
@@ -547,15 +562,14 @@ fn closing_summaries_reach_the_shell_once_the_recording_stops() {
 #[test]
 fn pause_freeze_and_overlay_calls_reach_the_session_and_stop_works_while_paused() {
     let mut rig = rig(recorded_mic(), TranscriptOutcome::Unavailable("no whisper".into()));
-    rig.backend.start().unwrap();
-    rig.backend.freeze().unwrap();
-    let layer = Arc::new(RgbaLayer::new(Size::new(4, 2).unwrap()));
+    rig.backend.handle(Request::ToggleRecording).unwrap();
+    rig.backend.handle(Request::ToggleFreeze).unwrap();
+    let layer = RgbaLayer::new(Size::new(4, 2).unwrap());
     let expected_ptr = layer.pixels().as_ptr() as usize;
-    rig.backend.set_overlay(Some(Arc::clone(&layer)));
-    rig.backend.unfreeze().unwrap();
-    rig.backend.set_overlay(None);
-    rig.backend.pause().unwrap();
-    rig.backend.stop().unwrap();
+    rig.backend.update_marks(Some(layer));
+    rig.backend.handle(Request::ToggleFreeze).unwrap();
+    rig.backend.handle(Request::TogglePause).unwrap();
+    rig.backend.handle(Request::ToggleRecording).unwrap();
     assert_eq!(*rig.overlay_ptrs.borrow(), [Some(expected_ptr), None]);
     assert_eq!(
         *rig.calls.borrow(),
@@ -567,11 +581,11 @@ fn pause_freeze_and_overlay_calls_reach_the_session_and_stop_works_while_paused(
 #[test]
 fn screenshot_saves_the_cropped_region_at_the_invocation_media_time() {
     let mut rig = rig(recorded_mic(), TranscriptOutcome::Unavailable("no whisper".into()));
-    rig.backend.start().unwrap();
-    let frame = rig.backend.latest_composed_frame().unwrap();
+    rig.backend.handle(Request::ToggleRecording).unwrap();
+    let Ok(Outcome::PickRegion(frame)) = rig.backend.handle(Request::Screenshot) else { panic!("no frame") };
     let region = PixelRect { x: 1, y: 0, width: 2, height: 2 };
-    rig.backend.screenshot(RegionCapture { frame, region }).unwrap();
-    rig.backend.stop().unwrap();
+    rig.backend.save_screenshot(RegionCapture { frame, region }).unwrap();
+    rig.backend.handle(Request::ToggleRecording).unwrap();
 
     let id = rig.library.latest().unwrap().unwrap().id;
     let details = rig.library.get(id).unwrap();
@@ -588,11 +602,14 @@ fn screenshot_saves_the_cropped_region_at_the_invocation_media_time() {
 #[test]
 fn screenshot_of_a_frame_without_pixels_is_refused() {
     let mut rig = rig(recorded_mic(), TranscriptOutcome::Unavailable("no whisper".into()));
-    rig.backend.start().unwrap();
+    rig.backend.handle(Request::ToggleRecording).unwrap();
     let mut frame = frame();
     frame.image.clear();
     let capture = RegionCapture { frame, region: PixelRect { x: 0, y: 0, width: 1, height: 1 } };
-    assert_eq!(rig.backend.screenshot(capture), Err(BackendError("screenshot not saved: the frame has no pixels".into())));
+    assert_eq!(
+        rig.backend.save_screenshot(capture),
+        Err(Refusal::Failed("screenshot not saved: the frame has no pixels".into())),
+    );
 }
 
 #[test]
@@ -605,8 +622,8 @@ fn completed_transcription_is_stored_after_the_video_is_already_visible() {
     let (release, gate) = mpsc::channel();
     *rig.transcriber.gate.lock().unwrap() = Some(gate);
     let updates = rig.backend.subscribe_to_processing();
-    rig.backend.start().unwrap();
-    assert_eq!(rig.backend.stop(), Ok(()));
+    rig.backend.handle(Request::ToggleRecording).unwrap();
+    assert!(matches!(rig.backend.handle(Request::ToggleRecording), Ok(Outcome::Stopped)));
     let id = rig.library.latest().unwrap().expect("visible before transcription").id;
     assert_eq!(rig.library.transcript(id).unwrap(), None);
     assert_eq!(updates.try_recv().unwrap().stage, ProcessingStage::Finalized);
@@ -635,8 +652,8 @@ fn unavailable_or_failed_transcription_keeps_the_recording_and_tells_the_user() 
         };
         let mut rig = rig(recorded_mic(), outcome);
         let updates = rig.backend.subscribe_to_processing();
-        rig.backend.start().unwrap();
-        assert_eq!(rig.backend.stop(), Ok(()));
+        rig.backend.handle(Request::ToggleRecording).unwrap();
+        assert!(matches!(rig.backend.handle(Request::ToggleRecording), Ok(Outcome::Stopped)));
         rig.backend.wait_for_transcriptions();
         let latest = rig.library.latest().unwrap().unwrap();
         assert_eq!(latest.state, RecordingState::Finalized);
@@ -658,8 +675,8 @@ fn without_narration_there_is_nothing_to_transcribe() {
     let script = Script { narration: false, recorded: vec![], ..Script::default() };
     let mut rig = rig(script, TranscriptOutcome::Completed(transcript()));
     let updates = rig.backend.subscribe_to_processing();
-    rig.backend.start().unwrap();
-    rig.backend.stop().unwrap();
+    rig.backend.handle(Request::ToggleRecording).unwrap();
+    rig.backend.handle(Request::ToggleRecording).unwrap();
     rig.backend.wait_for_transcriptions();
     assert!(rig.transcriber.seen.lock().unwrap().is_empty());
     let latest = rig.library.latest().unwrap().unwrap();
@@ -691,17 +708,20 @@ fn transcript_off_skips_the_final_pass_keeps_audio_and_reaches_done_at_stop() {
         }, false),
     ];
     for (source, script, live) in cases {
-        // The Windows shell holds a boxed backend; exercise its forwarding too.
         let Rig { _dir, library, transcriber, calls, mut backend, .. } =
             rig(script, TranscriptOutcome::Completed(transcript()));
         let updates = backend.subscribe_to_processing();
         backend.publish_idle_status();
-        let mut backend: Box<dyn RecorderBackend> = Box::new(backend);
-        backend.select_source_for_setup(source.clone(), live).unwrap();
-        backend.set_transcript_once(false);
-        backend.start().unwrap();
+        backend
+            .start_with_plan(StartPlan {
+                source: Some(source.clone()),
+                live_transcription: live,
+                save_transcript: false,
+                ..StartPlan::default()
+            })
+            .unwrap();
         assert_eq!(backend.live_caption().is_some(), live, "live captions stay a separate option");
-        backend.stop().unwrap();
+        backend.handle(Request::ToggleRecording).unwrap();
 
         // Done right at Stop: no background pass, so nothing to wait for.
         let latest = library.latest().unwrap().unwrap();
@@ -711,7 +731,7 @@ fn transcript_off_skips_the_final_pass_keeps_audio_and_reaches_done_at_stop() {
             updates.try_iter().map(|event| (event.id, event.stage)).collect::<Vec<_>>(),
             [(latest.id, ProcessingStage::Finalized), (latest.id, ProcessingStage::TranscriptOff)],
         );
-        backend.finish_background_work();
+        backend.wait_for_transcriptions();
         assert!(transcriber.seen.lock().unwrap().is_empty(), "no Whisper pass was attempted");
         assert_eq!(library.transcript(latest.id).unwrap(), None);
         let files = library.get(latest.id).unwrap();
@@ -727,9 +747,10 @@ fn transcript_off_skips_the_final_pass_keeps_audio_and_reaches_done_at_stop() {
         assert_eq!(calls.borrow().iter().filter(|call| *call == "preview requested").count(), usize::from(live));
 
         // One-shot: the next start transcribes and saves again.
-        backend.start().unwrap();
-        backend.stop().unwrap();
-        backend.finish_background_work();
+        backend.select_source(source).unwrap();
+        backend.handle(Request::ToggleRecording).unwrap();
+        backend.handle(Request::ToggleRecording).unwrap();
+        backend.wait_for_transcriptions();
         let next = library.latest().unwrap().unwrap();
         assert_ne!(next.id, latest.id);
         assert_eq!(transcriber.seen.lock().unwrap().len(), 1, "the final pass runs when saving is on");
@@ -743,17 +764,19 @@ fn transcript_off_skips_the_final_pass_keeps_audio_and_reaches_done_at_stop() {
 fn transcript_opt_out_is_consumed_by_a_failed_start_and_reset_by_a_new_selection() {
     let script = Script { fail_start: true, ..recorded_mic() };
     let mut rig = rig(script, TranscriptOutcome::Completed(transcript()));
-    rig.backend.set_transcript_once(false);
-    assert!(rig.backend.start().is_err());
-    rig.backend.start().unwrap();
-    rig.backend.stop().unwrap();
+    assert!(
+        rig.backend
+            .start_with_plan(StartPlan { save_transcript: false, ..StartPlan::default() })
+            .is_err()
+    );
+    rig.backend.handle(Request::ToggleRecording).unwrap();
+    rig.backend.handle(Request::ToggleRecording).unwrap();
     rig.backend.wait_for_transcriptions();
     assert_eq!(*rig.transcriber.seen.lock().unwrap(), ["narration.wav"]);
 
-    rig.backend.set_transcript_once(false);
     rig.backend.select_source(window()).unwrap();
-    rig.backend.start().unwrap();
-    rig.backend.stop().unwrap();
+    rig.backend.handle(Request::ToggleRecording).unwrap();
+    rig.backend.handle(Request::ToggleRecording).unwrap();
     rig.backend.wait_for_transcriptions();
     assert_eq!(*rig.transcriber.seen.lock().unwrap(), ["narration.wav"; 2]);
     let latest = rig.library.latest().unwrap().unwrap();
@@ -789,7 +812,7 @@ fn stopping_system_audio_launches_local_whisper_and_publishes_system_segments() 
         path
     };
     let library = Library::open(dir.path().join("library")).unwrap();
-    let mut backend = LibraryBackend::new(
+    let mut backend = RecordingSession::new(
         library.clone(),
         FakeMedia {
             calls: Calls::default(),
@@ -806,8 +829,8 @@ fn stopping_system_audio_launches_local_whisper_and_publishes_system_segments() 
     );
     backend.select_source(Source::audio_only(AudioOnlyMode::System)).unwrap();
     let updates = backend.subscribe_to_processing();
-    backend.start().unwrap();
-    assert_eq!(backend.stop(), Ok(()));
+    backend.handle(Request::ToggleRecording).unwrap();
+    assert!(matches!(backend.handle(Request::ToggleRecording), Ok(Outcome::Stopped)));
     let latest = library.latest().unwrap().unwrap();
     assert_eq!(latest.state, RecordingState::Finalized);
     assert_eq!(latest.audio, [AudioSource::System]);
@@ -848,8 +871,8 @@ fn window_loopback_without_a_narration_file_is_application_audio_not_system_audi
         loopback_wav: Some(recorder_audio::AudioSource::Application),
         ..Script::default()
     }, TranscriptOutcome::Completed(transcript()));
-    rig.backend.start().unwrap();
-    assert_eq!(rig.backend.stop(), Ok(()));
+    rig.backend.handle(Request::ToggleRecording).unwrap();
+    assert!(matches!(rig.backend.handle(Request::ToggleRecording), Ok(Outcome::Stopped)));
     rig.backend.wait_for_transcriptions();
     let latest = rig.library.latest().unwrap().unwrap();
     let files = rig.library.get(latest.id).unwrap();
@@ -871,8 +894,8 @@ fn empty_narration_tries_loopback_and_an_empty_result_is_not_reported_as_speech(
         ..recorded_mic()
     }, TranscriptOutcome::Completed(empty.clone()));
     let updates = rig.backend.subscribe_to_processing();
-    rig.backend.start().unwrap();
-    assert_eq!(rig.backend.stop(), Ok(()));
+    rig.backend.handle(Request::ToggleRecording).unwrap();
+    assert!(matches!(rig.backend.handle(Request::ToggleRecording), Ok(Outcome::Stopped)));
     rig.backend.wait_for_transcriptions();
     let latest = rig.library.latest().unwrap().unwrap();
     assert_eq!(*rig.transcriber.seen.lock().unwrap(), ["narration.wav", "loopback.wav"]);
@@ -888,13 +911,13 @@ fn empty_narration_tries_loopback_and_an_empty_result_is_not_reported_as_speech(
 fn a_failed_stop_is_reported_and_never_finalized() {
     let script = Script { fail_stop: true, ..recorded_mic() };
     let mut rig = rig(script, TranscriptOutcome::Completed(transcript()));
-    rig.backend.start().unwrap();
+    rig.backend.handle(Request::ToggleRecording).unwrap();
     // The session is gone either way, so the shell returns to idle.
-    rig.backend.stop().unwrap();
+    rig.backend.handle(Request::ToggleRecording).unwrap();
     assert!(rig.library.latest().unwrap().is_none());
     assert_eq!(rig.backend.take_notices(), ["Recording could not be finalized: sink writer failed"]);
     assert!(rig.transcriber.seen.lock().unwrap().is_empty());
-    assert_eq!(rig.backend.stop(), Err(BackendError("not recording".into())));
+    assert_eq!(rig.backend.handle(Request::TogglePause).unwrap_err(), Refusal::NotRecording);
 }
 
 #[test]
@@ -912,7 +935,7 @@ fn start_failure_after_package_creation_cleans_up_orphan_directory() {
     let mut script = recorded_mic();
     script.fail_start = true;
     let mut rig = rig(script, TranscriptOutcome::Completed(transcript()));
-    assert!(rig.backend.start().is_err());
+    assert!(rig.backend.handle(Request::ToggleRecording).is_err());
     let entries: Vec<_> = std::fs::read_dir(rig.library.root()).unwrap().collect();
     assert!(entries.is_empty(), "orphan recording folder must be cleaned up on start failure");
 }
@@ -944,8 +967,9 @@ fn status_file_follows_a_recording_from_idle_through_live_text_to_done() {
     rig.backend.publish_idle_status();
     assert_eq!(status(&rig.library), expected_status(None, "idle", None, None));
 
-    rig.backend.select_source_for_setup(window(), true).unwrap();
-    rig.backend.start().unwrap();
+    rig.backend
+        .start_with_plan(StartPlan { source: Some(window()), live_transcription: true, ..StartPlan::default() })
+        .unwrap();
     let started = status(&rig.library);
     let id = started["recording_id"].as_str().unwrap().to_owned();
     assert!(id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()), "{id}");
@@ -962,7 +986,7 @@ fn status_file_follows_a_recording_from_idle_through_live_text_to_done() {
     rig.backend.live_caption();
     assert_eq!(status(&rig.library), expected_status(Some(&id), "recording", None, Some("hola mundo")));
 
-    rig.backend.stop().unwrap();
+    rig.backend.handle(Request::ToggleRecording).unwrap();
     assert_eq!(rig.library.latest().unwrap().unwrap().id.to_string(), id);
     assert_eq!(status(&rig.library), expected_status(Some(&id), "processing", Some("recording_saved"), None));
     release.send(()).unwrap();
@@ -981,9 +1005,9 @@ fn status_file_reports_each_terminal_outcome() {
         (recorded_mic(), TranscriptOutcome::Completed(Transcript { language: None, segments: vec![] }), "done", "no_transcript_text"),
     ] {
         let mut rig = rig(script, outcome);
-        rig.backend.start().unwrap();
+        rig.backend.handle(Request::ToggleRecording).unwrap();
         let id = status(&rig.library)["recording_id"].as_str().unwrap().to_owned();
-        rig.backend.stop().unwrap();
+        rig.backend.handle(Request::ToggleRecording).unwrap();
         rig.backend.wait_for_transcriptions();
         assert_eq!(status(&rig.library), expected_status(Some(&id), state, Some(step), None), "{step}");
     }
@@ -994,16 +1018,16 @@ fn an_older_recordings_processing_never_overwrites_a_newer_recordings_status() {
     let mut rig = rig(recorded_mic(), TranscriptOutcome::Completed(transcript()));
     let (release, gate) = mpsc::channel();
     *rig.transcriber.gate.lock().unwrap() = Some(gate);
-    rig.backend.start().unwrap();
-    rig.backend.stop().unwrap();
-    rig.backend.start().unwrap();
+    rig.backend.handle(Request::ToggleRecording).unwrap();
+    rig.backend.handle(Request::ToggleRecording).unwrap();
+    rig.backend.handle(Request::ToggleRecording).unwrap();
     let newer = status(&rig.library);
     assert_eq!(newer["state"], "recording");
     release.send(()).unwrap();
     // Joins the older recording's transcription only (the newer one is still recording).
     rig.backend.wait_for_transcriptions();
     assert_eq!(status(&rig.library), newer);
-    rig.backend.stop().unwrap();
+    rig.backend.handle(Request::ToggleRecording).unwrap();
     rig.backend.wait_for_transcriptions();
     assert_eq!(status(&rig.library), expected_status(newer["recording_id"].as_str(), "done", Some("transcript_ready"), None));
 }
@@ -1014,10 +1038,11 @@ fn a_status_write_failure_is_reported_once_and_never_affects_recording() {
     // A plain file where the status folder belongs makes every write fail.
     std::fs::write(rig.library.root().join(".status"), b"not a folder").unwrap();
     rig.backend.publish_idle_status();
-    rig.backend.select_source_for_setup(window(), true).unwrap();
-    rig.backend.start().unwrap();
+    rig.backend
+        .start_with_plan(StartPlan { source: Some(window()), live_transcription: true, ..StartPlan::default() })
+        .unwrap();
     assert_eq!(rig.backend.live_caption().as_deref(), Some("Live: local provisional text"));
-    rig.backend.stop().unwrap();
+    rig.backend.handle(Request::ToggleRecording).unwrap();
     rig.backend.wait_for_transcriptions();
     let latest = rig.library.latest().unwrap().unwrap();
     assert_eq!(latest.state, RecordingState::Finalized);
@@ -1033,10 +1058,10 @@ fn recorded_input_events_are_saved_on_finalize_and_omitted_when_empty() {
     use recorder_library::{InputEventKind, MouseButtonKind};
 
     let mut rig1 = rig(recorded_mic(), TranscriptOutcome::Unavailable("none".into()));
-    rig1.backend.start().unwrap();
+    rig1.backend.handle(Request::ToggleRecording).unwrap();
     rig1.backend.record_input_event(InputEventKind::Click { button: MouseButtonKind::Left, x: 40, y: 50 });
     rig1.backend.record_input_event(InputEventKind::Key { label: "Ctrl+K".into(), is_chord: true });
-    rig1.backend.stop().unwrap();
+    rig1.backend.handle(Request::ToggleRecording).unwrap();
     rig1.backend.wait_for_transcriptions();
 
     let id = rig1.library.latest().unwrap().unwrap().id;
@@ -1047,8 +1072,8 @@ fn recorded_input_events_are_saved_on_finalize_and_omitted_when_empty() {
 
     // A second recording with no events writes no events.json.
     let mut rig2 = rig(recorded_mic(), TranscriptOutcome::Unavailable("none".into()));
-    rig2.backend.start().unwrap();
-    rig2.backend.stop().unwrap();
+    rig2.backend.handle(Request::ToggleRecording).unwrap();
+    rig2.backend.handle(Request::ToggleRecording).unwrap();
     rig2.backend.wait_for_transcriptions();
     let id2 = rig2.library.latest().unwrap().unwrap().id;
     assert_eq!(rig2.library.events(id2).unwrap(), None);
@@ -1414,10 +1439,11 @@ fn live_preview_and_final_pass_share_one_persistent_server_and_reap_on_idle() {
 
     let library = Library::open(dir.path().join("library")).unwrap();
     let transcriber = Arc::new(WhisperTranscriber::with_config(cfg));
-    let mut backend = LibraryBackend::new(library.clone(), LivePreviewMedia::default(), Arc::clone(&transcriber) as _);
+    let mut backend = RecordingSession::new(library.clone(), LivePreviewMedia::default(), Arc::clone(&transcriber) as _);
 
-    backend.select_source_for_setup(window(), true).unwrap();
-    backend.start().unwrap();
+    backend
+        .start_with_plan(StartPlan { source: Some(window()), live_transcription: true, ..StartPlan::default() })
+        .unwrap();
     assert!(transcriber.has_active_engine());
 
     // Wait for the live preview window to complete on the shared server.
@@ -1429,7 +1455,7 @@ fn live_preview_and_final_pass_share_one_persistent_server_and_reap_on_idle() {
     assert_eq!(caption.as_deref(), Some("Live: server req 1"));
 
     // Stop finalizes the recording and reuses the SAME warm server for Final.
-    backend.stop().unwrap();
+    backend.handle(Request::ToggleRecording).unwrap();
     backend.wait_for_transcriptions();
 
     let latest = library.latest().unwrap().unwrap();
@@ -1471,13 +1497,14 @@ fn overlapping_recordings_keep_persistent_server_alive_until_both_finish() {
 
     let library = Library::open(dir.path().join("library")).unwrap();
     let transcriber = Arc::new(WhisperTranscriber::with_config(cfg));
-    let mut backend = LibraryBackend::new(library.clone(), LivePreviewMedia::default(), Arc::clone(&transcriber) as _);
+    let mut backend = RecordingSession::new(library.clone(), LivePreviewMedia::default(), Arc::clone(&transcriber) as _);
 
     // Recording 1 starts with live preview and completes preview req 1.
-    backend.select_source_for_setup(window(), true).unwrap();
-    backend.start().unwrap();
+    backend
+        .start_with_plan(StartPlan { source: Some(window()), live_transcription: true, ..StartPlan::default() })
+        .unwrap();
     wait_until("rec 1 preview", || backend.live_caption().is_some());
-    backend.stop().unwrap();
+    backend.handle(Request::ToggleRecording).unwrap();
     let rec1_id = library.latest().unwrap().unwrap().id;
 
     // Wait until Recording 1's Final pass (req 2) is actively executing on the server.
@@ -1486,8 +1513,9 @@ fn overlapping_recordings_keep_persistent_server_alive_until_both_finish() {
     assert!(leases_during_rec1 >= 1, "expected active lease during rec 1 final: {leases_during_rec1}");
 
     // Recording 2 starts BEFORE Recording 1's transcription finishes!
-    backend.select_source_for_setup(window(), true).unwrap();
-    backend.start().unwrap();
+    backend
+        .start_with_plan(StartPlan { source: Some(window()), live_transcription: true, ..StartPlan::default() })
+        .unwrap();
     assert_eq!(transcriber.active_leases(), leases_during_rec1 + 1);
 
     // Release Recording 1's Final pass; once Recording 1 finishes and drops its
@@ -1500,7 +1528,7 @@ fn overlapping_recordings_keep_persistent_server_alive_until_both_finish() {
 
     // Recording 2 completes preview req 3 and final req 4 on the SAME server.
     wait_until("rec 2 preview", || backend.live_caption().as_deref() == Some("Live: server req 3"));
-    backend.stop().unwrap();
+    backend.handle(Request::ToggleRecording).unwrap();
     let rec2_id = library.latest().unwrap().unwrap().id;
     backend.wait_for_transcriptions();
 
@@ -1533,11 +1561,11 @@ fn server_fallback_in_session_surfaces_notice_without_failing_recording() {
 
     let library = Library::open(dir.path().join("library")).unwrap();
     let transcriber = Arc::new(WhisperTranscriber::with_config(cfg));
-    let mut backend = LibraryBackend::new(library.clone(), LivePreviewMedia::default(), Arc::clone(&transcriber) as _);
+    let mut backend = RecordingSession::new(library.clone(), LivePreviewMedia::default(), Arc::clone(&transcriber) as _);
 
     backend.select_source(window()).unwrap();
-    backend.start().unwrap();
-    backend.stop().unwrap();
+    backend.handle(Request::ToggleRecording).unwrap();
+    backend.handle(Request::ToggleRecording).unwrap();
     backend.wait_for_transcriptions();
 
     let latest = library.latest().unwrap().unwrap();
@@ -1578,9 +1606,10 @@ fn dropping_backend_while_recording_or_transcribing_joins_threads_and_reaps_serv
         let (dir, cfg) = setup_session_server_dir("mode=heartbeat\n");
         let library = Library::open(dir.path().join("library")).unwrap();
         let transcriber = Arc::new(WhisperTranscriber::with_config(cfg));
-        let mut backend = LibraryBackend::new(library, LivePreviewMedia::default(), Arc::clone(&transcriber) as _);
-        backend.select_source_for_setup(window(), true).unwrap();
-        backend.start().unwrap();
+        let mut backend = RecordingSession::new(library, LivePreviewMedia::default(), Arc::clone(&transcriber) as _);
+        backend
+            .start_with_plan(StartPlan { source: Some(window()), live_transcription: true, ..StartPlan::default() })
+            .unwrap();
         wait_until("live preview warm", || backend.live_caption().is_some());
         assert!(transcriber.has_active_engine());
 
@@ -1596,11 +1625,12 @@ fn dropping_backend_while_recording_or_transcribing_joins_threads_and_reaps_serv
         let (dir, cfg) = setup_session_server_dir("mode=heartbeat\ngate_req=2\n");
         let library = Library::open(dir.path().join("library")).unwrap();
         let transcriber = Arc::new(WhisperTranscriber::with_config(cfg));
-        let mut backend = LibraryBackend::new(library.clone(), LivePreviewMedia::default(), Arc::clone(&transcriber) as _);
-        backend.select_source_for_setup(window(), true).unwrap();
-        backend.start().unwrap();
+        let mut backend = RecordingSession::new(library.clone(), LivePreviewMedia::default(), Arc::clone(&transcriber) as _);
+        backend
+            .start_with_plan(StartPlan { source: Some(window()), live_transcription: true, ..StartPlan::default() })
+            .unwrap();
         wait_until("live preview warm", || backend.live_caption().is_some());
-        backend.stop().unwrap();
+        backend.handle(Request::ToggleRecording).unwrap();
         let id = library.latest().unwrap().unwrap().id;
         wait_until("final pass entered gate", || dir.path().join("gate-entered.flag").exists());
 
@@ -1633,13 +1663,16 @@ fn early_exit_paths_release_engine_lease_and_reap_server() {
         let (dir, cfg) = setup_session_server_dir("mode=heartbeat\n");
         let library = Library::open(dir.path().join("library")).unwrap();
         let transcriber = Arc::new(WhisperTranscriber::with_config(cfg));
-        let mut backend = LibraryBackend::new(
+        let mut backend = RecordingSession::new(
             library,
             LivePreviewMedia { fail_start: true, ..LivePreviewMedia::default() },
             Arc::clone(&transcriber) as _,
         );
-        backend.select_source_for_setup(window(), true).unwrap();
-        assert!(backend.start().is_err());
+        assert!(
+            backend
+                .start_with_plan(StartPlan { source: Some(window()), live_transcription: true, ..StartPlan::default() })
+                .is_err()
+        );
         assert_eq!(transcriber.active_leases(), 0);
         assert!(!transcriber.has_active_engine());
     }
@@ -1649,15 +1682,16 @@ fn early_exit_paths_release_engine_lease_and_reap_server() {
         let (dir, cfg) = setup_session_server_dir("mode=heartbeat\n");
         let library = Library::open(dir.path().join("library")).unwrap();
         let transcriber = Arc::new(WhisperTranscriber::with_config(cfg));
-        let mut backend = LibraryBackend::new(
+        let mut backend = RecordingSession::new(
             library,
             LivePreviewMedia { fail_stop: true, ..LivePreviewMedia::default() },
             Arc::clone(&transcriber) as _,
         );
-        backend.select_source_for_setup(window(), true).unwrap();
-        backend.start().unwrap();
+        backend
+            .start_with_plan(StartPlan { source: Some(window()), live_transcription: true, ..StartPlan::default() })
+            .unwrap();
         wait_until("live preview warm", || backend.live_caption().is_some());
-        backend.stop().unwrap();
+        backend.handle(Request::ToggleRecording).unwrap();
         backend.wait_for_transcriptions();
         assert_eq!(transcriber.active_leases(), 0);
         assert!(!transcriber.has_active_engine());
@@ -1669,16 +1703,17 @@ fn early_exit_paths_release_engine_lease_and_reap_server() {
         let (dir, cfg) = setup_session_server_dir("mode=heartbeat\n");
         let library = Library::open(dir.path().join("library")).unwrap();
         let transcriber = Arc::new(WhisperTranscriber::with_config(cfg));
-        let mut backend = LibraryBackend::new(
+        let mut backend = RecordingSession::new(
             library,
             LivePreviewMedia { recorded_empty: true, ..LivePreviewMedia::default() },
             Arc::clone(&transcriber) as _,
         );
-        backend.select_source_for_setup(window(), true).unwrap();
-        backend.start().unwrap();
+        backend
+            .start_with_plan(StartPlan { source: Some(window()), live_transcription: true, ..StartPlan::default() })
+            .unwrap();
         assert_eq!(transcriber.active_leases(), 0);
         assert!(!transcriber.has_active_engine());
-        backend.stop().unwrap();
+        backend.handle(Request::ToggleRecording).unwrap();
         backend.wait_for_transcriptions();
         assert_eq!(transcriber.active_leases(), 0);
         assert!(!transcriber.has_active_engine());
@@ -1690,27 +1725,29 @@ fn stopping_second_recording_does_not_block_ui_behind_overlapping_final_pass() {
     let (dir, cfg) = setup_session_server_dir("mode=heartbeat\ngate_req=2\n");
     let library = Library::open(dir.path().join("library")).unwrap();
     let transcriber = Arc::new(WhisperTranscriber::with_config(cfg));
-    let mut backend = LibraryBackend::new(library.clone(), LivePreviewMedia::default(), Arc::clone(&transcriber) as _);
+    let mut backend = RecordingSession::new(library.clone(), LivePreviewMedia::default(), Arc::clone(&transcriber) as _);
 
     // Recording 1 warms the server with preview req 1, stops, and blocks in Final pass (req 2).
-    backend.select_source_for_setup(window(), true).unwrap();
-    backend.start().unwrap();
+    backend
+        .start_with_plan(StartPlan { source: Some(window()), live_transcription: true, ..StartPlan::default() })
+        .unwrap();
     wait_until("rec 1 preview", || backend.live_caption().is_some());
-    backend.stop().unwrap();
+    backend.handle(Request::ToggleRecording).unwrap();
     let rec1_id = library.latest().unwrap().unwrap().id;
     wait_until("rec 1 final entered gate", || dir.path().join("gate-entered.flag").exists());
 
     // Recording 2 starts with live preview ON and queues a 4 s window whose worker
     // blocks on the shared WhisperEngine's mutex behind Recording 1's Final pass.
-    backend.select_source_for_setup(window(), true).unwrap();
-    backend.start().unwrap();
+    backend
+        .start_with_plan(StartPlan { source: Some(window()), live_transcription: true, ..StartPlan::default() })
+        .unwrap();
     // Give Recording 2's preview worker a moment to pick up the window and block on engine.state.
     std::thread::sleep(Duration::from_millis(120));
 
     // Stopping Recording 2 on the UI thread MUST return promptly WITHOUT blocking
     // behind Recording 1's gated Final pass!
     let stop_start = std::time::Instant::now();
-    backend.stop().unwrap();
+    backend.handle(Request::ToggleRecording).unwrap();
     let stop_elapsed = stop_start.elapsed();
     assert!(
         stop_elapsed < Duration::from_millis(500),
@@ -1731,17 +1768,16 @@ fn stopping_second_recording_does_not_block_ui_behind_overlapping_final_pass() {
 
 #[test]
 fn video_settings_are_forwarded_into_media_start_requests() {
-    let Rig { _dir, video_requests, backend, .. } =
+    let Rig { _dir, video_requests, mut backend, .. } =
         rig(Script::default(), TranscriptOutcome::Unavailable("no whisper".into()));
-    let mut backend: Box<dyn RecorderBackend> = Box::new(backend);
 
-    backend.start().unwrap();
-    backend.stop().unwrap();
+    backend.handle(Request::ToggleRecording).unwrap();
+    backend.handle(Request::ToggleRecording).unwrap();
 
     let custom = VideoSettings { max_width: Some(1920), max_height: Some(1080), bitrate_kbps: Some(4500) };
     backend.set_video_settings(custom);
-    backend.start().unwrap();
-    backend.stop().unwrap();
+    backend.handle(Request::ToggleRecording).unwrap();
+    backend.handle(Request::ToggleRecording).unwrap();
 
     assert_eq!(*video_requests.borrow(), [VideoSettings::default(), custom]);
 }

@@ -1,5 +1,5 @@
 use recorder_app::config::{Action, Config};
-use recorder_app::controller::Phase;
+use recorder_app::session::Phase;
 use recorder_app::sources::ScreenRect;
 use recorder_app::toolbar::{
     DockEdge, Orientation, ToolbarItem, ToolbarPlacement, ToolbarSnapshot, ToolbarState, render_toolbar,

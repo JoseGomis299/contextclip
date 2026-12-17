@@ -1,13 +1,14 @@
-//! The real recorder backend: a recording's lifecycle against the library.
+//! A recording's complete lifecycle against the library, media capture,
+//! Whisper transcription, and shell overlay stack.
 //!
-//! [`LibraryBackend`] owns the order of things — create the package, record
-//! into it, finalize with the encoder's report so the video is visible
-//! immediately, then transcribe the captured audio on a background thread —
-//! and delegates capture to a [`Media`] implementation (`crate::media` on
-//! Windows) and Whisper to a [`Transcriber`]. Transcription never affects
-//! whether a recording can be finalized.
+//! [`RecordingSession`] owns both the recording package lifecycle (create
+//! package, start capture, save events, finalize immediately so video is
+//! visible, then transcribe in the background) and the shell state machine
+//! (idle/recording/paused phases, overlay layer stack, and one-shot
+//! [`StartPlan`] overrides with automatic restore on stop).
 
 use std::ffi::OsString;
+use std::fmt;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
@@ -15,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use recorder_audio::CaptureSource;
-use recorder_interaction::{RegionCapture, RgbaLayer, Size};
+use recorder_interaction::{ComposedFrame, RegionCapture, RgbaLayer, Size};
 use recorder_library::{
     AudioSource, Finalization, InputEvent, InputEventKind, InputLog, Library, NewRecording, PixelRegion,
     PruneOutcome, PrunePlan, RecordingId, RecordingPackage, Transcript,
@@ -26,13 +27,137 @@ use recorder_transcribe::WhisperEngine;
 /// Upper bound on structured input events stored per recording in `events.json`.
 const MAX_RECORDED_EVENTS: usize = 50_000;
 
-use crate::backend::{BackendError, Frame, RecorderBackend};
 use crate::config::VideoSettings;
 use crate::control::{Decision, PruneResult};
-use crate::pixels::crop_bgra;
+use crate::pixels::{blend_stack, crop_bgra};
 use crate::sources::{AudioSettings, Source, audio_plan};
 use crate::status::{STEP_FINALIZE_FAILED, STEP_FINALIZING, StatusState, StatusWriter};
 use crate::transcription::{ActiveTranscription, LiveAudioTap, LivePreview, TranscriptionCoordinator};
+
+/// A composed frame whose image is BGRA8, row-major, `width * 4` bytes per
+/// row. An empty image means the capture pipeline had no pixels to offer.
+pub type Frame = ComposedFrame<Vec<u8>>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionError(pub String);
+
+impl fmt::Display for SessionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SessionError {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    Idle,
+    Recording,
+    Paused,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShellState {
+    pub phase: Phase,
+    pub frozen: bool,
+    pub trail: bool,
+    pub input_overlay: bool,
+    pub camera: bool,
+    pub audio_only: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Request {
+    ToggleRecording,
+    TogglePause,
+    Screenshot,
+    ToggleFreeze,
+    ToggleTrail,
+    ToggleInputOverlay,
+    ToggleCamera,
+}
+
+/// What happened, for the shell to show.
+#[derive(Debug)]
+pub enum Outcome {
+    Started,
+    Stopped,
+    Paused,
+    Resumed,
+    /// Open the canvas over this base frame.
+    Frozen(Frame),
+    /// Close the canvas; its marks are gone.
+    Unfrozen,
+    /// Open the region picker over this frame, taken now.
+    PickRegion(Frame),
+    TrailOn,
+    TrailOff,
+    InputOverlayOn,
+    InputOverlayOff,
+    CameraOn,
+    CameraOff,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    NotRecording,
+    /// Screenshots need a live recording (S6/S7).
+    Paused,
+    /// Visual-only action requested while recording audio only.
+    AudioOnly,
+    AlreadyRecording,
+    Declined,
+    Failed(String),
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotRecording => f.write_str("not recording"),
+            Self::Paused => f.write_str("recording is paused"),
+            Self::AudioOnly => f.write_str("not available in audio-only mode"),
+            Self::AlreadyRecording => f.write_str("already recording"),
+            Self::Declined => f.write_str("recording request declined"),
+            Self::Failed(error) => write!(f, "recorder error: {error}"),
+        }
+    }
+}
+
+impl From<SessionError> for Refusal {
+    fn from(error: SessionError) -> Self {
+        Self::Failed(error.0)
+    }
+}
+
+/// Complete parameter set for one recording run. Any override applies only to
+/// that run and is restored automatically when the recording stops; a failed
+/// start leaves configured state untouched.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StartPlan {
+    /// `None` records the session's selected source without changing it later.
+    pub source: Option<Source>,
+    /// `None` uses the session's configured audio defaults.
+    pub audio: Option<AudioSettings>,
+    /// `None` uses the session's configured video defaults.
+    pub video: Option<VideoSettings>,
+    /// `None` keeps the current camera overlay state; `Some(want)` applies for this run only.
+    pub camera: Option<bool>,
+    pub live_transcription: bool,
+    pub save_transcript: bool,
+}
+
+impl Default for StartPlan {
+    fn default() -> Self {
+        Self {
+            source: None,
+            audio: None,
+            video: None,
+            camera: None,
+            live_transcription: false,
+            save_transcript: true,
+        }
+    }
+}
 
 /// The library folder: `library` (`VIDEO_PROMPTING_LIBRARY`) when set, else
 /// `<home>\Videos\VideoPrompting` (`%USERPROFILE%`), as the MCP server does.
@@ -219,43 +344,102 @@ struct Active<S> {
     events: Vec<InputEvent>,
     /// Owned after `session` so WASAPI capture threads stop before transcription drops.
     transcription: ActiveTranscription,
+    restore_source: Option<Option<Source>>,
+    restore_camera: Option<bool>,
 }
 
-pub struct LibraryBackend<M: Media> {
+pub struct RecordingSession<M: Media> {
     library: Library,
     media: M,
+    screen: Size,
     settings: AudioSettings,
     video: VideoSettings,
     source: Option<Source>,
     active: Option<Active<M::Session>>,
+    state: ShellState,
+    camera: Option<Arc<RgbaLayer>>,
+    marks: Option<Arc<RgbaLayer>>,
+    trail: Option<Arc<RgbaLayer>>,
+    input_hud: Option<Arc<RgbaLayer>>,
+    /// Capture shows the exact current layers, so clearing an absent one is a no-op.
+    synced: bool,
     notices: Arc<Mutex<Vec<String>>>,
     coordinator: TranscriptionCoordinator,
-    /// Live preview for the next start only (set by the local capture setup).
-    live_once: bool,
-    /// Final transcript for the next start; only the capture setup turns it off.
-    transcript_once: bool,
     /// `<library>/.status/current.json` for local readers (see `crate::status`).
     status: Arc<StatusWriter>,
 }
 
-impl<M: Media> LibraryBackend<M> {
+impl<M: Media> RecordingSession<M> {
     pub fn new(library: Library, media: M, transcriber: Arc<dyn Transcriber>) -> Self {
         let notices = Arc::default();
         let status = Arc::new(StatusWriter::new(library.root()));
         let coordinator = TranscriptionCoordinator::new(transcriber, Arc::clone(&status), Arc::clone(&notices));
         Self {
+            library,
             media,
+            screen: Size::new(1, 1).expect("non-zero"),
             settings: AudioSettings::default(),
             video: VideoSettings::default(),
             source: None,
             active: None,
+            state: ShellState {
+                phase: Phase::Idle,
+                frozen: false,
+                trail: false,
+                input_overlay: true,
+                camera: false,
+                audio_only: false,
+            },
+            camera: None,
+            marks: None,
+            trail: None,
+            input_hud: None,
+            synced: false,
             notices,
             coordinator,
-            live_once: false,
-            transcript_once: true,
             status,
-            library,
         }
+    }
+
+    pub fn with_screen(mut self, screen: Size) -> Self {
+        self.screen = screen;
+        self
+    }
+
+    pub fn set_screen(&mut self, screen: Size) {
+        self.screen = screen;
+    }
+
+    pub fn state(&self) -> ShellState {
+        self.state
+    }
+
+    pub fn selected_source(&self) -> Option<&Source> {
+        self.source.as_ref()
+    }
+
+    pub fn is_audio_only(&self) -> bool {
+        self.selected_source().is_some_and(Source::is_audio_only)
+    }
+
+    pub fn select_source(&mut self, source: Source) -> Result<(), SessionError> {
+        if self.active.is_some() {
+            return Err(err("the source cannot change while recording"));
+        }
+        self.source = Some(source);
+        Ok(())
+    }
+
+    pub fn set_audio_settings(&mut self, settings: AudioSettings) {
+        self.settings = settings;
+    }
+
+    pub fn set_video_settings(&mut self, settings: VideoSettings) {
+        self.video = settings;
+    }
+
+    pub fn frame_size(&self) -> Option<Size> {
+        self.active.as_ref().map(|active| active.session.frame_size())
     }
 
     pub fn library(&self) -> &Library {
@@ -364,40 +548,109 @@ impl<M: Media> LibraryBackend<M> {
         push(&self.notices, message);
     }
 
-    fn session(&mut self) -> Result<&mut M::Session, BackendError> {
-        self.active.as_mut().map(|active| &mut active.session).ok_or_else(|| BackendError("not recording".into()))
-    }
-}
-
-impl<M: Media> Drop for LibraryBackend<M> {
-    fn drop(&mut self) {
-        // Stop capture before joining background transcription workers so no
-        // WASAPI thread, preview worker, EngineLease, or whisper-server outlives us.
-        if let Some(active) = self.active.take() {
-            drop(active.session);
-            self.coordinator.abort_recording(active.transcription);
+    /// Handles a shell control request, advancing state only on success.
+    pub fn handle(&mut self, request: Request) -> Result<Outcome, Refusal> {
+        let phase = self.state.phase;
+        match request {
+            Request::ToggleRecording if phase == Phase::Idle => self.start_with_plan(StartPlan::default()),
+            Request::ToggleRecording => self.stop(),
+            Request::ToggleTrail if self.state.audio_only => Err(Refusal::AudioOnly),
+            Request::ToggleTrail => {
+                self.state.trail = !self.state.trail;
+                if self.state.trail {
+                    Ok(Outcome::TrailOn)
+                } else {
+                    self.update_trail(None);
+                    Ok(Outcome::TrailOff)
+                }
+            }
+            Request::ToggleInputOverlay if self.state.audio_only => Err(Refusal::AudioOnly),
+            Request::ToggleInputOverlay => {
+                self.state.input_overlay = !self.state.input_overlay;
+                if self.state.input_overlay {
+                    Ok(Outcome::InputOverlayOn)
+                } else {
+                    self.update_input_hud(None);
+                    Ok(Outcome::InputOverlayOff)
+                }
+            }
+            Request::ToggleCamera if self.state.audio_only => Err(Refusal::AudioOnly),
+            Request::ToggleCamera => {
+                self.state.camera = !self.state.camera;
+                if self.state.camera {
+                    Ok(Outcome::CameraOn)
+                } else {
+                    self.update_camera(None);
+                    Ok(Outcome::CameraOff)
+                }
+            }
+            _ if phase == Phase::Idle => Err(Refusal::NotRecording),
+            Request::TogglePause if phase == Phase::Recording => {
+                self.update_input_hud(None);
+                self.active_session_mut()?.pause().map_err(Refusal::Failed)?;
+                self.state.phase = Phase::Paused;
+                Ok(Outcome::Paused)
+            }
+            Request::TogglePause => {
+                self.active_session_mut()?.resume().map_err(Refusal::Failed)?;
+                self.state.phase = Phase::Recording;
+                Ok(Outcome::Resumed)
+            }
+            Request::Screenshot if self.state.audio_only => Err(Refusal::AudioOnly),
+            Request::Screenshot if phase == Phase::Paused => Err(Refusal::Paused),
+            Request::Screenshot => Ok(Outcome::PickRegion(self.frame_now())),
+            Request::ToggleFreeze if self.state.audio_only => Err(Refusal::AudioOnly),
+            Request::ToggleFreeze if self.state.frozen => {
+                self.unfreeze();
+                Ok(Outcome::Unfrozen)
+            }
+            Request::ToggleFreeze => {
+                let frame = self.frame_now();
+                self.active_session_mut()?.freeze().map_err(Refusal::Failed)?;
+                self.state.frozen = true;
+                Ok(Outcome::Frozen(frame))
+            }
         }
-        self.coordinator.wait_all();
     }
-}
 
-fn push(notices: &Mutex<Vec<String>>, message: String) {
-    notices.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(message);
-}
-
-fn err(message: impl Into<String>) -> BackendError {
-    BackendError(message.into())
-}
-
-impl<M: Media> RecorderBackend for LibraryBackend<M> {
-    fn start(&mut self) -> Result<(), BackendError> {
-        if self.active.is_some() {
-            return Err(err("already recording"));
+    pub fn start_with_plan(&mut self, plan: StartPlan) -> Result<Outcome, Refusal> {
+        let mut camera_warnings = Vec::new();
+        let outcome = self.start_plan_inner(plan, &mut |message| camera_warnings.push(message));
+        for warning in camera_warnings {
+            self.notify(warning);
         }
-        let source = self.source.clone().ok_or_else(|| err("no recording source selected"))?;
-        let audio = audio_plan(&source, &self.settings);
-        let live_transcription = std::mem::take(&mut self.live_once);
-        let save_transcript = std::mem::replace(&mut self.transcript_once, true);
+        outcome
+    }
+
+    pub fn start_remote(
+        &mut self,
+        plan: StartPlan,
+        _description: &str,
+        warn: &mut dyn FnMut(String),
+    ) -> Decision {
+        match self.start_plan_inner(plan, warn) {
+            Ok(_) => Decision::Approved,
+            Err(Refusal::Declined) => Decision::Declined,
+            Err(refusal) => {
+                warn(format!("Recording requested by an AI assistant did not start: {refusal}"));
+                Decision::Failed(refusal.to_string())
+            }
+        }
+    }
+
+    fn start_plan_inner(&mut self, plan: StartPlan, warn_camera: &mut dyn FnMut(String)) -> Result<Outcome, Refusal> {
+        if self.state.phase != Phase::Idle || self.active.is_some() {
+            return Err(Refusal::AlreadyRecording);
+        }
+        let source = plan
+            .source
+            .as_ref()
+            .or(self.source.as_ref())
+            .cloned()
+            .ok_or_else(|| err("no recording source selected"))?;
+        let audio_settings = plan.audio.unwrap_or(self.settings);
+        let video_settings = plan.video.unwrap_or(self.video);
+        let audio = audio_plan(&source, &audio_settings);
         let library = &self.library;
         let coordinator = &self.coordinator;
         let mut package = None;
@@ -407,14 +660,17 @@ impl<M: Media> RecorderBackend for LibraryBackend<M> {
             let new = NewRecording { title: source.title(), source: source.description(), audio: recorded.to_vec() };
             let created = library.create_recording(new).map_err(|error| error.to_string())?;
             let (active_tx, tx_notices) =
-                coordinator.begin_recording(recorded, live_transcription, save_transcript);
+                coordinator.begin_recording(recorded, plan.live_transcription, plan.save_transcript);
             let live_tap = active_tx.tap();
             package = Some(created.clone());
             transcription = Some(active_tx);
             live_notices = tx_notices;
             Ok(StartedPackage { package: created, live_tap })
         };
-        let started = match self.media.start(StartRequest { source: &source, audio, video: self.video }, &mut create) {
+        let started = match self.media.start(
+            StartRequest { source: &source, audio, video: video_settings },
+            &mut create,
+        ) {
             Ok(started) => started,
             Err(error) => {
                 if let Some(active_tx) = transcription.take() {
@@ -424,7 +680,7 @@ impl<M: Media> RecorderBackend for LibraryBackend<M> {
                 if let Some(orphan) = package {
                     let _ = std::fs::remove_dir_all(orphan.directory());
                 }
-                return Err(err(format!("cannot start recording: {error}")));
+                return Err(err(format!("cannot start recording: {error}")).into());
             }
         };
         let package = package.ok_or_else(|| err("cannot start recording: no package was created"))?;
@@ -435,15 +691,47 @@ impl<M: Media> RecorderBackend for LibraryBackend<M> {
         }
         let failure = self.status.recording(package.id());
         self.report_status_failure(failure);
-        self.active = Some(Active { package, session: started.session, events: Vec::new(), transcription });
-        Ok(())
+
+        let restore_source = plan.source.as_ref().map(|_| std::mem::replace(&mut self.source, Some(source.clone())));
+        let restore_camera = plan.camera.map(|_| self.state.camera);
+
+        self.state.phase = Phase::Recording;
+        self.state.audio_only = source.is_audio_only();
+        // A new recording starts without an overlay; layers kept while idle still need sending.
+        let blank = self.layers().next().is_none();
+        self.synced = blank;
+
+        if let Some(want_camera) = plan.camera
+            && self.state.camera != want_camera
+            && let Err(refusal) = self.handle(Request::ToggleCamera)
+        {
+            warn_camera(format!("Camera overlay not changed: {refusal}"));
+        }
+
+        self.active = Some(Active {
+            package,
+            session: started.session,
+            events: Vec::new(),
+            transcription,
+            restore_source,
+            restore_camera,
+        });
+        Ok(Outcome::Started)
     }
 
     /// Ends the recording whatever happens: a session that fails to stop or
     /// finalize is reported as a notice, and the shell returns to idle.
-    fn stop(&mut self) -> Result<(), BackendError> {
-        let Active { package, mut session, events, transcription } =
-            self.active.take().ok_or_else(|| err("not recording"))?;
+    fn stop(&mut self) -> Result<Outcome, Refusal> {
+        let Active { package, mut session, events, transcription, restore_source, restore_camera } =
+            self.active.take().ok_or(Refusal::NotRecording)?;
+        if self.state.frozen {
+            session.unfreeze();
+            self.state.frozen = false;
+            self.marks = None;
+        }
+        self.camera = None;
+        self.input_hud = None;
+
         let failure = self.status.step(package.id(), StatusState::Processing, STEP_FINALIZING);
         self.report_status_failure(failure);
         for notice in session.take_notices().into_iter().chain(session.closing_notices()) {
@@ -470,105 +758,69 @@ impl<M: Media> RecorderBackend for LibraryBackend<M> {
                 self.report_status_failure(failure);
             }
         }
-        Ok(())
-    }
 
-    fn pause(&mut self) -> Result<(), BackendError> {
-        if let Some(active) = self.active.as_ref() {
-            active.transcription.mark_discontinuity();
+        self.state.phase = Phase::Idle;
+        self.state.audio_only = false;
+        self.synced = false;
+        if let Some(prev_source) = restore_source {
+            self.source = prev_source;
         }
-        self.session()?.pause().map_err(err)
+        if let Some(prev_camera) = restore_camera {
+            self.state.camera = prev_camera;
+        }
+        Ok(Outcome::Stopped)
     }
 
-    fn resume(&mut self) -> Result<(), BackendError> {
-        self.session()?.resume().map_err(err)
-    }
-
-    fn screenshot(&mut self, capture: RegionCapture<Vec<u8>>) -> Result<(), BackendError> {
-        let id = self.active.as_ref().ok_or_else(|| err("not recording"))?.package.id();
+    pub fn save_screenshot(&mut self, capture: RegionCapture<Vec<u8>>) -> Result<(), Refusal> {
+        let id = self.active.as_ref().ok_or(Refusal::NotRecording)?.package.id();
         let r = capture.region;
-        let pixels = crop_bgra(&capture.frame, r).ok_or_else(|| err("screenshot not saved: the frame has no pixels"))?;
-        let png = self.media.encode_png(r.width, r.height, &pixels).map_err(|e| err(format!("screenshot not saved: {e}")))?;
+        let pixels = crop_bgra(&capture.frame, r)
+            .ok_or_else(|| err("screenshot not saved: the frame has no pixels"))?;
+        let png = self.media.encode_png(r.width, r.height, &pixels)
+            .map_err(|e| err(format!("screenshot not saved: {e}")))?;
         let region = PixelRegion { x: r.x, y: r.y, width: r.width, height: r.height };
         self.library
             .add_screenshot(id, capture.frame.media_time, region, &png)
             .map(drop)
-            .map_err(|error| err(format!("screenshot not saved: {error}")))
+            .map_err(|error| err(format!("screenshot not saved: {error}")).into())
     }
 
-    fn freeze(&mut self) -> Result<(), BackendError> {
-        self.session()?.freeze().map_err(err)
+    /// Replaces the webcam Picture-in-Picture / fullscreen layer sent to the
+    /// video, handing back the replaced layer when no longer shared so its
+    /// buffer can be reused.
+    pub fn update_camera(&mut self, camera: Option<RgbaLayer>) -> Option<RgbaLayer> {
+        let previous = std::mem::replace(&mut self.camera, camera.map(Arc::new));
+        self.layer_changed(previous.is_some() || self.camera.is_some());
+        previous.and_then(|layer| Arc::try_unwrap(layer).ok())
     }
 
-    fn unfreeze(&mut self) -> Result<(), BackendError> {
-        self.session()?.unfreeze();
-        Ok(())
+    /// Replaces the canvas layer sent to the video.
+    pub fn update_marks(&mut self, marks: Option<RgbaLayer>) {
+        let changed = self.marks.is_some() || marks.is_some();
+        self.marks = marks.map(Arc::new);
+        self.layer_changed(changed);
     }
 
-    fn set_overlay(&mut self, overlay: Option<Arc<RgbaLayer>>) {
-        if let Some(active) = self.active.as_mut() {
-            active.session.set_overlay(overlay);
+    /// Replaces the cursor trail layer sent to the video.
+    pub fn update_trail(&mut self, trail: Option<RgbaLayer>) {
+        let changed = self.trail.is_some() || trail.is_some();
+        self.trail = trail.map(Arc::new);
+        self.layer_changed(changed);
+    }
+
+    /// Replaces the click-ripple & keystroke HUD layer sent to the video.
+    pub fn update_input_hud(&mut self, input_hud: Option<RgbaLayer>) {
+        let changed = self.input_hud.is_some() || input_hud.is_some();
+        self.input_hud = input_hud.map(Arc::new);
+        self.layer_changed(changed);
+    }
+
+    /// Records a structured click/keystroke event only while actively recording
+    /// video with the input overlay enabled.
+    pub fn record_input_event(&mut self, event: InputEventKind) {
+        if self.state.phase != Phase::Recording || !self.state.input_overlay || self.state.audio_only {
+            return;
         }
-    }
-
-    fn latest_composed_frame(&mut self) -> Option<Frame> {
-        self.active.as_mut()?.session.latest_frame()
-    }
-
-    fn select_source(&mut self, source: Source) -> Result<(), BackendError> {
-        if self.active.is_some() {
-            return Err(err("the source cannot change while recording"));
-        }
-        self.source = Some(source);
-        self.live_once = false;
-        self.transcript_once = true;
-        Ok(())
-    }
-
-    fn set_transcript_once(&mut self, save: bool) {
-        self.transcript_once = save;
-    }
-
-    fn select_source_for_setup(&mut self, source: Source, live_transcription: bool) -> Result<(), BackendError> {
-        self.select_source(source)?;
-        self.live_once = live_transcription;
-        Ok(())
-    }
-
-    fn live_caption(&mut self) -> Option<String> {
-        let active = self.active.as_mut()?;
-        let caption = active.transcription.poll_caption(Instant::now(), &self.notices);
-        let failure = self.status.live(active.package.id(), caption.as_deref());
-        self.report_status_failure(failure);
-        caption
-    }
-
-    fn selected_source(&self) -> Option<&Source> {
-        self.source.as_ref()
-    }
-
-    fn set_audio_settings(&mut self, settings: AudioSettings) {
-        self.settings = settings;
-    }
-
-    fn set_video_settings(&mut self, settings: VideoSettings) {
-        self.video = settings;
-    }
-
-    fn frame_size(&self) -> Option<Size> {
-        self.active.as_ref().map(|active| active.session.frame_size())
-    }
-
-    fn take_notices(&mut self) -> Vec<String> {
-        if let Some(active) = self.active.as_mut() {
-            for notice in active.session.take_notices() {
-                push(&self.notices, notice);
-            }
-        }
-        std::mem::take(&mut *self.notices.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))
-    }
-
-    fn record_input_event(&mut self, event: InputEventKind) {
         let Some(active) = self.active.as_mut() else { return };
         if active.events.len() >= MAX_RECORDED_EVENTS {
             return;
@@ -577,7 +829,116 @@ impl<M: Media> RecorderBackend for LibraryBackend<M> {
         active.events.push(InputEvent { at_ms, kind: event });
     }
 
-    fn finish_background_work(&mut self) {
-        self.wait_for_transcriptions();
+    /// Tray tooltip, carrying the recording indicator.
+    pub fn tooltip(&self) -> String {
+        let mut text = String::from("Video Prompting: ");
+        text.push_str(match (self.state.phase, self.state.audio_only) {
+            (Phase::Idle, _) => "idle",
+            (Phase::Recording, true) => "● REC (audio)",
+            (Phase::Recording, false) => "● REC",
+            (Phase::Paused, true) => "❚❚ paused (audio)",
+            (Phase::Paused, false) => "❚❚ paused",
+        });
+        if self.state.frozen {
+            text.push_str(", canvas frozen");
+        }
+        if self.state.trail && !self.state.audio_only {
+            text.push_str(", cursor trail");
+        }
+        text
     }
+
+    pub fn live_caption(&mut self) -> Option<String> {
+        let active = self.active.as_mut()?;
+        let caption = active.transcription.poll_caption(Instant::now(), &self.notices);
+        let failure = self.status.live(active.package.id(), caption.as_deref());
+        self.report_status_failure(failure);
+        caption
+    }
+
+    pub fn take_notices(&mut self) -> Vec<String> {
+        if let Some(active) = self.active.as_mut() {
+            for notice in active.session.take_notices() {
+                push(&self.notices, notice);
+            }
+        }
+        std::mem::take(&mut *self.notices.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))
+    }
+
+    fn unfreeze(&mut self) {
+        if let Some(active) = self.active.as_mut() {
+            active.session.unfreeze();
+        }
+        self.state.frozen = false;
+        self.update_marks(None);
+    }
+
+    fn frame_now(&mut self) -> Frame {
+        self.active.as_mut().and_then(|active| active.session.latest_frame()).unwrap_or(ComposedFrame {
+            id: 0,
+            media_time: Duration::ZERO,
+            size: self.screen,
+            image: Vec::new(),
+        })
+    }
+
+    /// Layers bottom to top.
+    fn layers(&self) -> impl Iterator<Item = &Arc<RgbaLayer>> {
+        [&self.camera, &self.trail, &self.input_hud, &self.marks].into_iter().flatten()
+    }
+
+    /// `changed` is false when an absent layer was cleared again: the HUD and
+    /// camera clear theirs on every UI sync, which needs no 1080p recomposite.
+    fn layer_changed(&mut self, changed: bool) {
+        if changed || !self.synced {
+            self.push_overlay();
+        }
+    }
+
+    fn push_overlay(&mut self) {
+        if self.state.phase == Phase::Idle {
+            self.synced = false;
+            return;
+        }
+        let layers: Vec<&Arc<RgbaLayer>> = self.layers().collect();
+        // A size mismatch keeps only the top same-size run; sharing a single
+        // contributing layer avoids cloning its pixel buffer.
+        let start = (1..layers.len()).rev().find(|&i| layers[i].size() != layers[i - 1].size()).unwrap_or(0);
+        let combined = match layers.get(start..).unwrap_or(&[]) {
+            [] => None,
+            [only] => Some(Arc::clone(only)),
+            many => {
+                let refs: Vec<&RgbaLayer> = many.iter().map(|layer| layer.as_ref()).collect();
+                blend_stack(&refs).map(Arc::new)
+            }
+        };
+        if let Some(active) = self.active.as_mut() {
+            active.session.set_overlay(combined);
+        }
+        self.synced = true;
+    }
+
+    fn active_session_mut(&mut self) -> Result<&mut M::Session, SessionError> {
+        self.active.as_mut().map(|active| &mut active.session).ok_or_else(|| err("not recording"))
+    }
+}
+
+impl<M: Media> Drop for RecordingSession<M> {
+    fn drop(&mut self) {
+        // Stop capture before joining background transcription workers so no
+        // WASAPI thread, preview worker, EngineLease, or whisper-server outlives us.
+        if let Some(active) = self.active.take() {
+            drop(active.session);
+            self.coordinator.abort_recording(active.transcription);
+        }
+        self.coordinator.wait_all();
+    }
+}
+
+fn push(notices: &Mutex<Vec<String>>, message: String) {
+    notices.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(message);
+}
+
+fn err(message: impl Into<String>) -> SessionError {
+    SessionError(message.into())
 }

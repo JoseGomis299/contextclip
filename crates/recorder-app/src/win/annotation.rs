@@ -12,9 +12,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{Error, PCWSTR, PWSTR, Result};
 
-use crate::backend::Frame;
 use crate::canvas::{Board, bounding};
 use crate::config::Config;
+use crate::session::Frame;
 use crate::win::layered::{Dib, Overlay};
 
 /// The canvas window: a [`Board`] presented through a retained DIB.
@@ -160,7 +160,7 @@ impl Drop for HoverTip {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::controller::Phase;
+    use crate::session::Phase;
     use crate::toolbar::{ToolbarItem, ToolbarSnapshot};
     use windows::Win32::UI::Controls::TTM_GETTEXTW;
     use windows::Win32::UI::WindowsAndMessaging::{

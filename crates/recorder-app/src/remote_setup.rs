@@ -11,10 +11,9 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::backend::RecorderBackend;
 use crate::config::VideoSettings;
 use crate::control::{Decision, RecordingMode};
-use crate::controller::{Controller, Phase, Refusal, Request};
+use crate::session::{Phase, Refusal, StartPlan};
 use crate::sources::{AudioOnlyMode, AudioSettings, Source, SourceKind};
 
 /// Schema version of `setup.json`.
@@ -287,6 +286,22 @@ impl ConfirmedStart {
     pub fn from_confirmation(source: Option<Source>) -> Self {
         Self { source, setup: None, live_transcription: false, save_transcript: true }
     }
+
+    /// Converts this confirmed setup into a one-shot [`StartPlan`].
+    pub fn into_start_plan(self, configured_video: VideoSettings) -> StartPlan {
+        let video = self
+            .setup
+            .map(|setup| setup.video_settings(configured_video))
+            .filter(|&settings| settings != configured_video);
+        StartPlan {
+            source: self.source,
+            audio: self.setup.map(|setup| setup.audio),
+            video,
+            camera: self.setup.map(|setup| setup.camera),
+            live_transcription: self.live_transcription,
+            save_transcript: self.save_transcript,
+        }
+    }
 }
 
 pub fn time_left(deadline: Instant, now: Instant, phase: Phase) -> Result<Duration, Decision> {
@@ -355,78 +370,4 @@ pub fn run_setup(
         live_transcription: answer.live_transcription,
         save_transcript: answer.save_transcript,
     })
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct AfterStop {
-    pub source: Option<Source>,
-    pub camera: Option<bool>,
-}
-
-impl AfterStop {
-    pub fn keep_current_source(&mut self) {
-        self.source = None;
-    }
-
-    pub fn restore<B: RecorderBackend>(&mut self, controller: &mut Controller<B>) {
-        if let Some(prev) = self.source.take() {
-            let _ = controller.backend_mut().select_source(prev);
-        }
-        if let Some(camera) = self.camera.take()
-            && camera != controller.state().camera
-        {
-            let _ = controller.handle(Request::ToggleCamera);
-        }
-    }
-}
-
-pub fn start_confirmed<B: RecorderBackend>(
-    controller: &mut Controller<B>, confirmed: ConfirmedStart, description: &str,
-    configured_audio: AudioSettings, after_stop: &mut AfterStop, warn: &mut dyn FnMut(String),
-) -> Decision {
-    let previous_source = controller.backend().selected_source().cloned();
-    let switched_for_remote = confirmed.source.is_some();
-    if let Some(source) = confirmed.source
-        && let Err(error) = controller.backend_mut().select_source_for_setup(source, confirmed.live_transcription)
-    {
-        warn(format!("Recording requested by an AI assistant did not start: {error}"));
-        return Decision::Failed(error.to_string());
-    }
-    controller.backend_mut().set_transcript_once(confirmed.save_transcript);
-    if let Some(options) = confirmed.setup {
-        controller.backend_mut().set_audio_settings(options.audio);
-    }
-    let result = controller.start_remote(description, |_| true);
-    if result.is_err() {
-        // A refusal before the backend started must not carry the opt-out over.
-        controller.backend_mut().set_transcript_once(true);
-    }
-    if let Some(options) = confirmed.setup {
-        // The backend takes its audio plan at start; later sessions use the configured defaults.
-        controller.backend_mut().set_audio_settings(configured_audio);
-        if result.is_ok() {
-            let previous_camera = controller.state().camera;
-            after_stop.camera = Some(previous_camera);
-            if previous_camera != options.camera
-                && let Err(refusal) = controller.handle(Request::ToggleCamera)
-            {
-                warn(format!("Camera overlay not changed: {refusal}"));
-            }
-        }
-    }
-    if switched_for_remote {
-        if result.is_ok() {
-            after_stop.source = previous_source;
-        } else if let Some(prev) = previous_source {
-            let _ = controller.backend_mut().select_source(prev);
-        }
-    }
-    match result {
-        Ok(_) => Decision::Approved,
-        Err(Refusal::Declined) => Decision::Declined,
-        Err(refusal) => {
-            warn(format!("Recording requested by an AI assistant did not start: {refusal}"));
-            Decision::Failed(refusal.to_string())
-        }
-    }
 }
