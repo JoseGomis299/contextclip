@@ -297,3 +297,46 @@ fn requests_while_a_dialog_is_open_are_declined_not_queued() {
     entered.recv_timeout(Duration::from_secs(10)).unwrap();
     assert_eq!(again.join().unwrap(), "{\"id\":\"4242-2\",\"approved\":true}\n");
 }
+
+#[test]
+fn unterminated_eof_without_newline_never_reaches_the_user() {
+    let fake = Fake::new(Decision::Approved);
+    let mut written = Vec::new();
+
+    serve(Cursor::new(RECORDING_LINE.as_bytes()), &mut written, &fake).unwrap();
+
+    assert!(fake.asked().is_empty(), "EOF without newline must not prompt the user");
+    if !written.is_empty() {
+        let text = String::from_utf8(written).unwrap();
+        assert!(text.contains("\"approved\":false"), "unexpected reply: {text}");
+    }
+}
+
+#[test]
+fn empty_eof_without_newline_is_ignored_without_prompting() {
+    let fake = Fake::new(Decision::Approved);
+    let mut written = Vec::new();
+
+    serve(Cursor::new(Vec::<u8>::new()), &mut written, &fake).unwrap();
+
+    assert!(fake.asked().is_empty(), "empty EOF must not prompt the user");
+    assert!(written.is_empty(), "empty EOF should not write a reply");
+}
+
+#[test]
+fn captured_511_char_window_title_is_accepted_in_share_request() {
+    let fake = Fake::new(Decision::Declined);
+    let title = "A".repeat(511);
+    let request = serde_json::json!({
+        "id": "title-511",
+        "type": "authorize_share",
+        "client": "pi",
+        "recording_id": ID,
+        "recording_title": title,
+        "content": "video",
+        "detail": format!("video file of \"{title}\""),
+    });
+
+    assert_eq!(reply(&request.to_string(), &fake), "{\"id\":\"title-511\",\"approved\":false}\n");
+    assert_eq!(fake.asked().len(), 1);
+}

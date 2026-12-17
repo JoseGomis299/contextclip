@@ -151,6 +151,16 @@ impl ControlPipe {
                 && error.code() != ERROR_PIPE_CONNECTED.to_hresult()
             {
                 log(&format!("control pipe: connect failed: {error}"));
+                // Keep at least one live pipe handle open so another process
+                // cannot claim the pipe name with FILE_FLAG_FIRST_PIPE_INSTANCE
+                // when a client disconnects before ConnectNamedPipe completes.
+                // SAFETY: `pipe` is still exclusively owned by this loop.
+                if unsafe { DisconnectNamedPipe(HANDLE(pipe.as_raw_handle() as isize)) }.is_ok() {
+                    listening = Some(pipe);
+                } else {
+                    // Create a replacement instance before dropping `pipe`.
+                    listening = instance(&self.name, &self.security, false).ok();
+                }
                 continue;
             }
             // Listen again before serving, so the next client finds the pipe.
