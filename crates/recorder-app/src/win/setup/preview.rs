@@ -169,6 +169,9 @@ impl Admission {
     }
 
     fn revoke(&self) {
+        // Hold the wake lock across the store+notify so the worker cannot
+        // observe `is_open() == true` and then sleep past this wakeup.
+        let _guard = self.wake.0.lock();
         self.closed.store(true, Ordering::SeqCst);
         self.wake.1.notify_all();
     }
@@ -382,6 +385,11 @@ fn serve<C: Capture>(
             let keep: HashSet<(usize, Target)> = active_order.iter().copied().collect();
             // Drop any stream no longer visible in the viewport immediately.
             entries.retain(|&idx, entry| keep.contains(&(idx, entry.target)));
+            // Clear cached status on retained entries so status badges are always
+            // re-emitted under the new revision (preventing Pending lock-in).
+            for entry in entries.values_mut() {
+                entry.last_status = None;
+            }
             for &(idx, target) in &active_order {
                 entries.entry(idx).or_insert_with(|| ActiveEntry {
                     target,
@@ -410,17 +418,17 @@ fn serve<C: Capture>(
                     StepOutcome::NoChange => {}
                     StepOutcome::Status(status) => {
                         if entry.last_status != Some(status) {
-                            entry.last_status = Some(status);
-                            if matches!(
-                                events.try_send(WorkerEvent::Status {
-                                    revision: current_revision,
-                                    source_index,
-                                    status,
-                                }),
-                                Err(mpsc::TrySendError::Disconnected(_))
-                            ) {
-                                disconnected = true;
-                                break;
+                            match events.try_send(WorkerEvent::Status {
+                                revision: current_revision,
+                                source_index,
+                                status,
+                            }) {
+                                Ok(()) => entry.last_status = Some(status),
+                                Err(mpsc::TrySendError::Full(_)) => {}
+                                Err(mpsc::TrySendError::Disconnected(_)) => {
+                                    disconnected = true;
+                                    break;
+                                }
                             }
                         }
                     }
@@ -498,7 +506,7 @@ impl Gate<'_> {
         }
         if entry.stream.is_none() {
             if entry.failed {
-                return StepOutcome::NoChange;
+                return StepOutcome::Status(PreviewStatus::Unavailable);
             }
             match self.bind(capture) {
                 Bind::Bound(stream) => entry.stream = Some(stream),
@@ -1146,5 +1154,38 @@ mod tests {
         let _ = h.release.send(());
         h.wait_for_exit();
         assert_eq!(h.steps(), [Check]);
+    }
+
+    #[test]
+    fn scroll_revision_bump_before_poll_reemits_blocked_status_for_retained_card() {
+        let mut h = Harness::new(None, far());
+        // Source 0 has a mismatched PID -> blocked -> Unavailable.
+        let blocked_source = Source {
+            handle: 1,
+            name: "Blocked".into(),
+            kind: SourceKind::Window { process_id: PID + 99, process_name: Some("other.exe".into()) },
+            bounds: ScreenRect { x: 0, y: 0, width: 800, height: 600 },
+        };
+        let sources = vec![blocked_source, window_source(2), window_source(3)];
+        h.pool.set_visible(&sources, &[0, 1], false);
+        // Wait until worker processes rev 1 without calling poll_updates() on UI yet.
+        let started = Instant::now();
+        while h.steps().is_empty() {
+            assert!(started.elapsed() < WAIT);
+            thread::sleep(Duration::from_millis(5));
+        }
+        // Scroll so source 0 is retained while source 1 is replaced by source 2 (rev 2).
+        // Rev 1's status event is stale and discarded; worker must re-emit under rev 2.
+        h.pool.set_visible(&sources, &[0, 2], false);
+        let started = Instant::now();
+        while !matches!(h.pool.card(0), Some(CardPreview::Status(PreviewStatus::Unavailable)))
+            || !matches!(h.pool.card(2), Some(CardPreview::Image { .. }))
+        {
+            assert!(started.elapsed() < WAIT, "retained blocked card must not stay stuck Pending");
+            h.pool.poll_updates();
+            thread::sleep(Duration::from_millis(5));
+        }
+        h.pool.revoke();
+        h.wait_for_exit();
     }
 }

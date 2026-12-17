@@ -45,8 +45,9 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Shell::{SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGetFileInfoW};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DI_NORMAL, DestroyIcon, DrawIconEx, GCLP_HICON, GCLP_HICONSM, GetClassLongPtrW, HICON, ICON_BIG,
-    ICON_SMALL2, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_GETICON,
+    DI_NORMAL, DestroyIcon, DrawIconEx, GCLP_HICON, GCLP_HICONSM, GetClassLongPtrW,
+    GetWindowThreadProcessId, HICON, ICON_BIG, ICON_SMALL2, SMTO_ABORTIFHUNG, SendMessageTimeoutW,
+    WM_GETICON,
 };
 use windows::core::{Interface, PCWSTR, PWSTR, Result, w};
 use windows_numerics::{Matrix3x2, Vector2};
@@ -228,12 +229,15 @@ impl Renderer {
     pub(super) fn resize(&mut self, phys_w: u32, phys_h: u32, dpi: f32) -> Result<()> {
         let phys_w = phys_w.max(1);
         let phys_h = phys_h.max(1);
-        if phys_w == self.phys_w && phys_h == self.phys_h && (dpi - self.dpi).abs() < 0.1 {
+        if phys_w == self.phys_w && phys_h == self.phys_h && (dpi - self.dpi).abs() < 0.1 && self.target.is_some() {
             return Ok(());
         }
-        self.dpi = dpi;
-        self.phys_w = phys_w;
-        self.phys_h = phys_h;
+        self.recover(phys_w, phys_h, dpi)
+    }
+
+    pub(super) fn recover(&mut self, phys_w: u32, phys_h: u32, dpi: f32) -> Result<()> {
+        let phys_w = phys_w.max(1);
+        let phys_h = phys_h.max(1);
         // SAFETY: unbind the backbuffer bitmap before resizing swapchain buffers.
         unsafe {
             self.ctx.SetTarget(None);
@@ -247,6 +251,9 @@ impl Renderer {
             )?;
             self.ctx.SetDpi(dpi, dpi);
         }
+        self.dpi = dpi;
+        self.phys_w = phys_w;
+        self.phys_h = phys_h;
         self.bind_backbuffer()
     }
 
@@ -1319,8 +1326,12 @@ impl TextFormats {
 
 /// Best-effort 32x32 premultiplied BGRA application icon extraction.
 fn extract_window_icon_bgra(hwnd: HWND, process_id: u32) -> Option<Vec<u8>> {
-    // SAFETY: Win32 icon lookups with short SendMessageTimeoutW; owned HICONs are destroyed.
+    // SAFETY: Win32 icon lookups with PID recheck and short SendMessageTimeoutW; owned HICONs are destroyed.
     unsafe {
+        let mut actual_pid = 0;
+        if GetWindowThreadProcessId(hwnd, Some(&mut actual_pid)) == 0 || actual_pid != process_id {
+            return None;
+        }
         let mut owned_icon: Option<HICON> = None;
         let mut icon = HICON::default();
 

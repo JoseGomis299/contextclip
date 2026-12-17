@@ -109,10 +109,9 @@ impl<'a> Modal<'a> {
         let preview_guard = self.preview.borrow();
         if let (Some(renderer), Some(pool)) = (self.renderer.borrow_mut().as_mut(), preview_guard.as_ref()) {
             if renderer.draw(self.client, self.sources, &state, &layout, pool).is_err() {
-                // Attempt device/swapchain recovery on next paint if needed.
                 let mut rc = RECT::default();
                 if unsafe { GetClientRect(hwnd, &mut rc) }.is_ok() {
-                    let _ = renderer.resize(
+                    let _ = renderer.recover(
                         (rc.right - rc.left).max(1) as u32,
                         (rc.bottom - rc.top).max(1) as u32,
                         self.dpi.get(),
@@ -543,7 +542,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 let hit = modal.layout.borrow().hit_test(x, y);
                 match hit {
                     Some(HitTarget::ScrollbarThumb) => {
-                        if let Some(thumb) = modal.layout.borrow().scrollbar_thumb {
+                        let thumb = modal.layout.borrow().scrollbar_thumb;
+                        if let Some(thumb) = thumb {
                             *modal.scroll_drag.borrow_mut() = Some(ScrollDrag { grab_offset_y: y - thumb.top });
                             modal.state.borrow_mut().pressed = Some(HitTarget::ScrollbarThumb);
                             SetCapture(hwnd);
@@ -620,19 +620,32 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             }
             WM_LBUTTONDBLCLK => {
                 let (x, y) = lparam_dip(lparam, modal.dpi.get());
-                if let Some(HitTarget::Card(idx)) = modal.layout.borrow().hit_test(x, y) {
+                let hit = modal.layout.borrow().hit_test(x, y);
+                if let Some(HitTarget::Card(idx)) = hit {
                     modal.state.borrow_mut().select_card(idx, modal.sources);
                     modal.confirm(hwnd);
                 }
                 LRESULT(0)
             }
+            WM_CAPTURECHANGED => {
+                *modal.scroll_drag.borrow_mut() = None;
+                let mut state = modal.state.borrow_mut();
+                if state.pressed.take().is_some() {
+                    modal.mark_dirty();
+                }
+                LRESULT(0)
+            }
             WM_SETCURSOR => {
                 if (lparam.0 & 0xFFFF) as u32 == HTCLIENT {
-                    let cursor_id = if modal.state.borrow().hover.is_some() {
-                        IDC_HAND
-                    } else {
-                        IDC_ARROW
+                    let interactive = {
+                        let state = modal.state.borrow();
+                        match state.hover {
+                            None => false,
+                            Some(HitTarget::Start) => state.selected_source(modal.sources).is_some(),
+                            Some(_) => true,
+                        }
                     };
+                    let cursor_id = if interactive { IDC_HAND } else { IDC_ARROW };
                     if let Ok(cursor) = LoadCursorW(None, cursor_id) {
                         SetCursor(Some(cursor));
                     }
@@ -723,6 +736,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     }
                 }
                 LRESULT(0)
+            }
+            WM_NCDESTROY => {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }

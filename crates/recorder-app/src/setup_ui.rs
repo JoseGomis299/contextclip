@@ -313,6 +313,9 @@ impl SetupUiState {
         if slot.is_none_or(|i| sources.get(i).is_none_or(|s| !tab.matches(s))) {
             *slot = sources.iter().position(|source| tab.matches(source));
         }
+        if !self.focus_order(sources).contains(&self.focus) {
+            self.focus = FocusTarget::Tab(tab);
+        }
     }
 
     pub fn select_card(&mut self, source_index: usize, sources: &[Source]) {
@@ -446,8 +449,10 @@ impl SetupUiState {
 }
 
 fn compute_layout(sources: &[Source], state: &SetupUiState, width: f32, height: f32) -> SetupLayout {
-    let width = width.max(640.0);
-    let height = height.max(480.0);
+    let width = width.max(600.0);
+    let height = height.max(320.0);
+    let compact = width < 700.0;
+    let pad = if compact { 16.0 } else { OUTER_PAD };
 
     let header_rect = RectF::xywh(0.0, 0.0, width, HEADER_H);
     let tab_bar_rect = RectF::xywh(0.0, HEADER_H, width, TAB_BAR_H);
@@ -459,7 +464,7 @@ fn compute_layout(sources: &[Source], state: &SetupUiState, width: f32, height: 
         sources.iter().filter(|s| SetupTab::Audio.matches(s)).count(),
     ];
     let tab_widths = [132.0_f32, 162.0_f32, 122.0_f32];
-    let mut tab_x = OUTER_PAD;
+    let mut tab_x = pad;
     let mut tabs = [(SetupTab::Screens, RectF::default(), 0); 3];
     for (i, tab) in SetupTab::ALL.into_iter().enumerate() {
         let w = tab_widths[i];
@@ -468,11 +473,16 @@ fn compute_layout(sources: &[Source], state: &SetupUiState, width: f32, height: 
     }
 
     let viewport_top = HEADER_H + TAB_BAR_H;
-    let footer_top = (height - FOOTER_H).max(viewport_top + 140.0);
+    // Keep the bottom options and action bar strictly inside `0..height`, even
+    // on compact / 200%-DPI laptop displays where client height is ~400 DIPs.
+    let footer_top = (height - FOOTER_H).max(viewport_top + 60.0);
+    let actual_footer_h = (height - footer_top).max(0.0);
+    let action_h = FOOTER_ACTION_H.min(actual_footer_h);
+    let options_h = (actual_footer_h - action_h).max(0.0);
     let viewport_rect = RectF::new(0.0, viewport_top, width, footer_top);
     let footer_rect = RectF::new(0.0, footer_top, width, height);
-    let options_band = RectF::xywh(0.0, footer_top, width, FOOTER_OPTIONS_H);
-    let action_band = RectF::new(0.0, footer_top + FOOTER_OPTIONS_H, width, height);
+    let options_band = RectF::xywh(0.0, footer_top, width, options_h);
+    let action_band = RectF::new(0.0, footer_top + options_h, width, height);
 
     let tab_indices: Vec<usize> = sources
         .iter()
@@ -498,11 +508,11 @@ fn compute_layout(sources: &[Source], state: &SetupUiState, width: f32, height: 
     let has_scrollbar = max_scroll > 0.5;
 
     let right_gutter = if has_scrollbar {
-        OUTER_PAD + SCROLLBAR_W + SCROLLBAR_MARGIN
+        pad + SCROLLBAR_W + SCROLLBAR_MARGIN
     } else {
-        OUTER_PAD
+        pad
     };
-    let usable_w = (width - OUTER_PAD - right_gutter).max(240.0);
+    let usable_w = (width - pad - right_gutter).max(240.0);
     let card_w = ((usable_w - gap * (columns.saturating_sub(1) as f32)) / columns as f32).floor();
 
     // Vertically center the 3 Audio cards when they easily fit inside the viewport.
@@ -516,7 +526,7 @@ fn compute_layout(sources: &[Source], state: &SetupUiState, width: f32, height: 
     for (slot, &source_index) in tab_indices.iter().enumerate() {
         let col = slot % columns;
         let row = slot / columns;
-        let x = OUTER_PAD + col as f32 * (card_w + gap);
+        let x = pad + col as f32 * (card_w + gap);
         let y = start_y + row as f32 * (card_h + gap);
         let rect = RectF::xywh(x, y, card_w, card_h);
         let thumb_h = (card_h - meta_h).max(0.0);
@@ -548,9 +558,9 @@ fn compute_layout(sources: &[Source], state: &SetupUiState, width: f32, height: 
 
     let mut option_chips = Vec::with_capacity(6);
     let (quality_label_rect, quality_group_rect, quality_pills) = if state.tab != SetupTab::Audio {
-        let q_label = RectF::xywh(OUTER_PAD, row1_y, 48.0, chip_h);
-        let pill_w = 58.0;
-        let q_x = q_label.right + 6.0;
+        let q_label = RectF::xywh(pad, row1_y, if compact { 44.0 } else { 48.0 }, chip_h);
+        let pill_w = if compact { 52.0 } else { 58.0 };
+        let q_x = q_label.right + if compact { 4.0 } else { 6.0 };
         let group = RectF::xywh(q_x, row1_y, pill_w * 3.0 + 4.0, chip_h);
         let pills = [
             (VideoQuality::Original, RectF::xywh(q_x + 2.0, row1_y + 2.0, pill_w, chip_h - 4.0)),
@@ -558,17 +568,18 @@ fn compute_layout(sources: &[Source], state: &SetupUiState, width: f32, height: 
             (VideoQuality::P720, RectF::xywh(q_x + 2.0 + pill_w * 2.0, row1_y + 2.0, pill_w, chip_h - 4.0)),
         ];
 
-        let mut cx = group.right + 14.0;
+        let chip_gap = if compact { 6.0 } else { 8.0 };
+        let mut cx = group.right + if compact { 10.0 } else { 14.0 };
         let video_chips: [(OptionControl, f32, bool); 3] = match state.tab {
             SetupTab::Screens => [
-                (OptionControl::Microphone, 114.0, state.checks.microphone),
-                (OptionControl::SystemAudio, 124.0, state.checks.system),
-                (OptionControl::Camera, 134.0, state.checks.camera),
+                (OptionControl::Microphone, if compact { 108.0 } else { 114.0 }, state.checks.microphone),
+                (OptionControl::SystemAudio, if compact { 116.0 } else { 124.0 }, state.checks.system),
+                (OptionControl::Camera, if compact { 126.0 } else { 134.0 }, state.checks.camera),
             ],
             SetupTab::Applications => [
-                (OptionControl::Microphone, 114.0, state.checks.microphone),
-                (OptionControl::ApplicationAudio, 112.0, state.checks.application),
-                (OptionControl::Camera, 134.0, state.checks.camera),
+                (OptionControl::Microphone, if compact { 108.0 } else { 114.0 }, state.checks.microphone),
+                (OptionControl::ApplicationAudio, if compact { 106.0 } else { 112.0 }, state.checks.application),
+                (OptionControl::Camera, if compact { 126.0 } else { 134.0 }, state.checks.camera),
             ],
             SetupTab::Audio => unreachable!(),
         };
@@ -579,7 +590,7 @@ fn compute_layout(sources: &[Source], state: &SetupUiState, width: f32, height: 
                 checked,
                 enabled: true,
             });
-            cx += w + 8.0;
+            cx += w + chip_gap;
         }
         (Some(q_label), Some(group), Some(pills))
     } else {
@@ -591,13 +602,13 @@ fn compute_layout(sources: &[Source], state: &SetupUiState, width: f32, height: 
     let save_w = 156.0;
     option_chips.push(OptionChipLayout {
         control: OptionControl::LiveTranscription,
-        rect: RectF::xywh(OUTER_PAD, row2_y, live_w, chip_h),
+        rect: RectF::xywh(pad, row2_y, live_w, chip_h),
         checked: state.checks.live_transcription,
         enabled: true,
     });
     option_chips.push(OptionChipLayout {
         control: OptionControl::SaveTranscript,
-        rect: RectF::xywh(OUTER_PAD + live_w + 10.0, row2_y, save_w, chip_h),
+        rect: RectF::xywh(pad + live_w + 10.0, row2_y, save_w, chip_h),
         checked: state.checks.save_transcript,
         enabled: true,
     });
@@ -607,7 +618,7 @@ fn compute_layout(sources: &[Source], state: &SetupUiState, width: f32, height: 
     let btn_y = action_band.top + (action_band.height() - btn_h) * 0.5;
     let start_w = 148.0;
     let cancel_w = 96.0;
-    let start_rect = RectF::xywh(width - OUTER_PAD - start_w, btn_y, start_w, btn_h);
+    let start_rect = RectF::xywh(width - pad - start_w, btn_y, start_w, btn_h);
     let cancel_rect = RectF::xywh(start_rect.left - 12.0 - cancel_w, btn_y, cancel_w, btn_h);
 
     SetupLayout {
@@ -804,9 +815,9 @@ mod tests {
     }
 
     #[test]
-    fn bottom_controls_fit_without_overflow_at_minimum_and_default_widths() {
+    fn bottom_controls_fit_without_overflow_at_compact_high_dpi_and_default_sizes() {
         let sources = sample_sources(3);
-        for (w, h) in [(680.0, 520.0), (DEFAULT_WIDTH, DEFAULT_HEIGHT)] {
+        for (w, h) in [(640.0, 400.0), (680.0, 520.0), (DEFAULT_WIDTH, DEFAULT_HEIGHT)] {
             for tab in SetupTab::ALL {
                 let mut state = SetupUiState::new(&sources, Some(0), SetupChecks::default());
                 state.set_tab(tab, &sources);
@@ -814,10 +825,22 @@ mod tests {
                 for chip in &layout.option_chips {
                     assert!(chip.rect.right <= w - 8.0, "chip {:?} overflowed width {w}", chip.control);
                     assert!(chip.rect.top >= layout.footer_rect.top);
+                    assert!(chip.rect.bottom <= layout.action_band.top + 1.0);
                 }
                 assert!(layout.cancel_rect.right < layout.start_rect.left);
                 assert!(layout.start_rect.right <= w);
+                assert!(layout.cancel_rect.bottom <= h, "Cancel clipped at height {h}");
+                assert!(layout.start_rect.bottom <= h, "Start clipped at height {h}");
             }
         }
+    }
+
+    #[test]
+    fn switching_to_audio_tab_clamps_stale_video_option_focus() {
+        let sources = sample_sources(2);
+        let mut state = SetupUiState::new(&sources, Some(0), SetupChecks::default());
+        state.focus = FocusTarget::Option(OptionControl::SystemAudio);
+        state.set_tab(SetupTab::Audio, &sources);
+        assert_eq!(state.focus, FocusTarget::Tab(SetupTab::Audio));
     }
 }
