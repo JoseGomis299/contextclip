@@ -4,6 +4,7 @@
 
 use recorder_interaction::{Color, FramePoint, Mark, PixelRect, RgbaLayer, Size, render_marks};
 
+use crate::config::{Action, Config};
 use crate::controller::Phase;
 use crate::pixels::blend_over;
 use crate::sources::ScreenRect;
@@ -72,12 +73,57 @@ impl ToolbarItem {
         Self::Stop,
     ];
 
+    /// The same action used for hotkey dispatch; the handle has no shortcut.
+    pub fn action(self) -> Option<Action> {
+        Some(match self {
+            Self::Handle => return None,
+            Self::PauseResume => Action::PauseResume,
+            Self::Screenshot => Action::Screenshot,
+            Self::FreezeCanvas => Action::FreezeCanvas,
+            Self::CursorTrail => Action::CursorTrail,
+            Self::InputOverlay => Action::InputOverlay,
+            Self::Camera => Action::Camera,
+            Self::Stop => Action::StartStop,
+        })
+    }
+
+    fn unavailable(self, state: ToolbarSnapshot) -> Option<&'static str> {
+        match self {
+            Self::Screenshot | Self::FreezeCanvas | Self::CursorTrail | Self::InputOverlay | Self::Camera
+                if state.audio_only => Some(" — unavailable in audio-only mode"),
+            Self::Screenshot if state.phase == Phase::Paused => Some(" — unavailable while paused"),
+            _ => None,
+        }
+    }
+
+    pub fn tooltip(self, state: ToolbarSnapshot, config: &Config) -> String {
+        let label = match self {
+            Self::Handle => return "Drag to move or dock the toolbar".into(),
+            Self::PauseResume if state.phase == Phase::Paused => "Resume recording",
+            Self::PauseResume => "Pause recording",
+            Self::Screenshot => "Capture a region screenshot",
+            Self::FreezeCanvas if state.frozen => return close_drawing_tooltip(config),
+            Self::FreezeCanvas => "Freeze the picture to draw",
+            Self::CursorTrail => "Toggle the cursor trail",
+            Self::InputOverlay => "Toggle click and keystroke highlights",
+            Self::Camera => "Toggle the webcam overlay",
+            Self::Stop => "Stop recording",
+        };
+        let reason = self.unavailable(state).unwrap_or_default();
+        let shortcut = config.shortcut(self.action().expect("button action"));
+        format!("{label}{reason} ({shortcut})")
+    }
+
     fn span(self) -> u32 {
         match self {
             Self::Handle => HANDLE_SPAN,
             _ => BUTTON,
         }
     }
+}
+
+pub(crate) fn close_drawing_tooltip(config: &Config) -> String {
+    format!("Close drawing and discard marks ({})", config.shortcut(Action::FreezeCanvas))
 }
 
 /// Visual state rendered into the toolbar.
@@ -298,13 +344,7 @@ pub fn render_toolbar(orientation: Orientation, state: ToolbarSnapshot) -> RgbaL
     let muted = Color { r: 120, g: 120, b: 130 };
 
     for (item, rect) in items_for(orientation) {
-        let disabled = match item {
-            ToolbarItem::Screenshot => state.audio_only || state.phase == Phase::Paused,
-            ToolbarItem::FreezeCanvas | ToolbarItem::CursorTrail | ToolbarItem::InputOverlay | ToolbarItem::Camera => {
-                state.audio_only
-            }
-            _ => false,
-        };
+        let disabled = item.unavailable(state).is_some();
         let active = !disabled
             && match item {
                 ToolbarItem::FreezeCanvas => state.frozen,

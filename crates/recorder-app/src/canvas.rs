@@ -2,7 +2,9 @@
 
 use recorder_interaction::{Color, FramePoint, Mark, PixelRect, RgbaLayer, Size, Tool, render_marks};
 
+use crate::config::Config;
 use crate::pixels::blend_over;
+use crate::toolbar::close_drawing_tooltip;
 
 /// Colours on keys 1–6.
 pub const PALETTE: [Color; 6] = [
@@ -85,6 +87,18 @@ pub enum PaletteItem {
     Undo,
 }
 
+impl PaletteItem {
+    pub fn tooltip(self) -> String {
+        match self {
+            Self::Tool(ToolKind::Pen) => "Draw freehand (P)".into(),
+            Self::Tool(ToolKind::Arrow) => "Draw an arrow (A)".into(),
+            Self::Tool(ToolKind::Eraser) => "Erase marks (E)".into(),
+            Self::Color(index) => format!("Select ink color ({})", index + 1),
+            Self::Undo => "Undo the last mark (Ctrl+Z)".into(),
+        }
+    }
+}
+
 /// Top-left corner of the palette in window pixels.
 pub const PALETTE_ORIGIN: (u32, u32) = (16, 16);
 const BUTTON: u32 = 40;
@@ -101,50 +115,75 @@ fn item(index: usize) -> PaletteItem {
     }
 }
 
-/// Every palette button and its rectangle in window pixels, left to right.
-pub fn palette_items() -> impl Iterator<Item = (PaletteItem, PixelRect)> {
-    (0..ITEMS).map(|i| {
-        let rect = PixelRect { x: PALETTE_ORIGIN.0 + i as u32 * STEP, y: PALETTE_ORIGIN.1, width: BUTTON, height: BUTTON };
-        (item(i), rect)
-    })
+fn button_rect(slot: u32) -> PixelRect {
+    PixelRect { x: PALETTE_ORIGIN.0 + slot * STEP, y: PALETTE_ORIGIN.1, width: BUTTON, height: BUTTON }
 }
 
-/// The palette button under a window pixel.
+fn contains(r: PixelRect, x: i32, y: i32) -> bool {
+    (r.x as i32..(r.x + r.width) as i32).contains(&x) && (r.y as i32..(r.y + r.height) as i32).contains(&y)
+}
+
+/// Palette tools, colors and undo, left to right after the close button.
+pub fn palette_items() -> impl Iterator<Item = (PaletteItem, PixelRect)> {
+    (0..ITEMS).map(|i| (item(i), button_rect(i as u32 + 1)))
+}
+
+/// The tool, color or undo button under a window pixel.
 pub fn palette_hit(x: i32, y: i32) -> Option<PaletteItem> {
-    let (x, y) = (u32::try_from(x).ok()?, u32::try_from(y).ok()?);
-    palette_items().find(|(_, r)| x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height).map(|(item, _)| item)
+    palette_items().find(|(_, r)| contains(*r, x, y)).map(|(item, _)| item)
+}
+
+/// Close is first so it remains visible even on narrow captures.
+pub fn close_hit(x: i32, y: i32) -> bool {
+    contains(button_rect(0), x, y)
+}
+
+pub fn close_tooltip(config: &Config) -> String {
+    close_drawing_tooltip(config)
 }
 
 /// The palette strip, to draw at [`PALETTE_ORIGIN`], highlighting `brush`.
 pub fn render_palette(brush: &Brush) -> RgbaLayer {
-    let size = Size::new(STEP * ITEMS as u32 - (STEP - BUTTON), BUTTON).expect("non-empty");
+    let size = Size::new(STEP * ITEMS as u32 + BUTTON, BUTTON).expect("non-empty");
     let mut background = vec![0u8; size.width() as usize * size.height() as usize * 4];
     let mut icons = Vec::new();
     let white = Color { r: 255, g: 255, b: 255 };
     let at = |x: u32, y: u32| FramePoint { x, y };
-    for (index, (entry, _)) in palette_items().enumerate() {
+    let buttons = std::iter::once(None).chain(palette_items().map(|(item, _)| Some(item)));
+    for (index, entry) in buttons.enumerate() {
         let left = index as u32 * STEP;
-        let selected = entry == PaletteItem::Tool(brush.kind()) || entry == PaletteItem::Color(brush.color);
+        let selected = entry == Some(PaletteItem::Tool(brush.kind())) || entry == Some(PaletteItem::Color(brush.color));
         for y in 0..BUTTON {
             for x in 0..BUTTON {
                 let edge = x < 3 || y < 3 || x >= BUTTON - 3 || y >= BUTTON - 3;
-                let rgba = if selected && edge { [255, 255, 255, 255] } else { [45, 45, 48, 235] };
+                let rgba = if entry.is_none() {
+                    [155, 32, 40, 250]
+                } else if selected && edge {
+                    [255, 255, 255, 255]
+                } else {
+                    [45, 45, 48, 235]
+                };
                 let i = (y as usize * size.width() as usize + (left + x) as usize) * 4;
                 background[i..i + 4].copy_from_slice(&rgba);
             }
         }
         let c = left + BUTTON / 2;
-        icons.push(match entry {
-            PaletteItem::Tool(ToolKind::Pen) => {
+        let icon = match entry {
+            Some(PaletteItem::Tool(ToolKind::Pen)) => {
                 Mark::Pen { color: white, width: 4, points: vec![at(c - 10, 28), at(c - 3, 14), at(c + 3, 26), at(c + 10, 12)] }
             }
-            PaletteItem::Tool(ToolKind::Arrow) => Mark::Arrow { color: white, width: 3, from: at(c - 11, 29), to: at(c + 11, 11) },
-            PaletteItem::Tool(ToolKind::Eraser) => {
+            Some(PaletteItem::Tool(ToolKind::Arrow)) => Mark::Arrow { color: white, width: 3, from: at(c - 11, 29), to: at(c + 11, 11) },
+            Some(PaletteItem::Tool(ToolKind::Eraser)) => {
                 Mark::Pen { color: Color { r: 255, g: 170, b: 190 }, width: 12, points: vec![at(c - 7, 20), at(c + 7, 20)] }
             }
-            PaletteItem::Color(n) => Mark::Pen { color: PALETTE[n], width: 22, points: vec![at(c, 20)] },
-            PaletteItem::Undo => Mark::Arrow { color: white, width: 3, from: at(c + 11, 20), to: at(c - 11, 20) },
-        });
+            Some(PaletteItem::Color(n)) => Mark::Pen { color: PALETTE[n], width: 22, points: vec![at(c, 20)] },
+            Some(PaletteItem::Undo) => Mark::Arrow { color: white, width: 3, from: at(c + 11, 20), to: at(c - 11, 20) },
+            None => {
+                icons.push(Mark::Pen { color: white, width: 4, points: vec![at(c - 8, 12), at(c + 8, 28)] });
+                Mark::Pen { color: white, width: 4, points: vec![at(c + 8, 12), at(c - 8, 28)] }
+            }
+        };
+        icons.push(icon);
     }
     let background = RgbaLayer::from_pixels(size, background).expect("sized");
     blend_over(&background, &render_marks(&icons, size))

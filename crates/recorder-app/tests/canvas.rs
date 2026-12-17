@@ -1,8 +1,13 @@
 use std::time::Duration;
 
-use recorder_app::canvas::{Brush, CanvasKey, PALETTE, PaletteItem, ToolKind, canvas_key, palette_hit, palette_items};
+use recorder_app::canvas::{
+    Brush, CanvasKey, PALETTE, PALETTE_ORIGIN, PaletteItem, ToolKind, canvas_key, close_hit, close_tooltip,
+    palette_hit, palette_items, render_palette,
+};
+use recorder_app::config::Config;
+use recorder_app::pixels::{canvas_window_damage, compose_canvas_region, compose_canvas_window};
 use recorder_app::picker::{PickerEvent, PickerSession, PickerStep};
-use recorder_interaction::{ComposedFrame, PixelRect, PreviewPoint, PreviewRect, Size, Tool};
+use recorder_interaction::{ComposedFrame, FramePoint, Mark, PixelRect, PreviewPoint, PreviewRect, RgbaLayer, Size, Tool, render_marks};
 
 #[test]
 fn canvas_keys_select_tools_colours_and_undo() {
@@ -31,15 +36,71 @@ fn brush_applies_keys_and_builds_tools() {
 
 #[test]
 fn palette_offers_three_tools_six_colours_and_undo() {
-    let items: Vec<_> = palette_items().map(|(item, _)| item).collect();
-    assert_eq!(items.len(), 10);
-    assert_eq!(items[0], PaletteItem::Tool(ToolKind::Pen));
-    assert_eq!(items[9], PaletteItem::Undo);
-    for (item, rect) in palette_items() {
+    let tips = [
+        "Draw freehand (P)", "Draw an arrow (A)", "Erase marks (E)",
+        "Select ink color (1)", "Select ink color (2)", "Select ink color (3)", "Select ink color (4)",
+        "Select ink color (5)", "Select ink color (6)", "Undo the last mark (Ctrl+Z)",
+    ];
+    assert_eq!(palette_items().count(), tips.len());
+    assert_eq!(palette_items().next().unwrap().0, PaletteItem::Tool(ToolKind::Pen));
+    assert_eq!(palette_items().last().unwrap().0, PaletteItem::Undo);
+    for ((item, rect), tip) in palette_items().zip(tips) {
         let centre = (rect.x + rect.width / 2, rect.y + rect.height / 2);
         assert_eq!(palette_hit(centre.0 as i32, centre.1 as i32), Some(item));
+        assert_eq!(item.tooltip(), tip);
     }
     assert_eq!(palette_hit(1000, 1000), None);
+}
+
+#[test]
+fn drawing_palette_has_a_visible_distinct_close_action_and_the_freeze_binding() {
+    let (x, y) = PALETTE_ORIGIN;
+    assert!(close_hit(x as i32 + 20, y as i32 + 20));
+    assert!(!close_hit(x as i32 - 1, y as i32 + 20));
+    assert!(!close_hit(x as i32 + 40, y as i32 + 20));
+    assert_eq!(palette_hit(x as i32 + 20, y as i32 + 20), None);
+    assert_eq!(render_palette(&Brush::default()).pixel(20, 20), Some([255, 255, 255, 255]));
+    let config = Config::parse("[shortcuts]\nfreeze_canvas = \"Alt+F4\"").unwrap();
+    assert_eq!(close_tooltip(&config), "Close drawing and discard marks (Alt+F4)");
+}
+
+#[test]
+fn crop_composition_updates_only_the_projected_damage_including_palette_overlap() {
+    let mut base = frame();
+    base.size = Size::new(4, 3).unwrap();
+    let screen = Size::new(9, 7).unwrap();
+    let palette = RgbaLayer::from_pixels(Size::new(1, 1).unwrap(), vec![40, 100, 220, 128]).unwrap();
+    let mark = Mark::Pen { color: PALETTE[0], width: 1, points: vec![FramePoint { x: 1, y: 1 }] };
+    let source_damage = PixelRect { x: 1, y: 1, width: 1, height: 1 };
+    let window_damage = PixelRect { x: 3, y: 3, width: 2, height: 2 };
+    assert_eq!(canvas_window_damage(source_damage, base.size, screen), Some(window_damage));
+    let unsampled = PixelRect { x: 1, y: 0, width: 1, height: 1 };
+    assert_eq!(canvas_window_damage(unsampled, base.size, Size::new(2, 1).unwrap()), None);
+
+    let ink = render_marks(&[mark], base.size);
+    let empty = RgbaLayer::new(base.size);
+    let palette_at = (4, 3);
+    for image in [vec![], [29, 11, 4, 0].repeat(12)] {
+        base.image = image;
+        let old = compose_canvas_window(&base, &empty, &palette, palette_at, screen);
+        let mut partial = old.clone();
+        let stride = screen.width() as usize * 4;
+        compose_canvas_region(&base, &ink, &palette, palette_at, screen, window_damage, &mut partial);
+        assert_eq!(partial, compose_canvas_window(&base, &ink, &palette, palette_at, screen));
+        for y in 0..screen.height() as usize {
+            for x in 0..screen.width() as usize {
+                let i = y * stride + x * 4;
+                let expected = match (x, y) {
+                    (4, 3) => &[130, 65, 135, 255],
+                    (3..=4, 3..=4) => &[40, 30, 230, 255],
+                    _ => &old[i..i + 4],
+                };
+                assert_eq!(&partial[i..i + 4], expected);
+            }
+        }
+        compose_canvas_region(&base, &empty, &palette, palette_at, screen, window_damage, &mut partial);
+        assert_eq!(partial, old);
+    }
 }
 
 fn frame() -> ComposedFrame<Vec<u8>> {

@@ -14,9 +14,16 @@ Windows tray shell (`video-prompting.exe`) wired to the real pipeline:
   canvas, Ctrl+Alt+T cursor trail, Ctrl+Alt+K toggle click & keystroke overlay.
 - Floating recording toolbar: appears while recording, docked centered at the
   top edge by default; drag the left handle to move freely or snap/dock to any
-  of the four screen edges (switches horizontal/vertical automatically). Uses
+  of the four screen edges (switches horizontal/vertical automatically). Hover
+  over a control to see what it does and its configured shortcut, if any. Uses
   `WS_EX_NOACTIVATE` so clicking never steals focus, and `WDA_EXCLUDEFROMCAPTURE`
   so it never appears in the recording.
+- Frozen drawing canvas: use the palette or press **P** for pen, **A** for arrow,
+  **E** for eraser, **1–6** for color, or **Ctrl+Z** to undo. Hover over the
+  palette for shortcut reminders. Click the red **×** at the left of the
+  palette or press the configured freeze shortcut again to return to live
+  video and clear the marks. Marks drawn while frozen are still recorded;
+  palette and close clicks do not create click ripples.
 - Click ripples & keystroke HUD: enabled by default while recording, composited
   into the video (cyan = left click, orange = right click, violet = middle click;
   bottom-center keycap chips for all pressed keys and shortcut chords). Toggle

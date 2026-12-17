@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use recorder_interaction::{
     AnnotationSurface, Color, ComposedFrame, FramePoint, FrozenCanvas, Mark, PreviewPoint,
-    PreviewRect, Size, Tool,
+    PixelRect, PreviewRect, Size, Tool, render_marks,
 };
 
 const RED: Color = Color { r: 255, g: 0, b: 0 };
@@ -138,6 +138,73 @@ fn undo_during_a_stroke_abandons_that_stroke() {
         canvas.marks(),
         [Mark::Pen { color: RED, width: 4, points: vec![px(21, 21)] }]
     );
+}
+
+#[test]
+fn retained_pixels_match_full_replay_and_damage_contains_every_changed_pixel() {
+    let mut canvas = canvas();
+    let mut previous = render_marks(&[], canvas.base().size);
+    let mut check = |canvas: &mut FrozenCanvas<_>| {
+        let expected = render_marks(canvas.marks(), canvas.base().size);
+        let damage = canvas.take_damage();
+        assert_eq!(canvas.layer(), &expected);
+        assert_eq!(canvas.take_damage(), None);
+        for y in 0..expected.size().height() {
+            for x in 0..expected.size().width() {
+                if expected.pixel(x, y) != previous.pixel(x, y) {
+                    assert!(damage.is_some_and(|r| (r.x..r.x + r.width).contains(&x) && (r.y..r.y + r.height).contains(&y)), "missing damage at {x},{y}");
+                }
+            }
+        }
+        previous = expected;
+        damage
+    };
+
+    let contrasting_arrow = Tool::Arrow { color: Color { r: 0, g: 0, b: 255 }, width: 4 };
+    for tool in [PEN, ERASER, PEN, contrasting_arrow] {
+        canvas.begin(tool, at(20, 20));
+        check(&mut canvas);
+        canvas.extend(at(46, 22));
+        check(&mut canvas);
+        canvas.extend(at(46, 22));
+        assert_eq!(check(&mut canvas), None);
+        // Replace a long arrow with a shorter one, then clamp outside the frame.
+        canvas.extend(at(19, 20));
+        check(&mut canvas);
+        canvas.extend(at(500, 60));
+        check(&mut canvas);
+        canvas.finish();
+        assert_eq!(check(&mut canvas), None);
+    }
+    canvas.begin(ARROW, at(10, 10));
+    check(&mut canvas);
+    canvas.begin(PEN, at(9, 10)); // implicit finish drops the zero-length arrow
+    check(&mut canvas);
+    canvas.begin(ERASER, at(20, 20));
+    check(&mut canvas);
+    canvas.undo(); // undo also abandons an active eraser and restores the underlying ink
+    check(&mut canvas);
+    for _ in 0..4 {
+        canvas.undo();
+        check(&mut canvas);
+    }
+    canvas.undo();
+    assert_eq!(check(&mut canvas), None);
+}
+
+#[test]
+fn a_short_pen_move_dirties_only_one_segment_after_a_long_stroke() {
+    let size = Size::new(1920, 1080).unwrap();
+    let mut canvas = FrozenCanvas::new(ComposedFrame { size, ..frame(1) }, PreviewRect::new(0, 0, size));
+    canvas.begin(PEN, at(10, 50));
+    for x in 11..1010 {
+        canvas.extend(at(x, 50));
+    }
+    canvas.take_damage();
+    canvas.extend(at(1010, 50));
+    assert_eq!(canvas.take_damage(), Some(PixelRect { x: 1007, y: 48, width: 6, height: 5 }));
+    assert_eq!(canvas.marks(), [Mark::Pen { color: RED, width: 4, points: (10..=1010).map(|x| px(x, 50)).collect() }]);
+    assert_eq!(canvas.layer(), &render_marks(canvas.marks(), size));
 }
 
 #[test]

@@ -1,3 +1,4 @@
+use recorder_app::config::{Action, Config};
 use recorder_app::controller::Phase;
 use recorder_app::sources::ScreenRect;
 use recorder_app::toolbar::{
@@ -105,6 +106,44 @@ fn hit_testing_covers_handle_and_every_action_in_both_orientations() {
         assert_eq!(toolbar.hit(-1, 10), None);
         assert_eq!(toolbar.hit(10_000, 10), None);
     }
+}
+
+#[test]
+fn every_toolbar_item_explains_its_action_and_uses_the_configured_binding() {
+    let config = Config::parse(r#"
+[shortcuts]
+start_stop = "Alt+F1"
+pause_resume = "Alt+F2"
+screenshot = "Alt+F3"
+freeze_canvas = "Alt+F4"
+cursor_trail = "Alt+F5"
+input_overlay = "Alt+F6"
+camera = "Alt+F7"
+"#).unwrap();
+    let state = ToolbarSnapshot {
+        phase: Phase::Recording, frozen: false, trail: false, input_overlay: false, camera: false,
+        audio_only: false, hovered: None,
+    };
+    let actions = [
+        (None, "Drag to move or dock the toolbar"),
+        (Some(Action::PauseResume), "Pause recording (Alt+F2)"),
+        (Some(Action::Screenshot), "Capture a region screenshot (Alt+F3)"),
+        (Some(Action::FreezeCanvas), "Freeze the picture to draw (Alt+F4)"),
+        (Some(Action::CursorTrail), "Toggle the cursor trail (Alt+F5)"),
+        (Some(Action::InputOverlay), "Toggle click and keystroke highlights (Alt+F6)"),
+        (Some(Action::Camera), "Toggle the webcam overlay (Alt+F7)"),
+        (Some(Action::StartStop), "Stop recording (Alt+F1)"),
+    ];
+    for (item, (action, text)) in ToolbarItem::ALL.into_iter().zip(actions) {
+        assert_eq!(item.action(), action);
+        assert_eq!(item.tooltip(state, &config), text);
+    }
+    let paused = ToolbarSnapshot { phase: Phase::Paused, frozen: true, ..state };
+    assert_eq!(ToolbarItem::PauseResume.tooltip(paused, &config), "Resume recording (Alt+F2)");
+    assert_eq!(ToolbarItem::Screenshot.tooltip(paused, &config), "Capture a region screenshot — unavailable while paused (Alt+F3)");
+    assert_eq!(ToolbarItem::FreezeCanvas.tooltip(paused, &config), "Close drawing and discard marks (Alt+F4)");
+    let audio = ToolbarSnapshot { audio_only: true, ..state };
+    assert_eq!(ToolbarItem::Camera.tooltip(audio, &config), "Toggle the webcam overlay — unavailable in audio-only mode (Alt+F7)");
 }
 
 #[test]

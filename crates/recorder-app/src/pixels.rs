@@ -9,11 +9,15 @@ fn mul(c: u8, a: u8) -> u8 {
     ((u32::from(c) * u32::from(a) + 127) / 255) as u8
 }
 
+fn premultiply(px: &[u8]) -> [u8; 4] {
+    [mul(px[2], px[3]), mul(px[1], px[3]), mul(px[0], px[3]), px[3]]
+}
+
 /// Straight RGBA to premultiplied BGRA, same layout.
 pub fn premultiplied_bgra(layer: &RgbaLayer) -> Vec<u8> {
     let mut out = Vec::with_capacity(layer.pixels().len());
     for px in layer.pixels().chunks_exact(4) {
-        out.extend_from_slice(&[mul(px[2], px[3]), mul(px[1], px[3]), mul(px[0], px[3]), px[3]]);
+        out.extend_from_slice(&premultiply(px));
     }
     out
 }
@@ -86,31 +90,48 @@ const CATCH_INPUT: [u8; 4] = [0, 0, 0, 1];
 /// The canvas window: frozen frame (or a near-transparent sheet), marks,
 /// then the palette at `palette_at`. Premultiplied BGRA of `screen`.
 pub fn compose_canvas_window(base: &Frame, marks: &RgbaLayer, palette: &RgbaLayer, palette_at: (u32, u32), screen: Size) -> Vec<u8> {
-    let marks_bgra = premultiplied_bgra(marks);
-    let mut out = Vec::with_capacity(screen.width() as usize * screen.height() as usize * 4);
-    for y in 0..screen.height() {
-        for x in 0..screen.width() {
+    let mut out = vec![0; screen.width() as usize * screen.height() as usize * 4];
+    let full = PixelRect { x: 0, y: 0, width: screen.width(), height: screen.height() };
+    compose_canvas_region(base, marks, palette, palette_at, screen, full, &mut out);
+    out
+}
+
+/// The window pixels that sample `damage` with the compositor's floor mapping.
+pub fn canvas_window_damage(damage: PixelRect, frame: Size, screen: Size) -> Option<PixelRect> {
+    let scale = |v: u32, from: u32, to: u32| (u64::from(v.min(from)) * u64::from(to)).div_ceil(u64::from(from)) as u32;
+    let x = scale(damage.x, frame.width(), screen.width());
+    let y = scale(damage.y, frame.height(), screen.height());
+    let right = scale(damage.x.saturating_add(damage.width), frame.width(), screen.width());
+    let bottom = scale(damage.y.saturating_add(damage.height), frame.height(), screen.height());
+    (right > x && bottom > y).then_some(PixelRect { x, y, width: right - x, height: bottom - y })
+}
+
+/// Recompose only `dirty` (clipped to the window) in a full-size BGRA buffer.
+pub fn compose_canvas_region(
+    base: &Frame, marks: &RgbaLayer, palette: &RgbaLayer, palette_at: (u32, u32),
+    screen: Size, dirty: PixelRect, out: &mut [u8],
+) {
+    let stride = screen.width() as usize * 4;
+    assert_eq!(out.len(), stride * screen.height() as usize, "overlay buffer size");
+    let right = dirty.x.saturating_add(dirty.width).min(screen.width());
+    let bottom = dirty.y.saturating_add(dirty.height).min(screen.height());
+    for y in dirty.y..bottom {
+        for x in dirty.x..right {
             let (fx, fy) = to_frame(x, y, base.size, screen);
             let mut px = base_pixel(base, fx, fy).unwrap_or(CATCH_INPUT);
             let (mx, my) = to_frame(x, y, marks.size(), screen);
-            let i = (my as usize * marks.size().width() as usize + mx as usize) * 4;
-            over(&mut px, [marks_bgra[i], marks_bgra[i + 1], marks_bgra[i + 2], marks_bgra[i + 3]]);
-            out.extend_from_slice(&px);
-        }
-    }
-    let palette_bgra = premultiplied_bgra(palette);
-    let (px0, py0) = palette_at;
-    for y in 0..palette.size().height() {
-        for x in 0..palette.size().width() {
-            let (sx, sy) = (px0 + x, py0 + y);
-            if sx < screen.width() && sy < screen.height() {
-                let s = (y as usize * palette.size().width() as usize + x as usize) * 4;
-                let d = (sy as usize * screen.width() as usize + sx as usize) * 4;
-                over(&mut out[d..d + 4], [palette_bgra[s], palette_bgra[s + 1], palette_bgra[s + 2], palette_bgra[s + 3]]);
+            if let Some(mark) = marks.pixel(mx, my) {
+                over(&mut px, premultiply(&mark));
             }
+            if let (Some(px_x), Some(px_y)) = (x.checked_sub(palette_at.0), y.checked_sub(palette_at.1))
+                && let Some(palette_pixel) = palette.pixel(px_x, px_y)
+            {
+                over(&mut px, premultiply(&palette_pixel));
+            }
+            let i = y as usize * stride + x as usize * 4;
+            out[i..i + 4].copy_from_slice(&px);
         }
     }
-    out
 }
 
 /// The region picker window: the invocation frame dimmed outside the

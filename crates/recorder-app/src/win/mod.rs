@@ -3,6 +3,7 @@
 //! Every decision is delegated to the pure modules; this file only turns
 //! window messages into their inputs and their outputs into pixels.
 
+mod annotation;
 mod camera;
 pub mod control;
 mod hooks;
@@ -17,31 +18,31 @@ use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, HOT_KEY_MODIFIERS, MOD_NOREPEAT, RegisterHotKey, ReleaseCapture, SetCapture, TME_LEAVE,
+    GetCapture, GetKeyState, HOT_KEY_MODIFIERS, MOD_NOREPEAT, RegisterHotKey, ReleaseCapture, SetCapture, TME_LEAVE,
     TRACKMOUSEEVENT, TrackMouseEvent, UnregisterHotKey, VK_CONTROL, VK_ESCAPE, VK_RETURN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CS_DBLCLKS, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
-    GetCursorPos, GetMessageW, GetSystemMetrics, IDC_ARROW, IDC_CROSS, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS,
+    GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowRect, IDC_ARROW, IDC_CROSS, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS,
     IDC_SIZENWSE, IDC_SIZEWE, KillTimer, LoadCursorW, MA_NOACTIVATE, MENU_ITEM_FLAGS, MF_CHECKED, MF_GRAYED,
     MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, PostQuitMessage, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SetCursor,
     SetForegroundWindow, SetTimer, TPM_RETURNCMD, TrackPopupMenu, TranslateMessage, WM_APP, WM_CAPTURECHANGED,
     WM_CONTEXTMENU, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
     WM_MOUSEMOVE, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
-use windows::core::{PCWSTR, Result, w};
+use windows::core::{Error, PCWSTR, Result, w};
 
-use recorder_interaction::{FramePoint, FrozenCanvas, PreviewPoint, PreviewRect, Size, render_marks, render_trail};
+use recorder_interaction::{FramePoint, PreviewPoint, PreviewRect, Size, render_trail};
 use recorder_library::{InputEventKind, MouseButtonKind};
 
 use crate::backend::{Frame, RecorderBackend};
 use crate::camera::{CameraFrame, CameraHit, CameraOverlayState, composite_camera_layer, render_camera_window};
-use crate::canvas::{Brush, CanvasKey, PALETTE_ORIGIN, PaletteItem, canvas_key, palette_hit, render_palette};
+use crate::canvas::{CanvasKey, PaletteItem, canvas_key, close_hit, palette_hit};
 use crate::config::{Action, Config};
 use crate::control::{Decision, OneAtATime, RecordingMode, recording_prompt};
 use crate::controller::{Controller, Outcome, Phase, Refusal, Request};
@@ -51,7 +52,8 @@ use crate::mapping::SourceMapping;
 use crate::picker::{PickerEvent, PickerSession, PickerStep};
 use crate::sources::{AudioOnlyMode, ScreenRect, Source, SourceKind};
 use crate::toolbar::{ToolbarItem, ToolbarSnapshot, ToolbarState, render_toolbar};
-use crate::pixels::{compose_canvas_window, compose_picker_window, premultiplied_bgra};
+use crate::pixels::{compose_picker_window, premultiplied_bgra};
+use annotation::{Canvas, HoverTip};
 use camera::{CameraCapture, CameraDevice, list_cameras};
 use control::{AppDecider, Answer, ControlPipe, RemoteStart};
 use hooks::{InputHooks, RawInput};
@@ -72,6 +74,8 @@ const NOTICE_TIMER: usize = 2;
 const INPUT_TIMER: usize = 3;
 /// Refreshes the floating webcam window and video overlay (~30 fps).
 const CAMERA_TIMER: usize = 4;
+/// Flushes pending annotation pixels to the recorder (~30 fps).
+const CANVAS_TIMER: usize = 5;
 /// Temporary hotkey registered ONLY while the camera box is fullscreen so `Esc` always exits it.
 const CAMERA_ESC_HOTKEY: i32 = 100;
 const MK_LBUTTON: usize = 0x1;
@@ -146,6 +150,7 @@ struct InputHud {
 }
 
 struct Toolbar {
+    tip: Option<HoverTip>, // Destroy before the owning overlay.
     overlay: Overlay,
     state: ToolbarState,
     hovered: Option<ToolbarItem>,
@@ -160,12 +165,6 @@ struct CameraWindow {
     last_frame: Option<Arc<CameraFrame>>,
     last_seq: u64,
     esc_hotkey_registered: bool,
-}
-
-struct Canvas {
-    overlay: Overlay,
-    canvas: FrozenCanvas<Vec<u8>>,
-    brush: Brush,
 }
 
 struct Picker {
@@ -322,6 +321,27 @@ fn point(lparam: LPARAM) -> PreviewPoint {
     PreviewPoint { x: i32::from(lparam.0 as u16 as i16), y: i32::from((lparam.0 >> 16) as u16 as i16) }
 }
 
+fn track_mouse_leave(hwnd: HWND) {
+    let mut track = TRACKMOUSEEVENT {
+        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+        dwFlags: TME_LEAVE,
+        hwndTrack: hwnd,
+        dwHoverTime: 0,
+    };
+    // SAFETY: valid local TRACKMOUSEEVENT for our own overlay window.
+    let _ = unsafe { TrackMouseEvent(&mut track) };
+}
+
+fn hover_tip(owner: HWND) -> Option<HoverTip> {
+    match HoverTip::new(owner) {
+        Ok(tip) => Some(tip),
+        Err(error) => {
+            log(&format!("cannot show overlay tooltips: {error}"));
+            None
+        }
+    }
+}
+
 fn desktop_sources() -> Vec<Source> {
     let mut sources = desktop::monitor_sources();
     sources.extend(desktop::window_sources());
@@ -391,6 +411,7 @@ impl App {
                 WM_TIMER if wparam.0 == TRAIL_TIMER => self.tick_trail(),
                 WM_TIMER if wparam.0 == INPUT_TIMER => self.tick_input_hud(),
                 WM_TIMER if wparam.0 == CAMERA_TIMER => self.tick_camera(),
+                WM_TIMER if wparam.0 == CANVAS_TIMER => self.flush_canvas_marks(),
                 WM_TIMER if wparam.0 == NOTICE_TIMER => {
                     self.poll_notices();
                     // Also catches a WM_REMOTE that arrived while a modal menu was open.
@@ -553,6 +574,14 @@ impl App {
         if request == Request::Screenshot && self.picker.is_some() {
             return;
         }
+        if self.canvas.is_some() && matches!(request, Request::ToggleFreeze | Request::ToggleRecording) {
+            // The input hook queues mouse-down before the canvas receives it. Drain while
+            // the controls still exist so a close click cannot leak into the live picture.
+            self.tick_input_hud();
+        }
+        if matches!(request, Request::Screenshot | Request::ToggleFreeze | Request::TogglePause | Request::ToggleRecording) {
+            self.flush_canvas_marks();
+        }
         match self.controller.handle(request) {
             Ok(Outcome::Frozen(frame)) => self.open_canvas(frame),
             Ok(Outcome::PickRegion(frame)) => self.open_picker(frame),
@@ -563,7 +592,7 @@ impl App {
         let state = self.controller.state();
         log(&format!("{request:?} -> {state:?}"));
         if !state.frozen {
-            self.canvas = None;
+            self.close_canvas();
         }
         if (!state.trail || state.audio_only) && self.trail.take().is_some() {
             // SAFETY: the timer was set on our own window.
@@ -1116,7 +1145,8 @@ impl App {
             let rect = toolbar_state.rect(area);
             match Overlay::create(Kind::Toolbar, rect) {
                 Ok(overlay) => {
-                    self.toolbar = Some(Toolbar { overlay, state: toolbar_state, hovered: None, rect });
+                    let tip = hover_tip(overlay.hwnd());
+                    self.toolbar = Some(Toolbar { tip, overlay, state: toolbar_state, hovered: None, rect });
                 }
                 Err(error) => {
                     self.warn(&format!("cannot show recording toolbar: {error}"));
@@ -1139,6 +1169,10 @@ impl App {
             audio_only: state.audio_only,
             hovered: toolbar.hovered,
         };
+        if let Some(tip) = toolbar.tip.as_mut() {
+            let text = toolbar.hovered.map(|item| item.tooltip(snapshot, &self.config));
+            tip.set(text.as_deref());
+        }
         let layer = render_toolbar(toolbar.state.orientation(), snapshot);
         if let Err(error) = toolbar.overlay.present(&premultiplied_bgra(&layer)) {
             log(&format!("toolbar draw failed: {error}"));
@@ -1151,28 +1185,24 @@ impl App {
             WM_LBUTTONDOWN => {
                 let local = point(lparam);
                 let hit = self.toolbar.as_ref().and_then(|tb| tb.state.hit(local.x, local.y));
-                match hit {
-                    Some(ToolbarItem::Handle) => {
-                        let mut pt = POINT::default();
-                        // SAFETY: writes into a local POINT.
-                        let _ = unsafe { GetCursorPos(&mut pt) };
-                        let area = self.work_area_for(pt.x, pt.y);
-                        if let Some(tb) = self.toolbar.as_mut() {
-                            tb.state.begin_drag(pt.x, pt.y, area);
-                        }
-                        // SAFETY: capturing the pointer for our own toolbar window.
-                        unsafe { SetCapture(hwnd) };
+                if hit == Some(ToolbarItem::Handle) {
+                    let mut pt = POINT::default();
+                    // SAFETY: writes into a local POINT.
+                    let _ = unsafe { GetCursorPos(&mut pt) };
+                    let area = self.work_area_for(pt.x, pt.y);
+                    if let Some(tb) = self.toolbar.as_mut() {
+                        tb.state.begin_drag(pt.x, pt.y, area);
+                        tb.hovered = None;
                     }
-                    Some(ToolbarItem::PauseResume) => self.request(Request::TogglePause),
-                    Some(ToolbarItem::Screenshot) if !self.controller.state().audio_only => self.request(Request::Screenshot),
-                    Some(ToolbarItem::FreezeCanvas) if !self.controller.state().audio_only => self.request(Request::ToggleFreeze),
-                    Some(ToolbarItem::CursorTrail) if !self.controller.state().audio_only => self.request(Request::ToggleTrail),
-                    Some(ToolbarItem::InputOverlay) if !self.controller.state().audio_only => self.request(Request::ToggleInputOverlay),
-                    Some(ToolbarItem::Camera) if !self.controller.state().audio_only => self.request(Request::ToggleCamera),
-                    Some(ToolbarItem::Stop) => self.request(Request::ToggleRecording),
-                    _ => {}
+                    self.redraw_toolbar();
+                    // SAFETY: capturing the pointer for our own toolbar window.
+                    unsafe { SetCapture(hwnd) };
+                } else if let Some(action) = hit.and_then(ToolbarItem::action)
+                    && (!self.controller.state().audio_only || matches!(action, Action::PauseResume | Action::StartStop))
+                    && let Some(request) = request_for(action)
+                {
+                    self.request(request);
                 }
-                Some(LRESULT(0))
             }
             WM_MOUSEMOVE => {
                 let dragging = self.toolbar.as_ref().is_some_and(|tb| tb.state.is_dragging());
@@ -1199,18 +1229,10 @@ impl App {
                         }
                     });
                     if changed {
-                        let mut track = TRACKMOUSEEVENT {
-                            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                            dwFlags: TME_LEAVE,
-                            hwndTrack: hwnd,
-                            dwHoverTime: 0,
-                        };
-                        // SAFETY: valid local TRACKMOUSEEVENT for our own toolbar HWND.
-                        let _ = unsafe { TrackMouseEvent(&mut track) };
+                        track_mouse_leave(hwnd);
                         self.redraw_toolbar();
                     }
                 }
-                Some(LRESULT(0))
             }
             WM_MOUSELEAVE => {
                 if let Some(tb) = self.toolbar.as_mut()
@@ -1218,27 +1240,8 @@ impl App {
                 {
                     self.redraw_toolbar();
                 }
-                Some(LRESULT(0))
             }
-            WM_LBUTTONUP => {
-                let dragging = self.toolbar.as_ref().is_some_and(|tb| tb.state.is_dragging());
-                if dragging {
-                    // SAFETY: releases capture taken on handle press.
-                    let _ = unsafe { ReleaseCapture() };
-                    let mut pt = POINT::default();
-                    // SAFETY: writes into a local POINT.
-                    let _ = unsafe { GetCursorPos(&mut pt) };
-                    let area = self.work_area_for(pt.x, pt.y);
-                    if let Some(tb) = self.toolbar.as_mut() {
-                        let rect = tb.state.end_drag(pt.x, pt.y, area);
-                        tb.rect = rect;
-                        tb.overlay.set_bounds(rect);
-                    }
-                    self.redraw_toolbar();
-                }
-                Some(LRESULT(0))
-            }
-            WM_CAPTURECHANGED => {
+            WM_LBUTTONUP | WM_CAPTURECHANGED => {
                 let dragging = self.toolbar.as_ref().is_some_and(|tb| tb.state.is_dragging());
                 if dragging {
                     let mut pt = POINT::default();
@@ -1250,12 +1253,16 @@ impl App {
                         tb.rect = rect;
                         tb.overlay.set_bounds(rect);
                     }
+                    if msg == WM_LBUTTONUP {
+                        // SAFETY: releases capture taken on handle press.
+                        let _ = unsafe { ReleaseCapture() };
+                    }
                     self.redraw_toolbar();
                 }
-                Some(LRESULT(0))
             }
-            _ => None,
+            _ => return None,
         }
+        Some(LRESULT(0))
     }
 
     fn sync_input_hud(&mut self) {
@@ -1298,8 +1305,13 @@ impl App {
     fn tick_input_hud(&mut self) {
         let video = self.mapping();
         let suppress_all = self.picker.is_some();
-        let canvas_origin = self.canvas.as_ref().map(|_| self.mapping().bounds());
         let Some(hud) = self.input_hud.as_mut() else { return };
+        let canvas_bounds = self.canvas.as_ref().and_then(|canvas| {
+            let mut bounds = RECT::default();
+            // SAFETY: the canvas window is live; bounds is a writable out parameter.
+            unsafe { GetWindowRect(canvas.overlay.hwnd(), &mut bounds) }.ok()?;
+            Some(bounds)
+        });
         let now = Instant::now();
         let mut recorded_events = Vec::new();
         for event in hud.hooks.drain() {
@@ -1310,8 +1322,11 @@ impl App {
                 RawInput::Click { x, y, button } => {
                     let on_toolbar = self.toolbar.as_ref().is_some_and(|tb| tb.state.covers_click(tb.rect, x, y));
                     let on_camera = self.camera.as_ref().is_some_and(|cam| cam.state.covers_click(x, y));
-                    let on_canvas_palette = canvas_origin.is_some_and(|b| palette_hit(x - b.x, y - b.y).is_some());
-                    if !on_toolbar && !on_camera && !on_canvas_palette {
+                    let on_canvas_controls = canvas_bounds.is_some_and(|b| {
+                        (b.left..b.right).contains(&x) && (b.top..b.bottom).contains(&y)
+                            && (close_hit(x - b.left, y - b.top) || palette_hit(x - b.left, y - b.top).is_some())
+                    });
+                    if !on_toolbar && !on_camera && !on_canvas_controls {
                         hud.state.push_click(x, y, button, now);
                         if let Some(frame_pt) = video.to_frame(x, y) {
                             let btn = match button {
@@ -1361,14 +1376,20 @@ impl App {
     }
 
     fn open_canvas(&mut self, frame: Frame) {
-        match Overlay::create(Kind::Interactive, self.mapping().bounds()) {
-            Ok(overlay) => {
-                let canvas = FrozenCanvas::new(frame, PreviewRect::new(0, 0, overlay.size()));
-                self.canvas = Some(Canvas { overlay, canvas, brush: Brush::default() });
-                self.redraw_canvas();
-                if let Some(canvas) = &self.canvas {
-                    canvas.overlay.focus();
+        let started = Overlay::create(Kind::Interactive, self.mapping().bounds())
+            .and_then(|overlay| Canvas::new(overlay, frame))
+            .and_then(|canvas| {
+                // SAFETY: timer on our own window, killed when the canvas closes.
+                if unsafe { SetTimer(Some(self.hwnd), CANVAS_TIMER, 33, None) } == 0 {
+                    return Err(Error::from_win32());
                 }
+                Ok(canvas)
+            });
+        match started {
+            Ok(mut canvas) => {
+                canvas.tip = hover_tip(canvas.overlay.hwnd());
+                canvas.overlay.focus();
+                self.canvas = Some(canvas);
             }
             Err(error) => {
                 self.warn(&format!("cannot show canvas: {error}"));
@@ -1377,52 +1398,100 @@ impl App {
         }
     }
 
-    fn redraw_canvas(&mut self) {
-        let Some(Canvas { overlay, canvas, brush }) = &self.canvas else { return };
-        let marks = render_marks(canvas.marks(), canvas.base().size);
-        let window = compose_canvas_window(canvas.base(), &marks, &render_palette(brush), PALETTE_ORIGIN, overlay.size());
-        if let Err(error) = overlay.present(&window) {
-            log(&format!("canvas draw failed: {error}"));
+    fn close_canvas(&mut self) {
+        if let Some(canvas) = self.canvas.take() {
+            // SAFETY: the timer belongs to our shell; release only the canvas's own capture.
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), CANVAS_TIMER);
+                if GetCapture() == canvas.overlay.hwnd() {
+                    let _ = ReleaseCapture();
+                }
+            }
         }
-        let has_marks = !canvas.marks().is_empty();
-        self.controller.update_marks(has_marks.then_some(marks));
+    }
+
+    fn flush_canvas_marks(&mut self) {
+        if let Some(marks) = self.canvas.as_mut().and_then(Canvas::take_recording_update) {
+            self.controller.update_marks(marks);
+        }
     }
 
     fn canvas_input(&mut self, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> bool {
-        let Some(Canvas { canvas, brush, .. }) = self.canvas.as_mut() else { return false };
-        match msg {
+        let at = point(lparam);
+        if msg == WM_LBUTTONDOWN && close_hit(at.x, at.y) {
+            self.request(Request::ToggleFreeze);
+            return true;
+        }
+
+        let Some(canvas) = self.canvas.as_mut() else { return false };
+        let mut flush = false;
+        let result = match msg {
             WM_LBUTTONDOWN => {
-                let at = point(lparam);
+                canvas.hover(None, &self.config);
                 match palette_hit(at.x, at.y) {
-                    Some(PaletteItem::Tool(kind)) => brush.apply(CanvasKey::Tool(kind)),
-                    Some(PaletteItem::Color(index)) => brush.apply(CanvasKey::Color(index)),
-                    Some(PaletteItem::Undo) => canvas.undo(),
+                    Some(PaletteItem::Tool(kind)) => canvas.apply(CanvasKey::Tool(kind)),
+                    Some(PaletteItem::Color(index)) => canvas.apply(CanvasKey::Color(index)),
+                    Some(PaletteItem::Undo) => {
+                        flush = true;
+                        canvas.apply(CanvasKey::Undo)
+                    }
                     None => {
-                        canvas.begin(brush.tool(), at);
-                        // SAFETY: capturing the pointer for our own window.
-                        unsafe { SetCapture(hwnd) };
+                        // SAFETY: capture and ownership check on our UI thread.
+                        unsafe {
+                            SetCapture(hwnd);
+                            if GetCapture() == hwnd {
+                                canvas.begin(at);
+                            }
+                        }
+                        canvas.redraw()
                     }
                 }
             }
-            WM_MOUSEMOVE if wparam.0 & MK_LBUTTON != 0 => canvas.extend(point(lparam)),
-            WM_LBUTTONUP => {
-                canvas.extend(point(lparam));
-                canvas.finish();
-                // SAFETY: releases the capture taken on button down, if any.
-                let _ = unsafe { ReleaseCapture() };
+            WM_MOUSEMOVE if wparam.0 & MK_LBUTTON != 0 => {
+                canvas.hover(None, &self.config);
+                canvas.canvas.extend(at);
+                canvas.redraw()
+            }
+            WM_MOUSEMOVE => {
+                track_mouse_leave(hwnd);
+                canvas.hover(Some(at), &self.config);
+                return true;
+            }
+            WM_MOUSELEAVE => {
+                canvas.hover(None, &self.config);
+                return true;
+            }
+            WM_LBUTTONUP | WM_CAPTURECHANGED => {
+                if msg == WM_LBUTTONUP {
+                    // SAFETY: checking capture for this UI thread has no preconditions.
+                    if unsafe { GetCapture() } != hwnd {
+                        return true;
+                    }
+                    canvas.canvas.extend(at);
+                }
+                canvas.canvas.finish();
+                if msg == WM_LBUTTONUP {
+                    // SAFETY: the canvas still owns the capture taken on button down.
+                    let _ = unsafe { ReleaseCapture() };
+                }
+                flush = true;
+                canvas.redraw()
             }
             WM_KEYDOWN => {
                 // SAFETY: reads keyboard state; no preconditions.
                 let ctrl = unsafe { GetKeyState(i32::from(VK_CONTROL.0)) } < 0;
-                match canvas_key(wparam.0 as u32, ctrl) {
-                    Some(CanvasKey::Undo) => canvas.undo(),
-                    Some(key) => brush.apply(key),
-                    None => return false,
-                }
+                let Some(key) = canvas_key(wparam.0 as u32, ctrl) else { return false };
+                flush = key == CanvasKey::Undo;
+                canvas.apply(key)
             }
             _ => return false,
+        };
+        if let Err(error) = result {
+            log(&format!("canvas draw failed: {error}"));
         }
-        self.redraw_canvas();
+        if flush {
+            self.flush_canvas_marks();
+        }
         true
     }
 
@@ -1485,6 +1554,7 @@ impl App {
 
 impl Drop for App {
     fn drop(&mut self) {
+        self.close_canvas();
         self.close_camera();
         self.input_hud = None;
         self.toolbar = None;

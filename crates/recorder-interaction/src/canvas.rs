@@ -1,4 +1,5 @@
-use crate::{ComposedFrame, FramePoint, PreviewPoint, PreviewRect};
+use crate::render::union;
+use crate::{ComposedFrame, FramePoint, PixelRect, PreviewPoint, PreviewRect, RgbaLayer, render_marks};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Color {
@@ -28,20 +29,25 @@ pub enum Mark {
 /// Annotations over a frozen frame. Only the picture is frozen: the recorder
 /// keeps advancing media time while the marks evolve.
 ///
-/// Render `marks` in order on a transparent layer, then blend it over `base`
-/// once; drawing straight onto the base would make erasing impossible.
+/// Keeps the mark geometry and its transparent raster together. Blend the
+/// raster over `base`; drawing onto the base would make erasing impossible.
 #[derive(Debug)]
 pub struct FrozenCanvas<F> {
     base: ComposedFrame<F>,
     preview: PreviewRect,
     marks: Vec<Mark>,
+    layer: RgbaLayer,
+    damage: Option<PixelRect>,
+    // Before the active arrow, and the region it currently covers.
+    arrow_underlay: Option<(RgbaLayer, PixelRect)>,
     /// Whether the last mark is still being drawn.
     drawing: bool,
 }
 
 impl<F> FrozenCanvas<F> {
     pub fn new(base: ComposedFrame<F>, preview: PreviewRect) -> Self {
-        Self { base, preview, marks: Vec::new(), drawing: false }
+        let layer = RgbaLayer::new(base.size);
+        Self { base, preview, marks: Vec::new(), layer, damage: None, arrow_underlay: None, drawing: false }
     }
 
     pub fn base(&self) -> &ComposedFrame<F> {
@@ -53,6 +59,16 @@ impl<F> FrozenCanvas<F> {
         &self.marks
     }
 
+    /// Exact straight-alpha pixels of the marks, without base or palette.
+    pub fn layer(&self) -> &RgbaLayer {
+        &self.layer
+    }
+
+    /// Drains the bounding rectangle of pixels that may have changed.
+    pub fn take_damage(&mut self) -> Option<PixelRect> {
+        self.damage.take()
+    }
+
     /// Starts a mark, finishing any other. Ignored outside the frame.
     pub fn begin(&mut self, tool: Tool, point: PreviewPoint) {
         self.finish();
@@ -60,11 +76,16 @@ impl<F> FrozenCanvas<F> {
             return;
         }
         let point = self.preview.map_point(point, self.base.size);
-        self.marks.push(match tool {
+        let mark = match tool {
             Tool::Pen { color, width } => Mark::Pen { color, width, points: vec![point] },
             Tool::Arrow { color, width } => Mark::Arrow { color, width, from: point, to: point },
             Tool::Eraser { width } => Mark::Eraser { width, points: vec![point] },
-        });
+        };
+        let underlay = matches!(mark, Mark::Arrow { .. }).then(|| self.layer.clone());
+        let damage = self.layer.paint_mark(&mark);
+        self.arrow_underlay = underlay.zip(damage);
+        self.damage = union(self.damage, damage);
+        self.marks.push(mark);
         self.drawing = true;
     }
 
@@ -74,15 +95,29 @@ impl<F> FrozenCanvas<F> {
             return;
         }
         let point = self.preview.map_point(point, self.base.size);
-        match self.marks.last_mut() {
-            Some(Mark::Pen { points, .. } | Mark::Eraser { points, .. }) => {
-                if points.last() != Some(&point) {
-                    points.push(point);
-                }
+        let Some(mark) = self.marks.last_mut() else { return };
+        let mut stroke = |color, width, points: &mut Vec<FramePoint>| {
+            if points.last() == Some(&point) {
+                return None;
             }
-            Some(Mark::Arrow { to, .. }) => *to = point,
-            None => {}
-        }
+            points.push(point);
+            self.layer.paint_stroke(color, width, &points[points.len() - 2..])
+        };
+        let damage = match mark {
+            Mark::Pen { color, width, points } => stroke(Some(*color), *width, points),
+            Mark::Eraser { width, points } => stroke(None, *width, points),
+            Mark::Arrow { to, .. } if *to != point => {
+                *to = point;
+                let (underlay, old) = self.arrow_underlay.as_mut().expect("active arrow has an underlay");
+                self.layer.restore(underlay, *old);
+                let new = self.layer.paint_mark(mark).expect("arrow begins inside the frame");
+                let damage = union(Some(*old), Some(new));
+                *old = new;
+                damage
+            }
+            _ => None,
+        };
+        self.damage = union(self.damage, damage);
     }
 
     /// Ends the current mark, dropping an arrow without length.
@@ -91,13 +126,23 @@ impl<F> FrozenCanvas<F> {
             && matches!(self.marks.last(), Some(Mark::Arrow { from, to, .. }) if from == to)
         {
             self.marks.pop();
+            if let Some((underlay, old)) = self.arrow_underlay.take() {
+                self.layer.restore(&underlay, old);
+                self.damage = union(self.damage, Some(old));
+            }
         }
+        self.arrow_underlay = None;
         self.drawing = false;
     }
 
     /// Removes the last mark, abandoning it if still being drawn.
     pub fn undo(&mut self) {
-        self.marks.pop();
+        if self.marks.pop().is_some() {
+            let size = self.base.size;
+            self.layer = render_marks(&self.marks, size);
+            self.damage = Some(PixelRect { x: 0, y: 0, width: size.width(), height: size.height() });
+        }
+        self.arrow_underlay = None;
         self.drawing = false;
     }
 }
