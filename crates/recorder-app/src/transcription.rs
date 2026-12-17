@@ -48,6 +48,32 @@ impl Transcriber for WhisperTranscriber {
     }
 }
 
+/// The one recorded source the live preview follows: the microphone when it
+/// really opened (the user's voice), otherwise the single recorded loopback.
+pub(crate) fn preview_source(recorded: &[AudioSource]) -> Option<AudioSource> {
+    recorded.iter().copied().find(|&source| source == AudioSource::Microphone).or_else(|| recorded.first().copied())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_prefers_the_negotiated_microphone_otherwise_the_recorded_loopback() {
+        use AudioSource::*;
+        for (recorded, expected) in [
+            (&[Application, Microphone][..], Some(Microphone)),
+            (&[Microphone, System][..], Some(Microphone)),
+            (&[Microphone][..], Some(Microphone)),
+            (&[Application][..], Some(Application)),
+            (&[System][..], Some(System)),
+            (&[][..], None),
+        ] {
+            assert_eq!(preview_source(recorded), expected, "{recorded:?}");
+        }
+    }
+}
+
 pub fn unavailable_reason(why: &Unavailable) -> String {
     match why {
         Unavailable::CliNotConfigured => "set VIDEO_PROMPTING_WHISPER_CLI to the whisper-cli executable".into(),

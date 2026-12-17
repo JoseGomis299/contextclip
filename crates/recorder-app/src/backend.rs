@@ -47,6 +47,10 @@ pub trait RecorderBackend {
     fn select_source(&mut self, _source: Source) -> Result<(), BackendError> {
         Err(BackendError("this backend records no sources".into()))
     }
+    /// Selects the source and the local picker's one-shot preview choice together.
+    fn select_source_for_setup(&mut self, source: Source, _live_transcription: bool) -> Result<(), BackendError> {
+        self.select_source(source)
+    }
     fn selected_source(&self) -> Option<&Source> {
         None
     }
@@ -63,6 +67,10 @@ pub trait RecorderBackend {
     /// background work (transcription).
     fn take_notices(&mut self) -> Vec<String> {
         Vec::new()
+    }
+    /// Local-only status or provisional caption from the active recording.
+    fn live_caption(&mut self) -> Option<String> {
+        None
     }
     /// Appends one click or keystroke event stamped at the current media time.
     fn record_input_event(&mut self, _event: InputEventKind) {}
@@ -102,6 +110,9 @@ impl<B: RecorderBackend + ?Sized> RecorderBackend for Box<B> {
     fn select_source(&mut self, source: Source) -> Result<(), BackendError> {
         (**self).select_source(source)
     }
+    fn select_source_for_setup(&mut self, source: Source, live_transcription: bool) -> Result<(), BackendError> {
+        (**self).select_source_for_setup(source, live_transcription)
+    }
     fn selected_source(&self) -> Option<&Source> {
         (**self).selected_source()
     }
@@ -116,6 +127,9 @@ impl<B: RecorderBackend + ?Sized> RecorderBackend for Box<B> {
     }
     fn take_notices(&mut self) -> Vec<String> {
         (**self).take_notices()
+    }
+    fn live_caption(&mut self) -> Option<String> {
+        (**self).live_caption()
     }
     fn record_input_event(&mut self, event: InputEventKind) {
         (**self).record_input_event(event)

@@ -49,6 +49,7 @@ pub struct StartRequest<'a> {
     /// Planned audio, in order; the media layer may drop sources it cannot
     /// open (and says so in [`Started::notices`]) but never adds any.
     pub audio: Vec<CaptureSource>,
+    pub live_transcription: bool,
 }
 
 pub struct Started<S> {
@@ -93,6 +94,9 @@ pub trait MediaSession {
     /// Messages raised while recording, e.g. an audio device that was lost.
     fn take_notices(&mut self) -> Vec<String> {
         Vec::new()
+    }
+    fn live_caption(&mut self) -> Option<String> {
+        None
     }
     /// Stops (also while paused) and finishes every file of the package.
     fn stop(self) -> Result<Finalization, String>;
@@ -167,6 +171,8 @@ pub struct LibraryBackend<M: Media> {
     notices: Arc<Mutex<Vec<String>>>,
     processing: Option<Sender<ProcessingUpdate>>,
     transcriptions: Vec<JoinHandle<()>>,
+    /// Live preview for the next start only (set by the local capture setup).
+    live_once: bool,
 }
 
 impl<M: Media> LibraryBackend<M> {
@@ -181,6 +187,7 @@ impl<M: Media> LibraryBackend<M> {
             notices: Arc::default(),
             processing: None,
             transcriptions: Vec::new(),
+            live_once: false,
         }
     }
 
@@ -315,7 +322,7 @@ impl<M: Media> RecorderBackend for LibraryBackend<M> {
             package = Some(created.clone());
             Ok(created)
         };
-        let started = match self.media.start(StartRequest { source: &source, audio }, &mut create) {
+        let started = match self.media.start(StartRequest { source: &source, audio, live_transcription: std::mem::take(&mut self.live_once) }, &mut create) {
             Ok(started) => started,
             Err(error) => {
                 if let Some(orphan) = package {
@@ -396,7 +403,18 @@ impl<M: Media> RecorderBackend for LibraryBackend<M> {
             return Err(err("the source cannot change while recording"));
         }
         self.source = Some(source);
+        self.live_once = false;
         Ok(())
+    }
+
+    fn select_source_for_setup(&mut self, source: Source, live_transcription: bool) -> Result<(), BackendError> {
+        self.select_source(source)?;
+        self.live_once = live_transcription;
+        Ok(())
+    }
+
+    fn live_caption(&mut self) -> Option<String> {
+        self.active.as_mut()?.session.live_caption()
     }
 
     fn selected_source(&self) -> Option<&Source> {

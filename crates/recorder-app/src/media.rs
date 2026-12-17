@@ -27,6 +27,11 @@ use crate::audio_mix::{StereoConverter, TRACK_FORMAT, aligned_clock};
 use crate::backend::Frame;
 use crate::session::{Media, MediaSession, StartRequest, Started, video_loopback_wav};
 use crate::sources::{SourceKind, library_source, plan_after_audio_error};
+use crate::transcription::{preview_source, unavailable_reason};
+use recorder_transcribe::{LiveUpdate, LiveWhisper};
+
+/// Longest live caption shown on screen; older words scroll off the left.
+const LIVE_CAPTION_CHARS: usize = 120;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -92,6 +97,18 @@ impl Media for WindowsMedia {
         }
         let recorded: Vec<AudioSource> = plan.iter().map(|s| library_source(s.audio_source())).collect();
         let package = create(&recorded)?;
+        // Local preview of one already captured source; it never opens a device.
+        let live = request.live_transcription.then(|| preview_source(&recorded)).flatten().and_then(|source| {
+            match LiveWhisper::start(None, source) {
+                Ok(live) => Some((source, Arc::new(live))),
+                Err(error) => {
+                    notices.push(format!("Live transcription unavailable: {error}"));
+                    None
+                }
+            }
+        });
+        sink.set_live(live.clone());
+        let live = live.map(|(_, live)| live);
 
         if let Some(target) = target {
             let mut options = RecordingOptions::new(package.video());
@@ -106,13 +123,13 @@ impl Media for WindowsMedia {
             let frame_size = Size::new(size.width, size.height).ok_or("the source has no pixels")?;
             sink.attach_video(Arc::clone(&recorder), tracks, package.narration(), video_loopback_wav(&package));
             *lock(&clock) = aligned_clock(recorder.position(), Instant::now());
-            let session = LiveSession { recorder: Some(recorder), audio, clock, sink, frame_size, next_id: 0 };
+            let session = LiveSession { recorder: Some(recorder), audio, clock, sink, frame_size, next_id: 0, live, caption: None };
             Ok(Started { session, notices })
         } else {
             sink.attach_audio_only(package.narration(), package.system_audio());
             *lock(&clock) = aligned_clock(Duration::ZERO, Instant::now());
             let frame_size = Size::new(1, 1).expect("non-zero");
-            let session = LiveSession { recorder: None, audio, clock, sink, frame_size, next_id: 0 };
+            let session = LiveSession { recorder: None, audio, clock, sink, frame_size, next_id: 0, live, caption: None };
             Ok(Started { session, notices })
         }
     }
@@ -145,9 +162,21 @@ pub struct LiveSession {
     sink: Arc<AudioSink>,
     frame_size: Size,
     next_id: u64,
+    /// Local Whisper preview of one recorded source, when enabled in setup.
+    live: Option<Arc<LiveWhisper>>,
+    caption: Option<String>,
 }
 
 impl LiveSession {
+    /// Ends the preview at once; the archive transcription after Stop is independent.
+    fn stop_live(&mut self) {
+        if let Some(live) = self.live.take() {
+            live.cancel();
+        }
+        self.sink.set_live(None);
+        self.caption = None;
+    }
+
     /// Application and system audio go silent while the canvas is frozen;
     /// the microphone keeps narrating.
     fn mute_sources(&self, muted: bool) {
@@ -160,6 +189,10 @@ impl LiveSession {
 
 impl MediaSession for LiveSession {
     fn pause(&mut self) -> Result<(), String> {
+        // Media time excludes the pause, so the preview must not join across it.
+        if let Some(live) = &self.live {
+            live.mark_discontinuity();
+        }
         // Audio first, so no chunk is stamped after the video stops.
         if let Some(audio) = &self.audio {
             audio.pause();
@@ -241,7 +274,33 @@ impl MediaSession for LiveSession {
         std::mem::take(&mut *lock(&self.sink.notices))
     }
 
-    fn stop(self) -> Result<Finalization, String> {
+    fn live_caption(&mut self) -> Option<String> {
+        let live = self.live.as_ref()?;
+        match live.try_update() {
+            Some(LiveUpdate::Transcript(transcript)) => {
+                let text: String = transcript.segments.iter().map(|s| s.text.trim()).filter(|t| !t.is_empty())
+                    .collect::<Vec<_>>().join(" ").chars().filter(|c| !c.is_control()).collect();
+                if !text.is_empty() {
+                    let skip = text.chars().count().saturating_sub(LIVE_CAPTION_CHARS);
+                    let tail: String = text.chars().skip(skip).collect();
+                    self.caption = Some(if skip > 0 { format!("Live: …{tail}") } else { format!("Live: {tail}") });
+                }
+            }
+            Some(LiveUpdate::Unavailable(why)) => {
+                self.sink.notice(format!("Live transcription unavailable: {}", unavailable_reason(&why)));
+                self.stop_live();
+            }
+            Some(LiveUpdate::Failed(error)) => {
+                self.sink.notice(format!("Live transcription stopped: {error}"));
+                self.stop_live();
+            }
+            None => {}
+        }
+        self.caption.clone()
+    }
+
+    fn stop(mut self) -> Result<Finalization, String> {
+        self.stop_live();
         let Self { recorder, audio, clock, sink, .. } = self;
         // Audio first: its threads are joined, so no chunk is in flight.
         if let Some(audio) = audio {
@@ -303,6 +362,8 @@ struct SinkState {
     loopback_failed: bool,
     /// Set after the first packet the overloaded encoder rejected.
     mux_overrun_reported: bool,
+    /// The previewed source and its worker; packets are offered, never awaited.
+    live: Option<(AudioSource, Arc<LiveWhisper>)>,
 }
 
 /// Receives audio on the capture threads: microphone and loopback to
@@ -316,6 +377,10 @@ struct AudioSink {
 impl AudioSink {
     fn notice(&self, message: String) {
         lock(&self.notices).push(message);
+    }
+
+    fn set_live(&self, live: Option<(AudioSource, Arc<LiveWhisper>)>) {
+        lock(&self.state).live = live;
     }
 
     fn attach_video(
@@ -358,6 +423,12 @@ impl AudioSink {
         let state = &mut *guard;
         if !state.active {
             return;
+        }
+        if let Some((source, live)) = &state.live
+            && *source == library_source(chunk.source)
+        {
+            // Non-blocking; a busy preview simply skips this packet.
+            live.try_push(&chunk.samples, chunk.sample_rate, chunk.channels, chunk.media_time);
         }
         if chunk.source == AudioKind::Microphone {
             if let Err(error) = write_wav_slot(&mut state.narration, &state.narration_path, &mut state.narration_failed, chunk) {

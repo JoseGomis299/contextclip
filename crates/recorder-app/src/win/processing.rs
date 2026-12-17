@@ -21,7 +21,7 @@ pub(super) struct ProcessingOverlay {
     pending: Vec<ProcessingUpdate>,
     result: Option<(Instant, &'static str)>,
     window: Option<StatusWindow>,
-    shown: Option<&'static str>,
+    shown: Option<String>,
 }
 
 impl ProcessingOverlay {
@@ -36,16 +36,21 @@ impl ProcessingOverlay {
         }
     }
 
-    pub(super) fn sync(&mut self, owner: HWND, now: Instant) {
+    /// While recording, the live caption; afterwards, processing steps and the outcome.
+    fn label<'a>(&self, live: Option<&'a str>) -> Option<&'a str> {
+        live.or_else(|| self.pending.last().map(|item| active_label(&item.stage)))
+            .or_else(|| self.result.map(|(_, message)| message))
+    }
+
+    pub(super) fn sync(&mut self, owner: HWND, now: Instant, live: Option<&str>) {
         if self.result.is_some_and(|(expiry, _)| now >= expiry) {
             self.result = None;
         }
-        let next = self.pending.last().map(|item| active_label(&item.stage))
-            .or_else(|| self.result.map(|(_, message)| message));
-        if next == self.shown {
+        let next = self.label(live);
+        if next == self.shown.as_deref() {
             return;
         }
-        self.shown = next;
+        self.shown = next.map(str::to_owned);
         let Some(message) = next else {
             self.window = None;
             return;
@@ -95,7 +100,7 @@ impl StatusWindow {
         // and owns the built-in STATIC class and the stock UI font.
         unsafe {
             SystemParametersInfoW(SPI_GETWORKAREA, 0, Some(std::ptr::from_mut(&mut work).cast()), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0))?;
-            let width = 400.min(work.right - work.left);
+            let width = 640.min(work.right - work.left);
             let height = 42.min(work.bottom - work.top);
             let window = Self(CreateWindowExW(
                 WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
@@ -150,6 +155,8 @@ mod tests {
         assert_eq!(overlay.pending[0].id, second);
         assert_eq!(active_label(&overlay.pending[0].stage), "Processing recording — transcribing with Whisper");
         assert_eq!(overlay.result, Some((now + RESULT_DISPLAY, "Recording saved — no transcript text found")));
+        assert_eq!(overlay.label(Some("Live (Whisper) — provisional")), Some("Live (Whisper) — provisional"));
+        assert_eq!(overlay.label(None), Some("Processing recording — transcribing with Whisper"));
     }
 
     #[test]

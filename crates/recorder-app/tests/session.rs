@@ -47,6 +47,7 @@ struct FakeSession {
     package: RecordingPackage,
     audio_only: bool,
     script: Script,
+    live_transcription: bool,
 }
 
 impl Media for FakeMedia {
@@ -59,12 +60,16 @@ impl Media for FakeMedia {
     ) -> Result<Started<FakeSession>, String> {
         self.requests.borrow_mut().push(request.audio.clone());
         self.calls.borrow_mut().push(format!("start {}", request.source.name));
-        if self.script.fail_start {
+        if request.live_transcription {
+            self.calls.borrow_mut().push("preview requested".into());
+        }
+        if std::mem::take(&mut self.script.fail_start) {
             return Err("no capture device".into());
         }
         let package = create(&self.script.recorded)?;
         let session = FakeSession {
             calls: self.calls.clone(), package, audio_only: request.source.is_audio_only(), script: self.script.clone(),
+            live_transcription: request.live_transcription,
         };
         Ok(Started { session, notices: self.script.notices.clone() })
     }
@@ -104,6 +109,9 @@ impl MediaSession for FakeSession {
     }
     fn take_notices(&mut self) -> Vec<String> {
         self.script.runtime_notice.take().into_iter().collect()
+    }
+    fn live_caption(&mut self) -> Option<String> {
+        self.live_transcription.then(|| "local provisional text".into())
     }
     fn stop(self) -> Result<Finalization, String> {
         self.calls.borrow_mut().push("stop".into());
@@ -207,6 +215,62 @@ fn rig(script: Script, outcome: TranscriptOutcome) -> Rig {
 
 fn recorded_mic() -> Script {
     Script { recorded: vec![AudioSource::Microphone], narration: true, ..Script::default() }
+}
+
+#[test]
+fn setup_preview_is_local_and_one_shot_while_both_modes_get_final_transcripts() {
+    // The Windows shell holds a boxed backend; exercise that forwarding too.
+    let Rig { _dir, library, transcriber, calls, backend, .. } =
+        rig(recorded_mic(), TranscriptOutcome::Completed(transcript()));
+    let mut backend: Box<dyn RecorderBackend> = Box::new(backend);
+
+    for setup in [Some(true), None, Some(false)] {
+        if let Some(enabled) = setup {
+            backend.select_source_for_setup(window(), enabled).unwrap();
+        }
+        assert_eq!(backend.start(), Ok(()));
+        assert_eq!(backend.live_caption().as_deref(), (setup == Some(true)).then_some("local provisional text"));
+        assert!(backend.take_notices().is_empty());
+        assert_eq!(backend.select_source_for_setup(window(), true),
+            Err(BackendError("the source cannot change while recording".into())));
+        assert_eq!(backend.stop(), Ok(()));
+        assert_eq!(backend.live_caption(), None);
+        backend.finish_background_work();
+        let latest = library.latest().unwrap().unwrap();
+        assert_eq!(latest.state, RecordingState::Finalized);
+        assert_eq!(library.transcript(latest.id).unwrap(), Some(transcript()));
+        assert!(backend.take_notices().is_empty());
+    }
+    assert_eq!(library.list().unwrap().recordings.len(), 3);
+    assert_eq!(*transcriber.seen.lock().unwrap(), ["narration.wav"; 3]);
+    assert_eq!(calls.borrow().iter().filter(|call| *call == "preview requested").count(), 1);
+}
+
+#[test]
+fn failed_setup_start_consumes_preview_and_new_source_selection_supersedes_it() {
+    let script = Script { fail_start: true, ..recorded_mic() };
+    let mut rig = rig(script, TranscriptOutcome::Completed(transcript()));
+    rig.backend.select_source_for_setup(window(), true).unwrap();
+    assert_eq!(rig.backend.start(), Err(BackendError("cannot start recording: no capture device".into())));
+    assert_eq!(*rig.calls.borrow(), ["start Bug report - Firefox", "preview requested"]);
+    assert_eq!(rig.backend.live_caption(), None);
+    assert_eq!(rig.backend.stop(), Err(BackendError("not recording".into())));
+    assert!(rig.library.list().unwrap().recordings.is_empty());
+    assert!(rig.backend.take_notices().is_empty());
+    assert!(rig.transcriber.seen.lock().unwrap().is_empty());
+
+    rig.backend.start().unwrap();
+    assert_eq!(rig.backend.live_caption(), None);
+    rig.backend.stop().unwrap();
+    rig.backend.select_source_for_setup(window(), true).unwrap();
+    rig.backend.select_source(window()).unwrap();
+    rig.backend.start().unwrap();
+    assert_eq!(rig.backend.live_caption(), None);
+    rig.backend.stop().unwrap();
+    rig.backend.wait_for_transcriptions();
+    assert_eq!(rig.library.list().unwrap().recordings.len(), 2);
+    assert_eq!(*rig.transcriber.seen.lock().unwrap(), ["narration.wav"; 2]);
+    assert_eq!(rig.calls.borrow().iter().filter(|call| *call == "preview requested").count(), 1);
 }
 
 #[test]

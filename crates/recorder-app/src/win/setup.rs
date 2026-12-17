@@ -21,6 +21,7 @@ const MIC: i32 = 101;
 const APP_AUDIO: i32 = 102;
 const SYSTEM_AUDIO: i32 = 103;
 const CAMERA: i32 = 104;
+const LIVE: i32 = 105;
 const TIMEOUT: isize = 3;
 const TIMER: usize = 1;
 
@@ -30,16 +31,22 @@ pub(super) struct Options {
     pub camera: bool,
 }
 
+pub(super) struct Selection {
+    pub index: usize,
+    pub video: Option<Options>,
+    pub live_transcription: bool,
+}
+
 struct Dialog<'a> {
     sources: &'a [Source],
     initial: Option<usize>,
     deadline: Instant,
-    choice: Cell<Option<(usize, Option<Options>)>>,
+    choice: Cell<Option<Selection>>,
 }
 
 pub(super) fn ask(
     owner: HWND, sources: &[Source], initial: Option<usize>, deadline: Instant,
-) -> Result<(usize, Option<Options>), Decision> {
+) -> Result<Selection, Decision> {
     // Win32's standard dialog template starts on a DWORD boundary; its
     // variable-length menu, class, caption and font follow the packed header.
     #[repr(C, align(4))]
@@ -59,7 +66,7 @@ pub(super) fn ask(
             x: 0,
             y: 0,
             cx: 300,
-            cy: 232,
+            cy: 246,
         },
         menu: 0,
         class: 0,
@@ -78,7 +85,7 @@ pub(super) fn ask(
     match result {
         TIMEOUT => Err(Decision::TimedOut),
         result if result == IDCANCEL.0 as isize => Err(Decision::Declined),
-        result if result == IDOK.0 as isize => dialog.choice.get().ok_or_else(setup_failed),
+        result if result == IDOK.0 as isize => dialog.choice.take().ok_or_else(setup_failed),
         _ => Err(setup_failed()),
     }
 }
@@ -128,7 +135,7 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                                 },
                                 camera: checked(CAMERA),
                             });
-                            dialog.choice.set(Some((index, options)));
+                            dialog.choice.set(Some(Selection { index, video: options, live_transcription: checked(LIVE) }));
                             let _ = EndDialog(hwnd, IDOK.0 as isize);
                         }
                     }
@@ -191,8 +198,12 @@ fn initialize(hwnd: HWND, dialog: &Dialog<'_>) -> windows::core::Result<()> {
         ] {
             control(w!("BUTTON"), label, id, WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), [8, y, 284, 12])?;
         }
-        control(w!("BUTTON"), w!("S&tart"), IDOK.0, WS_TABSTOP, [180, 208, 52, 16])?;
-        control(w!("BUTTON"), w!("Cancel"), IDCANCEL.0, WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32), [240, 208, 52, 16])?;
+        // Available for every choice and checked by default on each new setup.
+        let live = control(w!("BUTTON"), w!("&Live transcription (local Whisper)"), LIVE,
+            WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), [8, 200, 284, 12])?;
+        SendMessageW(live, BM_SETCHECK, Some(WPARAM(BST_CHECKED.0 as usize)), None);
+        control(w!("BUTTON"), w!("S&tart"), IDOK.0, WS_TABSTOP, [180, 222, 52, 16])?;
+        control(w!("BUTTON"), w!("Cancel"), IDCANCEL.0, WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32), [240, 222, 52, 16])?;
         SendMessageW(hwnd, DM_SETDEFID, Some(WPARAM(IDCANCEL.0 as usize)), None);
         sync_options(hwnd, dialog.sources);
     }
@@ -216,6 +227,60 @@ mod tests {
     use crate::sources::AudioOnlyMode;
 
     use super::*;
+
+    #[test]
+    #[ignore = "opens the native picker with synthetic targets without starting capture"]
+    fn native_setup_preview_is_checked_for_video_and_each_audio_only_choice() {
+        use windows::Win32::System::Threading::GetCurrentThreadId;
+        use crate::sources::ScreenRect;
+
+        unsafe extern "system" fn choose(hwnd: HWND, opt_out: LPARAM) -> windows::core::BOOL {
+            unsafe {
+                if GetDlgItem(Some(hwnd), SOURCE).is_err() {
+                    return true.into();
+                }
+                if opt_out.0 != 0
+                    && let Ok(check) = GetDlgItem(Some(hwnd), LIVE)
+                    && IsWindowEnabled(check).as_bool()
+                {
+                    SendMessageW(check, BM_CLICK, None, None);
+                }
+                let _ = PostMessageW(Some(hwnd), WM_COMMAND, WPARAM(IDOK.0 as usize), LPARAM(0));
+                false.into()
+            }
+        }
+
+        thread_local! { static OPT_OUT: Cell<bool> = const { Cell::new(false) }; }
+        unsafe extern "system" fn start(_hwnd: HWND, _msg: u32, timer: usize, _time: u32) {
+            unsafe {
+                let _ = EnumThreadWindows(GetCurrentThreadId(), Some(choose), LPARAM(usize::from(OPT_OUT.get()) as isize));
+                let _ = KillTimer(None, timer);
+            }
+        }
+
+        let video = Source {
+            handle: 1,
+            name: "Synthetic display".into(),
+            kind: SourceKind::Monitor { primary: true },
+            bounds: ScreenRect { x: 0, y: 0, width: 100, height: 100 },
+        };
+        let sources: Vec<_> = std::iter::once(video)
+            .chain(AudioOnlyMode::ALL.map(Source::audio_only))
+            .collect();
+        // Reopening the dialog after opting out must restore the default.
+        for (index, opt_out) in [(0, true), (0, false), (1, false), (2, true), (2, false), (3, false)] {
+            OPT_OUT.set(opt_out);
+            // SAFETY: this test runs a UI timer on this test thread only.
+            let timer = unsafe { SetTimer(None, 0, 100, Some(start)) };
+            assert_ne!(timer, 0);
+            let result = ask(HWND::default(), &sources, Some(index), Instant::now() + Duration::from_secs(2));
+            let _ = unsafe { KillTimer(None, timer) };
+            let selected = result.unwrap();
+            assert_eq!(selected.index, index);
+            assert_eq!(selected.video.is_some(), index == 0);
+            assert_eq!(selected.live_transcription, !opt_out, "source {index}");
+        }
+    }
 
     #[test]
     #[ignore = "shows the real Win32 capture setup dialog for about two seconds"]

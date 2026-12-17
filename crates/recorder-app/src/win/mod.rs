@@ -455,7 +455,8 @@ impl App {
         for update in self.processing.try_iter() {
             self.processing_overlay.update(update, now);
         }
-        self.processing_overlay.sync(self.hwnd, now);
+        let live = self.controller.backend_mut().live_caption();
+        self.processing_overlay.sync(self.hwnd, now, live.as_deref());
         for notice in self.controller.backend_mut().take_notices() {
             self.warn(&notice);
         }
@@ -478,14 +479,14 @@ impl App {
         if self.controller.state().phase != Phase::Idle {
             return Decision::Failed(Refusal::AlreadyRecording.to_string());
         }
-        let (source, setup) = match self.confirm_remote(job, remaining) {
+        let (source, setup, live) = match self.confirm_remote(job, remaining) {
             Ok(confirmed) => confirmed,
             Err(decision) => return decision,
         };
         let previous_source = self.controller.backend().selected_source().cloned();
         let switched_for_remote = source.is_some();
         if let Some(source) = source
-            && let Err(error) = self.controller.backend_mut().select_source(source)
+            && let Err(error) = self.controller.backend_mut().select_source_for_setup(source, live)
         {
             self.warn(&format!("Recording requested by an AI assistant did not start: {error}"));
             return Decision::Failed(error.to_string());
@@ -533,7 +534,7 @@ impl App {
 
     fn confirm_remote(
         &mut self, job: &RemoteStart, remaining: Duration,
-    ) -> std::result::Result<(Option<Source>, Option<setup::Options>), Decision> {
+    ) -> std::result::Result<(Option<Source>, Option<setup::Options>, bool), Decision> {
         let selected = self.controller.backend().selected_source();
         let audio_source = match job.request.mode {
             RecordingMode::Setup => {
@@ -542,8 +543,8 @@ impl App {
                 let sources = selectable_sources(desktop);
                 let initial = selected.and_then(|selected| sources.iter().position(|source| same_target(source, selected)))
                     .or(first_video);
-                let (index, options) = setup::ask(self.hwnd, &sources, initial, job.deadline)?;
-                let chosen = &sources[index];
+                let choice = setup::ask(self.hwnd, &sources, initial, job.deadline)?;
+                let chosen = &sources[choice.index];
                 let current = if chosen.is_audio_only() {
                     Some(chosen.clone())
                 } else {
@@ -554,7 +555,7 @@ impl App {
                     return Err(Decision::TimedOut);
                 }
                 let source = current.ok_or_else(|| Decision::Failed("the chosen display or window is no longer available".into()))?;
-                return Ok((Some(source), options));
+                return Ok((Some(source), choice.video, choice.live_transcription));
             }
             RecordingMode::Selected => None,
             RecordingMode::AudioMic => Some(Source::audio_only(AudioOnlyMode::Microphone)),
@@ -567,7 +568,7 @@ impl App {
         };
         let prompt = recording_prompt(&job.request, Some(&source.label()), source.is_audio_only());
         match confirm_recording_request(&prompt, remaining) {
-            Answer::Yes => Ok((audio_source, None)),
+            Answer::Yes => Ok((audio_source, None, false)),
             Answer::No => Err(Decision::Declined),
             Answer::TimedOut => Err(Decision::TimedOut),
         }

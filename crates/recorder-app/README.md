@@ -71,6 +71,15 @@ decider); the pipe and dialogs in `src/win/control.rs`.
   unavailable. Only **Start** begins capture. Cancel, Esc, the close button,
   and timeout do not start a recording or save settings. The choices apply to
   this recording, not `config.toml`.
+  **Live transcription (local Whisper)** is checked by default for every
+  choice. It follows one source that is already being recorded (the
+  microphone when it opened, otherwise the recorded loopback), opens no extra
+  device, and shows provisional text in the non-activating status overlay,
+  which is excluded from captures. The preview transcribes ~4 s windows with
+  the configured `whisper-cli` and skips windows when it falls behind; it
+  never blocks capture. The complete transcript is still produced after Stop.
+  If Whisper is missing or fails, a single tray notice says so and recording
+  continues.
 - **`request_recording` with `"mode": "selected"` (also the default)** shows
   the start-recording confirmation with the client, the currently selected
   source and the client's description. On
@@ -129,4 +138,6 @@ cargo test --manifest-path crates/recorder-app/Cargo.toml --test control_pipe --
 cargo test --manifest-path crates/recorder-app/Cargo.toml --test control_dialog -- --ignored
 # Shows native Capture setup for ~2 s using a synthetic source and no capture:
 cargo test -p recorder-app --lib win::setup::tests::capture_setup_dialog_times_out_without_capture -- --ignored --exact
+# Drives the picker with synthetic targets and checks the live-transcription default:
+cargo test -p recorder-app --lib win::setup::tests::native_setup_preview_is_checked_for_video_and_each_audio_only_choice -- --ignored --exact
 ```
