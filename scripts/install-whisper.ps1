@@ -1,25 +1,38 @@
 <#
 .SYNOPSIS
-    Installs pinned whisper.cpp Windows binaries, the multilingual tiny model, and optional Silero VAD model.
+    Installs pinned whisper.cpp Windows binaries, a selected Whisper model (tiny/small/turbo), and optional Silero VAD model.
 
 .DESCRIPTION
     Downloads (or reads from -SourceDir) official whisper.cpp v1.9.2 Windows binaries, verifies every
     artifact against its pinned SHA-256 hash before extracting or placing files, defends against Zip Slip
-    path traversal, flattens the archive's Release\ layout into the destination directory, installs
-    ggml-tiny-q5_1.bin and (unless -NoVad) ggml-silero-v6.2.0.bin directly alongside whisper-cli.exe and
-    whisper-server.exe so video-prompting auto-discovers them with zero environment variables, and runs
-    a non-destructive --help verification check.
+    path traversal, and smoke-tests newly extracted binaries in staging or reused binaries in place
+    with --help before writing to the destination. It flattens the archive's Release\ layout into
+    the destination directory and installs the selected Whisper model and (unless -NoVad)
+    ggml-silero-v6.2.0.bin alongside whisper-cli.exe and whisper-server.exe for auto-discovery.
 
-    Backend download sizes:
-      - cpu  : ~8 MB  (whisper-bin-x64.zip)
-      - cuda : ~671 MB (whisper-cublas-12.4.0-bin-x64.zip, self-contained CUDA 12.4 DLLs; only NVIDIA driver needed)
-      - model: ~32 MB (ggml-tiny-q5_1.bin)
-      - vad  : ~0.9 MB (ggml-silero-v6.2.0.bin)
+    When switching -Model, previously installed managed Whisper models (ggml-tiny-q5_1.bin,
+    ggml-small-q5_1.bin, ggml-large-v3-turbo-q5_0.bin) that do not match the selected model are removed
+    so auto-discovery unambiguously picks the selected model. Silero VAD models (ggml-silero-*.bin) and
+    unrelated user files are never deleted.
+
+    Artifact download sizes:
+      - cpu   : ~8 MB   (whisper-bin-x64.zip)
+      - cuda  : ~671 MB (whisper-cublas-12.4.0-bin-x64.zip, self-contained CUDA 12.4 DLLs; only NVIDIA driver needed)
+      - tiny  : ~32 MB  (ggml-tiny-q5_1.bin, default)
+      - small : ~190 MB (ggml-small-q5_1.bin)
+      - turbo : ~574 MB (ggml-large-v3-turbo-q5_0.bin)
+      - vad   : ~0.9 MB (ggml-silero-v6.2.0.bin)
 
 .PARAMETER Backend
     Whisper compute backend: 'auto' (default), 'cpu', or 'cuda'.
     In 'auto' mode, selects 'cuda' if an NVIDIA GPU is detected via nvidia-smi or Win32_VideoController,
     otherwise selects 'cpu'.
+
+.PARAMETER Model
+    Named-only Whisper GGML model to install: 'tiny' (default), 'small', or 'turbo'.
+      - tiny  : ggml-tiny-q5_1.bin (~32 MB, fastest)
+      - small : ggml-small-q5_1.bin (~190 MB, higher accuracy)
+      - turbo : ggml-large-v3-turbo-q5_0.bin (~574 MB, highest accuracy; best with CUDA)
 
 .PARAMETER Destination
     Target installation directory. Defaults to "$env:LOCALAPPDATA\video-prompting\whisper".
@@ -37,34 +50,88 @@
     Optional path to a JSON artifact manifest overriding the built-in pinned manifest (primarily for testing).
 
 .PARAMETER SkipSmokeTest
-    Skip running "whisper-cli.exe --help" and "whisper-server.exe --help" after installation.
+    Skip running "whisper-cli.exe --help" and "whisper-server.exe --help" verification checks.
 
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File scripts/install-whisper.ps1
 
 .EXAMPLE
-    powershell -ExecutionPolicy Bypass -File scripts/install-whisper.ps1 -Backend cpu -NoVad
+    powershell -ExecutionPolicy Bypass -File scripts/install-whisper.ps1 -Model small
+
+.EXAMPLE
+    powershell -ExecutionPolicy Bypass -File scripts/install-whisper.ps1 -Backend cpu -Model tiny -NoVad
 #>
-[CmdletBinding(SupportsShouldProcess = $true)]
+[CmdletBinding(SupportsShouldProcess = $true, PositionalBinding = $false)]
 param(
+    [Parameter(Position = 0)]
     [ValidateSet('auto', 'cpu', 'cuda')]
     [string]$Backend = 'auto',
 
+    [Parameter(Position = 1)]
     [string]$Destination = (Join-Path $env:LOCALAPPDATA 'video-prompting\whisper'),
 
     [switch]$NoVad,
 
     [switch]$Force,
 
+    [Parameter(Position = 2)]
     [string]$SourceDir,
 
+    [Parameter(Position = 3)]
     [string]$ManifestPath,
 
-    [switch]$SkipSmokeTest
+    [switch]$SkipSmokeTest,
+
+    [ValidateSet('tiny', 'small', 'turbo')]
+    [string]$Model = 'tiny'
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+
+function Get-SafePropertyValue {
+    param(
+        $Object,
+        [Parameter(Mandatory = $true)][string]$Name
+    )
+    if ($null -eq $Object) {
+        return $null
+    }
+    if ($Object -is [System.Collections.IDictionary]) {
+        if ($Object.Contains($Name)) {
+            return $Object[$Name]
+        }
+        return $null
+    }
+    $prop = $Object.PSObject.Properties[$Name]
+    if ($null -eq $prop) {
+        return $null
+    }
+    return $prop.Value
+}
+
+function Test-ValidArtifactEntry {
+    param($Entry)
+    if ($null -eq $Entry) {
+        return $false
+    }
+    $fileName = Get-SafePropertyValue -Object $Entry -Name 'fileName'
+    $url = Get-SafePropertyValue -Object $Entry -Name 'url'
+    $sha256 = Get-SafePropertyValue -Object $Entry -Name 'sha256'
+    if ([string]::IsNullOrWhiteSpace([string]$fileName)) { return $false }
+    if ([string]::IsNullOrWhiteSpace([string]$url)) { return $false }
+    if ([string]::IsNullOrWhiteSpace([string]$sha256)) { return $false }
+    return $true
+}
+
+function Get-ArtifactSizeHint {
+    param($Artifact)
+    $hint = Get-SafePropertyValue -Object $Artifact -Name 'sizeHint'
+    if ([string]::IsNullOrWhiteSpace([string]$hint)) {
+        return 'size unspecified'
+    }
+    return ([string]$hint).Trim()
+}
 
 function Get-DefaultWhisperManifest {
     return [pscustomobject]@{
@@ -83,11 +150,25 @@ function Get-DefaultWhisperManifest {
                 sizeHint = '~671 MB (self-contained CUDA 12.4 DLLs)'
             }
         }
-        model = [pscustomobject]@{
-            fileName = 'ggml-tiny-q5_1.bin'
-            url      = 'https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny-q5_1.bin'
-            sha256   = '818710568da3ca15689e31a743197b520007872ff9576237bda97bd1b469c3d7'
-            sizeHint = '~32 MB'
+        models = [pscustomobject]@{
+            tiny = [pscustomobject]@{
+                fileName = 'ggml-tiny-q5_1.bin'
+                url      = 'https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny-q5_1.bin'
+                sha256   = '818710568da3ca15689e31a743197b520007872ff9576237bda97bd1b469c3d7'
+                sizeHint = '~32 MB'
+            }
+            small = [pscustomobject]@{
+                fileName = 'ggml-small-q5_1.bin'
+                url      = 'https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin'
+                sha256   = 'ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb'
+                sizeHint = '~190 MB'
+            }
+            turbo = [pscustomobject]@{
+                fileName = 'ggml-large-v3-turbo-q5_0.bin'
+                url      = 'https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin'
+                sha256   = '394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2'
+                sizeHint = '~574 MB'
+            }
         }
         vad = [pscustomobject]@{
             fileName = 'ggml-silero-v6.2.0.bin'
@@ -107,11 +188,155 @@ function Get-WhisperManifest {
         throw "Manifest file not found: $Path"
     }
     $raw = Get-Content -Raw -LiteralPath $Path
-    $manifest = $raw | ConvertFrom-Json
-    if (-not $manifest -or -not $manifest.backends -or -not $manifest.backends.cpu -or -not $manifest.backends.cuda -or -not $manifest.model -or -not $manifest.vad) {
-        throw "Invalid manifest format in '$Path': missing required backends/model/vad entries."
+    if ([string]::IsNullOrWhiteSpace($raw)) {
+        throw "Invalid manifest format in '$Path': file is empty."
     }
+    try {
+        $manifest = $raw | ConvertFrom-Json
+    }
+    catch {
+        throw "Invalid manifest format in '$Path': failed to parse JSON ($($_.Exception.Message))."
+    }
+    if ($null -eq $manifest) {
+        throw "Invalid manifest format in '$Path': manifest root is empty."
+    }
+
+    $backends = Get-SafePropertyValue -Object $manifest -Name 'backends'
+    $cpu = Get-SafePropertyValue -Object $backends -Name 'cpu'
+    $cuda = Get-SafePropertyValue -Object $backends -Name 'cuda'
+    if (-not (Test-ValidArtifactEntry -Entry $cpu) -or -not (Test-ValidArtifactEntry -Entry $cuda)) {
+        throw "Invalid manifest format in '$Path': missing or incomplete required 'backends.cpu'/'backends.cuda' entries."
+    }
+
+    $vad = Get-SafePropertyValue -Object $manifest -Name 'vad'
+    if (-not (Test-ValidArtifactEntry -Entry $vad)) {
+        throw "Invalid manifest format in '$Path': missing or incomplete required 'vad' entry."
+    }
+
+    $models = Get-SafePropertyValue -Object $manifest -Name 'models'
+    $legacyModel = Get-SafePropertyValue -Object $manifest -Name 'model'
+    if ($null -ne $models) {
+        $modelProps = @($models.PSObject.Properties)
+        if ($modelProps.Count -eq 0) {
+            throw "Invalid manifest format in '$Path': 'models' must define at least one model entry."
+        }
+        foreach ($mp in $modelProps) {
+            if (-not (Test-ValidArtifactEntry -Entry $mp.Value)) {
+                throw "Invalid manifest format in '$Path': model entry 'models.$($mp.Name)' is missing required fields (fileName, url, sha256)."
+            }
+        }
+    }
+    elseif ($null -ne $legacyModel) {
+        if (-not (Test-ValidArtifactEntry -Entry $legacyModel)) {
+            throw "Invalid manifest format in '$Path': legacy 'model' entry is missing required fields (fileName, url, sha256)."
+        }
+    }
+    else {
+        throw "Invalid manifest format in '$Path': missing required 'models' (or legacy 'model') entry."
+    }
+
     return $manifest
+}
+
+function Resolve-WhisperModelArtifact {
+    param(
+        [Parameter(Mandatory = $true)]$Manifest,
+        [Parameter(Mandatory = $true)]
+        [ValidateSet('tiny', 'small', 'turbo')]
+        [string]$ModelName
+    )
+    $models = Get-SafePropertyValue -Object $Manifest -Name 'models'
+    if ($null -ne $models) {
+        $entry = Get-SafePropertyValue -Object $models -Name $ModelName
+        if (-not (Test-ValidArtifactEntry -Entry $entry)) {
+            throw "Invalid manifest format: model '$ModelName' is not defined in 'models'."
+        }
+        return $entry
+    }
+
+    $legacyModel = Get-SafePropertyValue -Object $Manifest -Name 'model'
+    if ($null -ne $legacyModel) {
+        if ($ModelName -ne 'tiny') {
+            throw "Invalid manifest format: legacy single-'model' manifest does not define model '$ModelName'; supply a 'models' map or use -Model tiny."
+        }
+        if (-not (Test-ValidArtifactEntry -Entry $legacyModel)) {
+            throw "Invalid manifest format: legacy 'model' entry is incomplete."
+        }
+        return $legacyModel
+    }
+
+    throw "Invalid manifest format: missing required 'models' (or legacy 'model') entry."
+}
+
+function Get-ManagedWhisperModelFileNames {
+    param($Manifest)
+    $names = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($builtIn in @('ggml-tiny-q5_1.bin', 'ggml-small-q5_1.bin', 'ggml-large-v3-turbo-q5_0.bin')) {
+        $null = $names.Add($builtIn)
+    }
+    if ($null -ne $Manifest) {
+        $models = Get-SafePropertyValue -Object $Manifest -Name 'models'
+        if ($null -ne $models) {
+            foreach ($prop in @($models.PSObject.Properties)) {
+                $fn = [string](Get-SafePropertyValue -Object $prop.Value -Name 'fileName')
+                if (-not [string]::IsNullOrWhiteSpace($fn) -and ($fn -notmatch '(?i)^ggml-silero-')) {
+                    $null = $names.Add($fn.Trim())
+                }
+            }
+        }
+        $legacyModel = Get-SafePropertyValue -Object $Manifest -Name 'model'
+        if ($null -ne $legacyModel) {
+            $fn = [string](Get-SafePropertyValue -Object $legacyModel -Name 'fileName')
+            if (-not [string]::IsNullOrWhiteSpace($fn) -and ($fn -notmatch '(?i)^ggml-silero-')) {
+                $null = $names.Add($fn.Trim())
+            }
+        }
+    }
+    return @($names)
+}
+
+function Get-StaleManagedWhisperModels {
+    param(
+        [Parameter(Mandatory = $true)][string]$DestinationDir,
+        [Parameter(Mandatory = $true)][string]$SelectedModelFileName,
+        [Parameter(Mandatory = $true)][string[]]$ManagedModelFileNames
+    )
+    if (-not (Test-Path -LiteralPath $DestinationDir -PathType Container)) {
+        return @()
+    }
+    $managedSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($name in $ManagedModelFileNames) {
+        if (-not [string]::IsNullOrWhiteSpace($name) -and ($name -notmatch '(?i)^ggml-silero-')) {
+            $null = $managedSet.Add($name.Trim())
+        }
+    }
+    $stale = New-Object System.Collections.Generic.List[System.IO.FileInfo]
+    $files = @(Get-ChildItem -LiteralPath $DestinationDir -File -ErrorAction SilentlyContinue)
+    foreach ($file in $files) {
+        if ($file.Name -match '(?i)^ggml-silero-') {
+            continue
+        }
+        if ($file.Name.Equals($SelectedModelFileName, [System.StringComparison]::OrdinalIgnoreCase)) {
+            continue
+        }
+        if ($managedSet.Contains($file.Name)) {
+            $stale.Add($file)
+        }
+    }
+    return @($stale.ToArray())
+}
+
+function Remove-StaleManagedWhisperModels {
+    param(
+        [Parameter(Mandatory = $true)][string]$DestinationDir,
+        [Parameter(Mandatory = $true)][string]$SelectedModelFileName,
+        [Parameter(Mandatory = $true)][string[]]$ManagedModelFileNames
+    )
+    $stale = @(Get-StaleManagedWhisperModels -DestinationDir $DestinationDir -SelectedModelFileName $SelectedModelFileName -ManagedModelFileNames $ManagedModelFileNames)
+    foreach ($item in $stale) {
+        Write-Host "Removing previous managed Whisper model: $($item.Name)"
+        Remove-Item -LiteralPath $item.FullName -Force
+    }
 }
 
 function Invoke-ProcessCapture {
@@ -237,8 +462,8 @@ function Resolve-WhisperBackend {
     $controllers = if ($ProbeVideoControllers) { @(& $ProbeVideoControllers) } else { @(Get-SystemVideoControllers) }
     foreach ($ctrl in $controllers) {
         if ($null -eq $ctrl) { continue }
-        $name = [string]$ctrl.Name
-        $compat = [string]$ctrl.AdapterCompatibility
+        $name = [string](Get-SafePropertyValue -Object $ctrl -Name 'Name')
+        $compat = [string](Get-SafePropertyValue -Object $ctrl -Name 'AdapterCompatibility')
         if ($name -match '(?i)nvidia' -or $compat -match '(?i)nvidia') {
             $label = if (-not [string]::IsNullOrWhiteSpace($name)) { $name.Trim() } else { 'NVIDIA GPU' }
             return [pscustomobject]@{
@@ -256,7 +481,20 @@ function Resolve-WhisperBackend {
 
 function Get-FileSha256Lower {
     param([Parameter(Mandatory = $true)][string]$Path)
-    return (Get-FileHash -Algorithm SHA256 -LiteralPath $Path).Hash.ToLowerInvariant()
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $stream = [System.IO.File]::OpenRead($Path)
+        try {
+            $hashBytes = $sha.ComputeHash($stream)
+            return ([System.BitConverter]::ToString($hashBytes).Replace('-', '').ToLowerInvariant())
+        }
+        finally {
+            $stream.Dispose()
+        }
+    }
+    finally {
+        $sha.Dispose()
+    }
 }
 
 function Assert-FileSha256 {
@@ -279,6 +517,7 @@ function Copy-OrDownloadArtifact {
         [string]$SourceDir
     )
     $fileName = [string]$Artifact.fileName
+    $sizeHint = Get-ArtifactSizeHint -Artifact $Artifact
     $stagedPath = Join-Path $StagingDir $fileName
 
     if (-not [string]::IsNullOrWhiteSpace($SourceDir)) {
@@ -286,11 +525,11 @@ function Copy-OrDownloadArtifact {
         if (-not (Test-Path -LiteralPath $localPath -PathType Leaf)) {
             throw "Required local artifact '$fileName' was not found in SourceDir '$SourceDir'."
         }
-        Write-Host "Using local artifact: $localPath ($($Artifact.sizeHint))"
+        Write-Host "Using local artifact: $localPath ($sizeHint)"
         Copy-Item -LiteralPath $localPath -Destination $stagedPath -Force
     }
     else {
-        Write-Host "Downloading $fileName ($($Artifact.sizeHint)) from $($Artifact.url) ..."
+        Write-Host "Downloading $fileName ($sizeHint) from $($Artifact.url) ..."
         try {
             [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
         }
@@ -400,10 +639,14 @@ function Test-BinariesUpToDate {
         if ($null -eq $meta) {
             return $false
         }
-        if ($meta.backend -ne $ResolvedBackend) {
+        if ((Get-SafePropertyValue -Object $meta -Name 'backend') -ne $ResolvedBackend) {
             return $false
         }
-        if ([string]$meta.archiveSha256 -ne ([string]$BackendArtifact.sha256).ToLowerInvariant()) {
+        if ([string](Get-SafePropertyValue -Object $meta -Name 'archiveSha256') -ne ([string]$BackendArtifact.sha256).ToLowerInvariant()) {
+            return $false
+        }
+        $exeHashesObj = Get-SafePropertyValue -Object $meta -Name 'exeHashes'
+        if ($null -eq $exeHashesObj) {
             return $false
         }
         foreach ($exeName in @('whisper-cli.exe', 'whisper-server.exe')) {
@@ -411,7 +654,7 @@ function Test-BinariesUpToDate {
             if (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) {
                 return $false
             }
-            $expectedExeHash = $meta.exeHashes.$exeName
+            $expectedExeHash = Get-SafePropertyValue -Object $exeHashesObj -Name $exeName
             if ([string]::IsNullOrWhiteSpace([string]$expectedExeHash)) {
                 return $false
             }
@@ -419,8 +662,9 @@ function Test-BinariesUpToDate {
                 return $false
             }
         }
-        if ($meta.dllSizes) {
-            foreach ($prop in $meta.dllSizes.PSObject.Properties) {
+        $dllSizesObj = Get-SafePropertyValue -Object $meta -Name 'dllSizes'
+        if ($null -ne $dllSizesObj) {
+            foreach ($prop in $dllSizesObj.PSObject.Properties) {
                 $dllPath = Join-Path $DestinationDir $prop.Name
                 if (-not (Test-Path -LiteralPath $dllPath -PathType Leaf)) {
                     return $false
@@ -495,16 +739,19 @@ function Invoke-WhisperSmokeTest {
 }
 
 function Invoke-WhisperInstall {
-    [CmdletBinding(SupportsShouldProcess = $true)]
+    [CmdletBinding(SupportsShouldProcess = $true, PositionalBinding = $false)]
     param(
+        [Parameter(Position = 0)]
         [ValidateSet('auto', 'cpu', 'cuda')]
         [string]$Backend = 'auto',
-        [Parameter(Mandatory = $true)][string]$Destination,
+        [Parameter(Mandatory = $true, Position = 1)][string]$Destination,
         [switch]$NoVad,
         [switch]$Force,
-        [string]$SourceDir,
-        [string]$ManifestPath,
-        [switch]$SkipSmokeTest
+        [Parameter(Position = 2)][string]$SourceDir,
+        [Parameter(Position = 3)][string]$ManifestPath,
+        [switch]$SkipSmokeTest,
+        [ValidateSet('tiny', 'small', 'turbo')]
+        [string]$Model = 'tiny'
     )
 
     $Destination = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Destination)
@@ -516,35 +763,43 @@ function Invoke-WhisperInstall {
     }
 
     $manifest = Get-WhisperManifest -Path $ManifestPath
+    $manifestVersion = [string](Get-SafePropertyValue -Object $manifest -Name 'version')
+    if ([string]::IsNullOrWhiteSpace($manifestVersion)) {
+        $manifestVersion = 'custom'
+    }
     $backendDecision = Resolve-WhisperBackend -RequestedBackend $Backend
     $resolvedBackend = $backendDecision.Backend
-    $backendArtifact = $manifest.backends.$resolvedBackend
+    $backendArtifact = Get-SafePropertyValue -Object $manifest.backends -Name $resolvedBackend
+    $modelArtifact = Resolve-WhisperModelArtifact -Manifest $manifest -ModelName $Model
+    $managedModelNames = @(Get-ManagedWhisperModelFileNames -Manifest $manifest)
 
-    Write-Host "Whisper installer ($($manifest.version))"
+    Write-Host "Whisper installer ($manifestVersion)"
     Write-Host "  Backend     : $resolvedBackend ($($backendDecision.Reason))"
-    Write-Host "  Archive     : $($backendArtifact.fileName) ($($backendArtifact.sizeHint))"
-    Write-Host "  Model       : $($manifest.model.fileName) ($($manifest.model.sizeHint))"
+    Write-Host "  Archive     : $($backendArtifact.fileName) ($(Get-ArtifactSizeHint -Artifact $backendArtifact))"
+    Write-Host "  Model       : $Model -> $($modelArtifact.fileName) ($(Get-ArtifactSizeHint -Artifact $modelArtifact))"
     if ($NoVad) {
         Write-Host "  VAD model   : skipped (-NoVad)"
     }
     else {
-        Write-Host "  VAD model   : $($manifest.vad.fileName) ($($manifest.vad.sizeHint))"
+        Write-Host "  VAD model   : $($manifest.vad.fileName) ($(Get-ArtifactSizeHint -Artifact $manifest.vad))"
     }
     Write-Host "  Destination : $Destination"
 
     $needBinaries = $Force.IsPresent -or (-not (Test-BinariesUpToDate -DestinationDir $Destination -ResolvedBackend $resolvedBackend -BackendArtifact $backendArtifact))
-    $needModel = $Force.IsPresent -or (-not (Test-ModelUpToDate -DestinationDir $Destination -Artifact $manifest.model))
+    $needModel = $Force.IsPresent -or (-not (Test-ModelUpToDate -DestinationDir $Destination -Artifact $modelArtifact))
+    $staleManagedModels = @(Get-StaleManagedWhisperModels -DestinationDir $Destination -SelectedModelFileName ([string]$modelArtifact.fileName) -ManagedModelFileNames $managedModelNames)
+    $needModelCleanup = $staleManagedModels.Count -gt 0
     $needVad = (-not $NoVad.IsPresent) -and ($Force.IsPresent -or (-not (Test-ModelUpToDate -DestinationDir $Destination -Artifact $manifest.vad)))
 
-    if (-not $needBinaries -and -not $needModel -and -not $needVad) {
-        Write-Host "All requested Whisper components ($resolvedBackend) are already installed and verified in '$Destination'. Skipping download/extraction (use -Force to reinstall)."
+    if (-not $needBinaries -and -not $needModel -and -not $needVad -and -not $needModelCleanup) {
+        Write-Host "All requested Whisper components ($resolvedBackend, model=$Model) are already installed and verified in '$Destination'. Skipping download/extraction (use -Force to reinstall)."
         if (-not $SkipSmokeTest -and -not $WhatIfPreference) {
             Invoke-WhisperSmokeTest -DestinationDir $Destination
         }
         return
     }
 
-    $actionSummary = "Install Whisper ($resolvedBackend) artifacts to '$Destination'"
+    $actionSummary = "Install Whisper ($resolvedBackend, model=$Model) artifacts to '$Destination'"
     if (-not $PSCmdlet.ShouldProcess($Destination, $actionSummary)) {
         return
     }
@@ -576,10 +831,10 @@ function Invoke-WhisperInstall {
         }
 
         if ($needModel) {
-            $stagedModelPath = Copy-OrDownloadArtifact -Artifact $manifest.model -StagingDir $stagingDir -SourceDir $SourceDir
+            $stagedModelPath = Copy-OrDownloadArtifact -Artifact $modelArtifact -StagingDir $stagingDir -SourceDir $SourceDir
         }
         else {
-            Write-Host "Model $($manifest.model.fileName) already installed and verified; skipping."
+            Write-Host "Model $($modelArtifact.fileName) already installed and verified; skipping."
         }
 
         if ($needVad) {
@@ -589,7 +844,18 @@ function Invoke-WhisperInstall {
             Write-Host "VAD model $($manifest.vad.fileName) already installed and verified; skipping."
         }
 
-        # All downloads, hashes, and safe extraction succeeded; now update Destination.
+        # Smoke-test the binaries we will use before making any changes to Destination.
+        if (-not $SkipSmokeTest) {
+            if ($needBinaries) {
+                Write-Host "Running staging smoke test before updating '$Destination' ..."
+                Invoke-WhisperSmokeTest -DestinationDir $stagedBinSourceDir
+            }
+            else {
+                Invoke-WhisperSmokeTest -DestinationDir $Destination
+            }
+        }
+
+        # All pre-install checks passed; now update Destination.
         if (-not (Test-Path -LiteralPath $Destination)) {
             New-Item -ItemType Directory -Path $Destination -Force | Out-Null
         }
@@ -614,7 +880,7 @@ function Invoke-WhisperInstall {
             }
 
             $meta = [ordered]@{
-                version       = [string]$manifest.version
+                version       = $manifestVersion
                 backend       = $resolvedBackend
                 archiveName   = [string]$backendArtifact.fileName
                 archiveSha256 = ([string]$backendArtifact.sha256).ToLowerInvariant()
@@ -627,8 +893,12 @@ function Invoke-WhisperInstall {
         }
 
         if ($needModel) {
-            $dstModel = Join-Path $Destination ([string]$manifest.model.fileName)
+            $dstModel = Join-Path $Destination ([string]$modelArtifact.fileName)
             Copy-Item -LiteralPath $stagedModelPath -Destination $dstModel -Force
+        }
+
+        if ($needModelCleanup) {
+            Remove-StaleManagedWhisperModels -DestinationDir $Destination -SelectedModelFileName ([string]$modelArtifact.fileName) -ManagedModelFileNames $managedModelNames
         }
 
         if ($needVad) {
@@ -636,11 +906,7 @@ function Invoke-WhisperInstall {
             Copy-Item -LiteralPath $stagedVadPath -Destination $dstVad -Force
         }
 
-        if (-not $SkipSmokeTest) {
-            Invoke-WhisperSmokeTest -DestinationDir $Destination
-        }
-
-        Write-Host "Whisper ($resolvedBackend) installation complete in '$Destination'."
+        Write-Host "Whisper ($resolvedBackend, model=$Model) installation complete in '$Destination'."
     }
     finally {
         $ProgressPreference = $prevProgress
@@ -653,6 +919,7 @@ function Invoke-WhisperInstall {
 if ($MyInvocation.InvocationName -ne '.') {
     Invoke-WhisperInstall `
         -Backend $Backend `
+        -Model $Model `
         -Destination $Destination `
         -NoVad:$NoVad `
         -Force:$Force `

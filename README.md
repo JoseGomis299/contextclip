@@ -61,7 +61,7 @@ Default shortcuts (configurable in `%APPDATA%\video-prompting\config.toml`):
 
 ## Whisper Setup (Local Transcription)
 
-Run the Windows installer script to set up `whisper-cli.exe`, `whisper-server.exe`, required DLLs, the multilingual `ggml-tiny-q5_1.bin` model (~32 MB), and the Silero VAD model `ggml-silero-v6.2.0.bin` (~0.9 MB) inside `%LOCALAPPDATA%\video-prompting\whisper\` for automatic discovery with no environment variables:
+Run the Windows installer script to set up `whisper-cli.exe`, `whisper-server.exe`, required DLLs, a multilingual Whisper model (Tiny by default), and the Silero VAD model `ggml-silero-v6.2.0.bin` (~0.9 MB) inside `%LOCALAPPDATA%\video-prompting\whisper\` for automatic discovery with no environment variables:
 
 ```powershell
 # Auto-selects CUDA if an NVIDIA GPU is detected, otherwise CPU
@@ -71,12 +71,19 @@ powershell -ExecutionPolicy Bypass -File scripts/install-whisper.ps1
 Options:
 
 - `-Backend auto|cpu|cuda` (default `auto`): `cpu` downloads ~8 MB (`whisper-bin-x64.zip`); `cuda` downloads ~671 MB (`whisper-cublas-12.4.0-bin-x64.zip`, self-contained CUDA 12.4 DLLs requiring only an NVIDIA GPU driver).
+- `-Model tiny|small|turbo` (named only, default `tiny`):
+  - `tiny`: `ggml-tiny-q5_1.bin` (~32 MB).
+  - `small`: `ggml-small-q5_1.bin` (~190 MB).
+  - `turbo`: `ggml-large-v3-turbo-q5_0.bin` (~574 MB).
 - `-NoVad`: skip installing the Silero VAD model (`ggml-silero-v6.2.0.bin`).
 - `-Destination <path>`: install to a custom folder instead of `%LOCALAPPDATA%\video-prompting\whisper\`.
 - `-Force`: re-download and overwrite existing verified files.
 - `-SourceDir <path>`: install offline from a local directory containing the archives and model files.
+- `-SkipSmokeTest`: skip the binary startup checks (SHA-256 verification still runs).
 
-Every archive and model is verified against its pinned `whisper.cpp` `v1.9.2` SHA-256 hash before extraction or placement, and the script runs `whisper-cli.exe --help` and `whisper-server.exe --help` to confirm the installed binaries load cleanly.
+The installer verifies the `whisper.cpp` v1.9.2 archives and model files against pinned SHA-256 hashes before extraction or placement. It runs `whisper-cli.exe --help` and `whisper-server.exe --help` before updating the install, using either the newly extracted binaries in staging or the existing binaries if reused. These checks verify binary startup only; they do not load a model or test transcription. If a smoke check fails, the installer leaves the destination unchanged.
+
+When you choose a different `-Model`, the installer removes the other managed model files listed above from the destination. It leaves Silero VAD and unrelated files alone. If `VIDEO_PROMPTING_WHISPER_MODEL` is set, the app uses that path instead of auto-discovery. Clear it to use the model in the default install directory, or update it to point to the selected file, especially if it pointed to a model the installer removed.
 
 ## MCP & AI Skill Integration (Gentle Shell / Pi)
 
