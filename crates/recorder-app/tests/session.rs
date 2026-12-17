@@ -638,6 +638,95 @@ fn without_narration_there_is_nothing_to_transcribe() {
 }
 
 #[test]
+fn transcript_off_skips_the_final_pass_keeps_audio_and_reaches_done_at_stop() {
+    use recorder_app::sources::AudioOnlyMode;
+
+    // Audio-only (system loopback) and a window with narration + loopback,
+    // with live captions on and off: the opt-out is independent of both.
+    let audio_only = Source::audio_only(AudioOnlyMode::System);
+    let cases = [
+        (audio_only.clone(), Script {
+            recorded: vec![AudioSource::System],
+            loopback_wav: Some(recorder_audio::AudioSource::System),
+            ..Script::default()
+        }, true),
+        (window(), Script {
+            recorded: vec![AudioSource::Microphone, AudioSource::Application],
+            loopback_wav: Some(recorder_audio::AudioSource::Application),
+            ..recorded_mic()
+        }, false),
+    ];
+    for (source, script, live) in cases {
+        // The Windows shell holds a boxed backend; exercise its forwarding too.
+        let Rig { _dir, library, transcriber, calls, mut backend, .. } =
+            rig(script, TranscriptOutcome::Completed(transcript()));
+        let updates = backend.subscribe_to_processing();
+        backend.publish_idle_status();
+        let mut backend: Box<dyn RecorderBackend> = Box::new(backend);
+        backend.select_source_for_setup(source.clone(), live).unwrap();
+        backend.set_transcript_once(false);
+        backend.start().unwrap();
+        assert_eq!(backend.live_caption().is_some(), live, "live captions stay a separate option");
+        backend.stop().unwrap();
+
+        // Done right at Stop: no background pass, so nothing to wait for.
+        let latest = library.latest().unwrap().unwrap();
+        let id = latest.id.to_string();
+        assert_eq!(status(&library), expected_status(Some(&id), "done", Some("transcript_off"), None));
+        assert_eq!(
+            updates.try_iter().map(|event| (event.id, event.stage)).collect::<Vec<_>>(),
+            [(latest.id, ProcessingStage::Finalized), (latest.id, ProcessingStage::TranscriptOff)],
+        );
+        backend.finish_background_work();
+        assert!(transcriber.seen.lock().unwrap().is_empty(), "no Whisper pass was attempted");
+        assert_eq!(library.transcript(latest.id).unwrap(), None);
+        let files = library.get(latest.id).unwrap();
+        assert!(!files.transcript_available);
+        assert!(!library.root().join(&id).join("transcript.json").exists());
+        if source.is_audio_only() {
+            assert!(files.system_audio.is_some_and(|wav| wav.is_file()), "audio is still saved");
+        } else {
+            assert_eq!(std::fs::read(files.narration.unwrap()).unwrap(), b"wav", "audio is still saved");
+            assert_eq!(std::fs::read(&files.video).unwrap(), b"mp4");
+        }
+        assert!(backend.take_notices().is_empty());
+        assert_eq!(calls.borrow().iter().filter(|call| *call == "preview requested").count(), usize::from(live));
+
+        // One-shot: the next start transcribes and saves again.
+        backend.start().unwrap();
+        backend.stop().unwrap();
+        backend.finish_background_work();
+        let next = library.latest().unwrap().unwrap();
+        assert_ne!(next.id, latest.id);
+        assert_eq!(transcriber.seen.lock().unwrap().len(), 1, "the final pass runs when saving is on");
+        assert!(library.transcript(next.id).unwrap().is_some());
+        assert_eq!(status(&library)["state"], "done");
+        assert_eq!(status(&library)["step"], "transcript_ready");
+    }
+}
+
+#[test]
+fn transcript_opt_out_is_consumed_by_a_failed_start_and_reset_by_a_new_selection() {
+    let script = Script { fail_start: true, ..recorded_mic() };
+    let mut rig = rig(script, TranscriptOutcome::Completed(transcript()));
+    rig.backend.set_transcript_once(false);
+    assert!(rig.backend.start().is_err());
+    rig.backend.start().unwrap();
+    rig.backend.stop().unwrap();
+    rig.backend.wait_for_transcriptions();
+    assert_eq!(*rig.transcriber.seen.lock().unwrap(), ["narration.wav"]);
+
+    rig.backend.set_transcript_once(false);
+    rig.backend.select_source(window()).unwrap();
+    rig.backend.start().unwrap();
+    rig.backend.stop().unwrap();
+    rig.backend.wait_for_transcriptions();
+    assert_eq!(*rig.transcriber.seen.lock().unwrap(), ["narration.wav"; 2]);
+    let latest = rig.library.latest().unwrap().unwrap();
+    assert_eq!(rig.library.transcript(latest.id).unwrap(), Some(transcript()));
+}
+
+#[test]
 fn stopping_system_audio_launches_local_whisper_and_publishes_system_segments() {
     use recorder_app::sources::AudioOnlyMode;
     use recorder_app::transcription::WhisperTranscriber;

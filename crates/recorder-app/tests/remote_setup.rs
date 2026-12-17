@@ -48,6 +48,9 @@ struct FakeBackend {
     audio: AudioSettings,
     audio_at_start: Option<AudioSettings>,
     live_at_start: Option<bool>,
+    /// The one-shot save-transcript flag, as `LibraryBackend` keeps it.
+    transcript_once: bool,
+    transcript_at_start: Option<bool>,
     fail_select: bool,
     fail_start: bool,
     calls: Vec<String>,
@@ -60,6 +63,8 @@ impl FakeBackend {
             audio,
             audio_at_start: None,
             live_at_start: None,
+            transcript_once: true,
+            transcript_at_start: None,
             fail_select: false,
             fail_start: false,
             calls: Vec::new(),
@@ -71,6 +76,7 @@ impl RecorderBackend for FakeBackend {
     fn start(&mut self) -> Result<(), BackendError> {
         self.calls.push("start".into());
         self.audio_at_start = Some(self.audio);
+        self.transcript_at_start = Some(std::mem::replace(&mut self.transcript_once, true));
         if self.fail_start {
             return Err(BackendError("capture failed".into()));
         }
@@ -106,7 +112,12 @@ impl RecorderBackend for FakeBackend {
         }
         self.selected = Some(source);
         self.live_at_start = None;
+        self.transcript_once = true;
         Ok(())
+    }
+    fn set_transcript_once(&mut self, save: bool) {
+        self.calls.push(format!("transcript:save={save}"));
+        self.transcript_once = save;
     }
     fn select_source_for_setup(&mut self, source: Source, live: bool) -> Result<(), BackendError> {
         self.calls.push(format!("select_setup:{}:live={live}", source.name));
@@ -115,6 +126,7 @@ impl RecorderBackend for FakeBackend {
         }
         self.selected = Some(source);
         self.live_at_start = Some(live);
+        self.transcript_once = true;
         Ok(())
     }
     fn selected_source(&self) -> Option<&Source> {
@@ -157,17 +169,176 @@ fn setup_video_presets_only_tighten_resolution_and_keep_bitrate() {
 }
 
 #[test]
-fn default_checks_enable_only_live_transcription() {
+fn first_run_defaults_check_everything_but_the_camera() {
+    let first_run = SetupChecks {
+        microphone: true,
+        application: true,
+        system: true,
+        camera: false,
+        live_transcription: true,
+        save_transcript: true,
+    };
+    assert_eq!(SetupChecks::default(), first_run);
+    // No saved choice: the picker opens with the first-run defaults.
+    let m1 = monitor(1, "Display 1", true, 1920);
+    assert_eq!(initial_setup(&all_sources(vec![m1]), None, None), (Some(0), first_run));
+}
+
+#[test]
+fn setup_json_without_save_transcript_loads_as_saving_and_new_files_keep_the_flag() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("setup.json");
+    let store = SetupStore::at(&path);
+    // A setup.json written before the save-transcript option existed.
+    std::fs::write(&path, br#"{
+  "version": 1,
+  "target": { "kind": "monitor", "handle": 5, "name": "Display 1" },
+  "microphone": true,
+  "application": false,
+  "system": true,
+  "camera": false,
+  "live_transcription": false
+}"#).unwrap();
+    let older = store.load().expect("an older setup.json still loads");
     assert_eq!(
-        SetupChecks::default(),
-        SetupChecks {
-            microphone: false,
+        older,
+        SavedSetup {
+            version: 1,
+            target: SavedTarget::Monitor { handle: 5, name: "Display 1".into() },
+            microphone: true,
             application: false,
-            system: false,
+            system: true,
             camera: false,
-            live_transcription: true,
+            live_transcription: false,
+            save_transcript: true,
         }
     );
+    assert!(older.checks().save_transcript);
+
+    let off = SavedSetup { save_transcript: false, ..older };
+    store.save(&off).unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(json["version"], 1, "no schema version bump");
+    assert_eq!(json["save_transcript"], false);
+    assert_eq!(store.load(), Some(off.clone()));
+    assert!(!off.checks().save_transcript);
+}
+
+#[test]
+fn run_setup_carries_save_transcript_for_audio_only_and_remembers_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("setup.json");
+    let m1 = monitor(1, "Display 1", true, 1920);
+    let sources = all_sources(vec![m1.clone()]);
+    let now = Instant::now();
+    let deadline = now + Duration::from_secs(60);
+    let mut logs = Vec::new();
+
+    let mut seen = None;
+    let first = run_setup(
+        &SetupStore::at(&path),
+        &sources,
+        Some(&m1),
+        deadline,
+        |initial, checks| {
+            seen = Some((initial, checks));
+            Ok(SetupAnswer { index: 2, video: None, live_transcription: true, save_transcript: false })
+        },
+        || panic!("audio-only choice should not re-enumerate desktop targets"),
+        || now,
+        &mut |msg| logs.push(msg),
+    )
+    .unwrap();
+    assert_eq!(seen, Some((Some(0), SetupChecks::default())), "first run opens with the defaults");
+    assert_eq!(
+        first,
+        ConfirmedStart {
+            source: Some(Source::audio_only(AudioOnlyMode::MicrophoneAndSystem)),
+            setup: None,
+            live_transcription: true,
+            save_transcript: false,
+        }
+    );
+
+    // A fresh launch restores the unchecked save-transcript box with the target.
+    let mut reopened = None;
+    let second = run_setup(
+        &SetupStore::at(&path),
+        &sources,
+        Some(&m1),
+        deadline,
+        |initial, checks| {
+            reopened = Some((initial, checks));
+            Ok(SetupAnswer {
+                index: 0,
+                video: Some(SetupOptions { audio: AudioSettings::default(), camera: false, quality: VideoQuality::Original }),
+                live_transcription: false,
+                save_transcript: true,
+            })
+        },
+        || vec![m1.clone()],
+        || now,
+        &mut |msg| logs.push(msg),
+    )
+    .unwrap();
+    let (initial, checks) = reopened.unwrap();
+    assert_eq!(initial, Some(2));
+    assert!(!checks.save_transcript && checks.live_transcription, "{checks:?}");
+    assert!(second.save_transcript);
+    assert!(SetupStore::at(&path).load().unwrap().save_transcript);
+    assert!(logs.is_empty(), "{logs:?}");
+}
+
+#[test]
+fn start_confirmed_passes_save_transcript_once_and_plain_confirmation_keeps_saving() {
+    let m1 = monitor(1, "Display 1", true, 1920);
+    let configured = AudioSettings::default();
+    let mut controller = Controller::new(FakeBackend::new(Some(m1.clone()), configured), Size::new(1920, 1080).unwrap());
+    let mut after_stop = AfterStop::default();
+    let mut warnings = Vec::new();
+
+    let audio_only = Source::audio_only(AudioOnlyMode::Microphone);
+    let decision = start_confirmed(
+        &mut controller,
+        ConfirmedStart { source: Some(audio_only.clone()), setup: None, live_transcription: true, save_transcript: false },
+        "voice note",
+        configured,
+        &mut after_stop,
+        &mut |w| warnings.push(w),
+    );
+    assert_eq!(decision, Decision::Approved);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(controller.backend().transcript_at_start, Some(false));
+    assert_eq!(controller.backend().live_at_start, Some(true), "live captions stay a separate option");
+    assert_eq!(
+        controller.backend().calls,
+        [format!("select_setup:{}:live=true", audio_only.name), "transcript:save=false".into(), "start".into()],
+    );
+    controller.handle(Request::ToggleRecording).unwrap();
+    after_stop.restore(&mut controller);
+
+    // A plain confirmation (no capture setup) keeps saving transcripts.
+    let plain = ConfirmedStart::from_confirmation(None);
+    assert!(plain.save_transcript && !plain.live_transcription && plain.setup.is_none());
+    assert_eq!(
+        start_confirmed(&mut controller, plain, "demo", configured, &mut after_stop, &mut |w| warnings.push(w)),
+        Decision::Approved,
+    );
+    assert_eq!(controller.backend().transcript_at_start, Some(true));
+    controller.handle(Request::ToggleRecording).unwrap();
+
+    // A refused start never leaves the opt-out armed for a later hotkey start.
+    controller.backend_mut().fail_start = true;
+    let refused = start_confirmed(
+        &mut controller,
+        ConfirmedStart { source: Some(audio_only), setup: None, live_transcription: false, save_transcript: false },
+        "voice note",
+        configured,
+        &mut after_stop,
+        &mut |w| warnings.push(w),
+    );
+    assert!(matches!(refused, Decision::Failed(_)), "{refused:?}");
+    assert!(controller.backend().transcript_once, "the next start saves a transcript again");
 }
 
 #[test]
@@ -206,7 +377,7 @@ fn setup_store_from_appdata_uses_video_prompting_setup_json_and_handles_empty() 
         assert_eq!(store.load(), None);
         let saved = SavedSetup::confirmed(
             &Source::audio_only(AudioOnlyMode::Microphone),
-            &SetupAnswer { index: 0, video: None, live_transcription: true },
+            &SetupAnswer { index: 0, video: None, live_transcription: true, save_transcript: true },
         );
         assert!(store.save(&saved).is_ok());
     }
@@ -229,6 +400,7 @@ fn setup_store_saves_and_reloads_atomically_for_all_target_kinds() {
                 quality: VideoQuality::Original,
             }),
             live_transcription: false,
+            save_transcript: true,
         },
     );
     assert_eq!(mon_saved.version, 1);
@@ -247,6 +419,7 @@ fn setup_store_saves_and_reloads_atomically_for_all_target_kinds() {
                 quality: VideoQuality::Original,
             }),
             live_transcription: true,
+            save_transcript: true,
         },
     );
     assert_eq!(win_saved.target, SavedTarget::Window { handle: 202, process_id: 7777 });
@@ -256,7 +429,7 @@ fn setup_store_saves_and_reloads_atomically_for_all_target_kinds() {
     let audio = Source::audio_only(AudioOnlyMode::MicrophoneAndSystem);
     let audio_saved = SavedSetup::confirmed(
         &audio,
-        &SetupAnswer { index: 2, video: None, live_transcription: false },
+        &SetupAnswer { index: 2, video: None, live_transcription: false, save_transcript: true },
     );
     assert_eq!(audio_saved.target, SavedTarget::AudioOnly { mode: SavedAudioMode::MicrophoneAndSystem });
     assert_eq!(
@@ -267,6 +440,7 @@ fn setup_store_saves_and_reloads_atomically_for_all_target_kinds() {
             system: false,
             camera: false,
             live_transcription: false,
+            save_transcript: true,
         }
     );
     store.save(&audio_saved).unwrap();
@@ -298,6 +472,7 @@ fn setup_store_falls_back_cleanly_on_missing_corrupt_or_unsupported_version() {
         system: false,
         camera: false,
         live_transcription: false,
+        save_transcript: true,
     };
     std::fs::write(&path, serde_json::to_vec(&future).unwrap()).unwrap();
     assert_eq!(store.load(), None);
@@ -330,6 +505,7 @@ fn initial_setup_remembers_target_with_monitor_name_fallback_and_handles_missing
                 quality: VideoQuality::Original,
             }),
             live_transcription: false,
+            save_transcript: true,
         },
     );
     let renamed_same_handle = monitor(2, "Secondary Renamed", false, 2560);
@@ -352,6 +528,7 @@ fn initial_setup_remembers_target_with_monitor_name_fallback_and_handles_missing
                 quality: VideoQuality::Original,
             }),
             live_transcription: true,
+            save_transcript: true,
         },
     );
     let reused_handle_sources = all_sources(vec![m1.clone(), m2.clone(), window(30, "Different", 999)]);
@@ -361,7 +538,7 @@ fn initial_setup_remembers_target_with_monitor_name_fallback_and_handles_missing
     // Saved audio-only target matches by mode.
     let saved_audio = SavedSetup::confirmed(
         &Source::audio_only(AudioOnlyMode::System),
-        &SetupAnswer { index: 5, video: None, live_transcription: false },
+        &SetupAnswer { index: 5, video: None, live_transcription: false, save_transcript: true },
     );
     assert_eq!(initial_setup(&sources, Some(&m1), Some(&saved_audio)), (Some(5), saved_audio.checks()));
 }
@@ -420,7 +597,7 @@ fn run_setup_confirms_saves_choice_revalidates_bounds_and_remembers_across_resta
         |initial, checks| {
             assert_eq!(initial, Some(0));
             assert_eq!(checks, SetupChecks::default());
-            Ok(SetupAnswer { index: 1, video: Some(chosen_video), live_transcription: false })
+            Ok(SetupAnswer { index: 1, video: Some(chosen_video), live_transcription: false, save_transcript: true })
         },
         || vec![m1.clone(), m2_fresh.clone()],
         || now,
@@ -431,7 +608,7 @@ fn run_setup_confirms_saves_choice_revalidates_bounds_and_remembers_across_resta
     assert!(logs.is_empty());
     assert_eq!(
         confirmed,
-        ConfirmedStart { source: Some(m2_fresh.clone()), setup: Some(chosen_video), live_transcription: false }
+        ConfirmedStart { source: Some(m2_fresh.clone()), setup: Some(chosen_video), live_transcription: false, save_transcript: true }
     );
 
     // Simulate a fresh app launch reading setup.json from disk.
@@ -444,7 +621,7 @@ fn run_setup_confirms_saves_choice_revalidates_bounds_and_remembers_across_resta
         deadline,
         |initial, checks| {
             seen = Some((initial, checks));
-            Ok(SetupAnswer { index: 2, video: None, live_transcription: true })
+            Ok(SetupAnswer { index: 2, video: None, live_transcription: true, save_transcript: true })
         },
         || panic!("audio-only choice should not re-enumerate desktop targets"),
         || now,
@@ -462,6 +639,7 @@ fn run_setup_confirms_saves_choice_revalidates_bounds_and_remembers_across_resta
                 system: true,
                 camera: true,
                 live_transcription: false,
+                save_transcript: true,
             }
         ))
     );
@@ -471,6 +649,7 @@ fn run_setup_confirms_saves_choice_revalidates_bounds_and_remembers_across_resta
             source: Some(Source::audio_only(AudioOnlyMode::Microphone)),
             setup: None,
             live_transcription: true,
+            save_transcript: true,
         }
     );
 }
@@ -490,6 +669,7 @@ fn run_setup_cancel_does_not_overwrite_saved_choice() {
                 quality: VideoQuality::Original,
             }),
             live_transcription: false,
+            save_transcript: true,
         },
     );
     store.save(&previous).unwrap();
@@ -548,6 +728,7 @@ fn run_setup_timeout_before_or_after_dialog_does_not_save() {
                 index: 0,
                 video: Some(SetupOptions { audio: AudioSettings::default(), camera: false, quality: VideoQuality::Original }),
                 live_transcription: true,
+                save_transcript: true,
             })
         },
         || vec![m1.clone()],
@@ -566,7 +747,7 @@ fn run_setup_rejects_window_closed_or_handle_reused_during_dialog_without_saving
     let w1 = window(42, "Target Window", 1000);
     let previous = SavedSetup::confirmed(
         &m1,
-        &SetupAnswer { index: 0, video: None, live_transcription: true },
+        &SetupAnswer { index: 0, video: None, live_transcription: true, save_transcript: true },
     );
     store.save(&previous).unwrap();
 
@@ -586,6 +767,7 @@ fn run_setup_rejects_window_closed_or_handle_reused_during_dialog_without_saving
                 index: 1,
                 video: Some(SetupOptions { audio: AudioSettings::default(), camera: false, quality: VideoQuality::Original }),
                 live_transcription: true,
+                save_transcript: true,
             })
         },
         || vec![m1.clone()],
@@ -606,6 +788,7 @@ fn run_setup_rejects_window_closed_or_handle_reused_during_dialog_without_saving
                 index: 1,
                 video: Some(SetupOptions { audio: AudioSettings::default(), camera: false, quality: VideoQuality::Original }),
                 live_transcription: true,
+                save_transcript: true,
             })
         },
         || vec![m1.clone(), window(42, "Another App", 9999)],
@@ -632,7 +815,7 @@ fn run_setup_logs_save_failure_and_still_returns_confirmed_start() {
         &sources,
         Some(&m1),
         now + Duration::from_secs(30),
-        |_, _| Ok(SetupAnswer { index: 0, video: None, live_transcription: true }),
+        |_, _| Ok(SetupAnswer { index: 0, video: None, live_transcription: true, save_transcript: true }),
         || vec![m1.clone()],
         || now,
         &mut |msg| logs.push(msg),
@@ -659,6 +842,7 @@ fn start_confirmed_applies_oneshot_settings_and_restores_after_stop() {
             source: Some(w1.clone()),
             setup: Some(SetupOptions { audio: oneshot, camera: true, quality: VideoQuality::Original }),
             live_transcription: true,
+            save_transcript: true,
         },
         "record demo",
         configured,
@@ -703,6 +887,7 @@ fn start_confirmed_restores_prior_source_and_audio_on_failure_and_warns() {
             source: Some(w1.clone()),
             setup: Some(SetupOptions { audio: oneshot, camera: true, quality: VideoQuality::Original }),
             live_transcription: true,
+            save_transcript: true,
         },
         "record demo",
         configured,
@@ -729,6 +914,7 @@ fn start_confirmed_restores_prior_source_and_audio_on_failure_and_warns() {
             source: Some(w1),
             setup: Some(SetupOptions { audio: oneshot, camera: true, quality: VideoQuality::Original }),
             live_transcription: false,
+            save_transcript: true,
         },
         "record demo",
         configured,
@@ -757,6 +943,7 @@ fn start_confirmed_warns_on_camera_refusal_and_respects_keep_current_source() {
             source: Some(Source::audio_only(AudioOnlyMode::Microphone)),
             setup: Some(SetupOptions { audio: configured, camera: true, quality: VideoQuality::Original }),
             live_transcription: false,
+            save_transcript: true,
         },
         "audio note",
         configured,
@@ -782,6 +969,7 @@ fn start_confirmed_warns_on_camera_refusal_and_respects_keep_current_source() {
             source: Some(m2.clone()),
             setup: Some(SetupOptions { audio: configured, camera: false, quality: VideoQuality::Original }),
             live_transcription: false,
+            save_transcript: true,
         },
         "second demo",
         configured,

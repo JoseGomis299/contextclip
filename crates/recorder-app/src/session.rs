@@ -211,7 +211,7 @@ pub trait Transcriber: Send + Sync + 'static {
 }
 
 /// Processing milestones after Stop. `Completed`, `SkippedNoAudio`,
-/// `Unavailable`, and `Failed` are terminal.
+/// `TranscriptOff`, `Unavailable`, and `Failed` are terminal.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProcessingStage {
     Finalized,
@@ -219,6 +219,8 @@ pub enum ProcessingStage {
     SavingTranscript,
     Completed { has_segments: bool },
     SkippedNoAudio,
+    /// The capture setup turned the transcript off: no final pass ran.
+    TranscriptOff,
     Unavailable(String),
     Failed(String),
 }
@@ -241,6 +243,8 @@ struct Active<S> {
     events: Vec<InputEvent>,
     /// Keeps the persistent Whisper engine warm across live preview and Stop.
     transcription_session: Option<TranscriberSession>,
+    /// False when the capture setup turned the transcript off for this recording.
+    save_transcript: bool,
 }
 
 pub struct LibraryBackend<M: Media> {
@@ -256,6 +260,8 @@ pub struct LibraryBackend<M: Media> {
     transcriptions: Vec<JoinHandle<()>>,
     /// Live preview for the next start only (set by the local capture setup).
     live_once: bool,
+    /// Final transcript for the next start; only the capture setup turns it off.
+    transcript_once: bool,
     /// `<library>/.status/current.json` for local readers (see `crate::status`).
     status: Arc<StatusWriter>,
 }
@@ -273,6 +279,7 @@ impl<M: Media> LibraryBackend<M> {
             processing: None,
             transcriptions: Vec::new(),
             live_once: false,
+            transcript_once: true,
             status: Arc::new(StatusWriter::new(library.root())),
             library,
         }
@@ -451,6 +458,7 @@ impl<M: Media> LibraryBackend<M> {
         transcription_session: Option<TranscriberSession>,
         preview_summary: Option<PreviewSummary>,
         cleanup: Option<Box<dyn Send>>,
+        save_transcript: bool,
     ) {
         self.reap_finished_transcriptions();
         let id = package.id();
@@ -468,6 +476,13 @@ impl<M: Media> LibraryBackend<M> {
         if audio.is_empty() {
             self.defer_cleanup(cleanup, transcription_session);
             report(ProcessingStage::SkippedNoAudio);
+            return;
+        }
+        if !save_transcript {
+            // No final pass and no transcript.json; the audio files stay. The
+            // terminal stage is published now so no reader waits for Whisper.
+            self.defer_cleanup(cleanup, transcription_session);
+            report(ProcessingStage::TranscriptOff);
             return;
         }
         let library = self.library.clone();
@@ -594,6 +609,7 @@ impl<M: Media> RecorderBackend for LibraryBackend<M> {
         let source = self.source.clone().ok_or_else(|| err("no recording source selected"))?;
         let audio = audio_plan(&source, &self.settings);
         let live_transcription = std::mem::take(&mut self.live_once);
+        let save_transcript = std::mem::replace(&mut self.transcript_once, true);
         // Acquire a persistent engine lease before capture starts only when live
         // preview is enabled and audio is planned; otherwise the post-Stop worker
         // acquires its own lease so VRAM is never held idle during recording.
@@ -635,14 +651,16 @@ impl<M: Media> RecorderBackend for LibraryBackend<M> {
         }
         let failure = self.status.recording(package.id());
         self.report_status_failure(failure);
-        self.active = Some(Active { package, session: started.session, events: Vec::new(), transcription_session });
+        self.active = Some(Active {
+            package, session: started.session, events: Vec::new(), transcription_session, save_transcript,
+        });
         Ok(())
     }
 
     /// Ends the recording whatever happens: a session that fails to stop or
     /// finalize is reported as a notice, and the shell returns to idle.
     fn stop(&mut self) -> Result<(), BackendError> {
-        let Active { package, mut session, events, transcription_session } =
+        let Active { package, mut session, events, transcription_session, save_transcript } =
             self.active.take().ok_or_else(|| err("not recording"))?;
         let failure = self.status.step(package.id(), StatusState::Processing, STEP_FINALIZING);
         self.report_status_failure(failure);
@@ -667,6 +685,7 @@ impl<M: Media> RecorderBackend for LibraryBackend<M> {
                     transcription_session,
                     preview_summary,
                     cleanup,
+                    save_transcript,
                 )
             }
             Err(error) => {
@@ -724,7 +743,12 @@ impl<M: Media> RecorderBackend for LibraryBackend<M> {
         }
         self.source = Some(source);
         self.live_once = false;
+        self.transcript_once = true;
         Ok(())
+    }
+
+    fn set_transcript_once(&mut self, save: bool) {
+        self.transcript_once = save;
     }
 
     fn select_source_for_setup(&mut self, source: Source, live_transcription: bool) -> Result<(), BackendError> {

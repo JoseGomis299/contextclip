@@ -28,6 +28,7 @@ const CAMERA: i32 = 104;
 const LIVE: i32 = 105;
 const QUALITY: i32 = 106;
 const PREVIEW: i32 = 107;
+const SAVE_TRANSCRIPT: i32 = 108;
 const SS_OWNERDRAW: u32 = 0x000D;
 const QUALITIES: [(PCWSTR, VideoQuality); 3] = [
     (w!("Original"), VideoQuality::Original),
@@ -43,6 +44,9 @@ struct Dialog<'a> {
     sources: &'a [Source],
     initial: Option<usize>,
     checks: SetupChecks,
+    /// Each video option's own check while a choice disables it, so switching
+    /// display / window / audio-only never drops the defaults or the user's ticks.
+    remembered: Cell<SetupChecks>,
     deadline: Instant,
     choice: Cell<Option<SetupAnswer>>,
     preview: RefCell<Option<preview::Preview>>,
@@ -71,7 +75,7 @@ pub(super) fn ask(
             x: 0,
             y: 0,
             cx: 404,
-            cy: 259,
+            cy: 272,
         },
         menu: 0,
         class: 0,
@@ -80,7 +84,7 @@ pub(super) fn ask(
         font: [83, 101, 103, 111, 101, 32, 85, 73, 0], // Segoe UI
     };
     let dialog = Dialog {
-        client, sources, initial, checks, deadline, choice: Cell::new(None),
+        client, sources, initial, checks, remembered: Cell::new(checks), deadline, choice: Cell::new(None),
         preview: RefCell::new(None), picker_excluded: Cell::new(false),
     };
     // SAFETY: the aligned template and dialog state stay alive throughout this
@@ -162,7 +166,10 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                                 quality: QUALITIES.get(item_message(hwnd, QUALITY, CB_GETCURSEL, 0).0 as usize)
                                     .map_or(VideoQuality::Original, |(_, quality)| *quality),
                             });
-                            dialog.choice.set(Some(SetupAnswer { index, video: options, live_transcription: checked(LIVE) }));
+                            dialog.choice.set(Some(SetupAnswer {
+                                index, video: options, live_transcription: checked(LIVE),
+                                save_transcript: checked(SAVE_TRANSCRIPT),
+                            }));
                             end(hwnd, dialog, IDOK.0 as isize);
                         }
                     }
@@ -170,7 +177,7 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                         end(hwnd, dialog, IDCANCEL.0 as isize);
                     }
                     SOURCE if (wparam.0 >> 16) as u32 == LBN_SELCHANGE => {
-                        sync_options(hwnd, dialog.sources);
+                        sync_options(hwnd, dialog);
                         select_preview(hwnd, dialog);
                     }
                     _ => return 0,
@@ -271,10 +278,17 @@ fn initialize(hwnd: HWND, dialog: &Dialog<'_>) -> windows::core::Result<()> {
         if dialog.checks.live_transcription {
             SendMessageW(live, BM_SETCHECK, Some(WPARAM(BST_CHECKED.0 as usize)), None);
         }
-        control(w!("BUTTON"), w!("S&tart"), IDOK.0, WS_TABSTOP, [284, 235, 52, 16])?;
-        control(w!("BUTTON"), w!("Cancel"), IDCANCEL.0, WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32), [344, 235, 52, 16])?;
+        // Also every choice: unchecked runs no final Whisper pass and writes no
+        // transcript.json; audio is still saved and live captions are never saved.
+        let save = control(w!("BUTTON"), w!("Sa&ve transcript after recording (local Whisper)"), SAVE_TRANSCRIPT,
+            WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), [8, 231, 284, 12])?;
+        if dialog.checks.save_transcript {
+            SendMessageW(save, BM_SETCHECK, Some(WPARAM(BST_CHECKED.0 as usize)), None);
+        }
+        control(w!("BUTTON"), w!("S&tart"), IDOK.0, WS_TABSTOP, [284, 248, 52, 16])?;
+        control(w!("BUTTON"), w!("Cancel"), IDCANCEL.0, WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32), [344, 248, 52, 16])?;
         SendMessageW(hwnd, DM_SETDEFID, Some(WPARAM(IDCANCEL.0 as usize)), None);
-        sync_options(hwnd, dialog.sources);
+        sync_options(hwnd, dialog);
         dialog.preview.replace(Some(preview::Preview::new(dialog.deadline)));
     }
     Ok(())
@@ -330,11 +344,13 @@ mod tests {
         unsafe extern "system" fn choose(hwnd: HWND, opt_out: LPARAM) -> windows::core::BOOL {
             unsafe {
                 let Ok(list) = GetDlgItem(Some(hwnd), SOURCE) else { return true.into() };
-                if opt_out.0 != 0
-                    && let Ok(check) = GetDlgItem(Some(hwnd), LIVE)
-                    && IsWindowEnabled(check).as_bool()
-                {
-                    SendMessageW(check, BM_CLICK, None, None);
+                for id in [LIVE, SAVE_TRANSCRIPT] {
+                    if opt_out.0 != 0
+                        && let Ok(check) = GetDlgItem(Some(hwnd), id)
+                        && IsWindowEnabled(check).as_bool()
+                    {
+                        SendMessageW(check, BM_CLICK, None, None);
+                    }
                 }
                 if let Ok(quality) = GetDlgItem(Some(hwnd), QUALITY) {
                     let enabled = IsWindowEnabled(quality).as_bool();
@@ -353,7 +369,13 @@ mod tests {
                     }
                     // The native tab order includes quality for video and skips it for audio-only.
                     let next = GetDlgItem(Some(hwnd), if enabled { QUALITY } else { LIVE }).ok();
-                    let tab_ok = next.is_some() && GetNextDlgTabItem(hwnd, Some(list), false).ok() == next;
+                    // Save transcript follows Live, then Start and Cancel.
+                    let after = |id: i32| GetDlgItem(Some(hwnd), id).ok()
+                        .and_then(|item| GetNextDlgTabItem(hwnd, Some(item), false).ok());
+                    let tab_ok = next.is_some() && GetNextDlgTabItem(hwnd, Some(list), false).ok() == next
+                        && after(LIVE) == GetDlgItem(Some(hwnd), SAVE_TRANSCRIPT).ok()
+                        && after(SAVE_TRANSCRIPT) == GetDlgItem(Some(hwnd), IDOK.0).ok()
+                        && after(IDOK.0) == GetDlgItem(Some(hwnd), IDCANCEL.0).ok();
                     QUALITY_UI.set(Some((enabled, initial, labels_ok, tab_ok)));
                 }
                 if let Ok(pane) = GetDlgItem(Some(hwnd), PREVIEW) {
@@ -427,6 +449,13 @@ mod tests {
                 _ => "No preview for audio-only recording",
             });
             assert_eq!(selected.live_transcription, !opt_out, "source {index}");
+            assert_eq!(selected.save_transcript, !opt_out, "source {index}");
+            // First-run defaults: every applicable option but the camera is checked.
+            assert_eq!(selected.video.map(|video| (video.audio, video.camera)), match index {
+                0 => Some((AudioSettings { microphone: true, application: false, system: true }, false)),
+                1 => Some((AudioSettings { microphone: true, application: true, system: false }, false)),
+                _ => None,
+            }, "source {index}");
         }
     }
 
@@ -443,8 +472,8 @@ mod tests {
     }
 }
 
-fn sync_options(hwnd: HWND, sources: &[Source]) {
-    let selected = selection(hwnd, sources).map(|(_, source)| source);
+fn sync_options(hwnd: HWND, dialog: &Dialog<'_>) {
+    let selected = selection(hwnd, dialog.sources).map(|(_, source)| source);
     let kind = selected.map(|source| &source.kind);
     let video = matches!(kind, Some(SourceKind::Monitor { .. } | SourceKind::Window { .. }));
     // The existing plan ignores configurable settings for fixed audio-only modes.
@@ -461,13 +490,41 @@ fn sync_options(hwnd: HWND, sources: &[Source]) {
         // SAFETY: only acts on existing child controls of this dialog.
         unsafe {
             if let Ok(item) = GetDlgItem(Some(hwnd), id) {
-                // A fixed audio-only checkmark must not opt in to a later video recording.
-                if matches!(id, MIC | APP_AUDIO | SYSTEM_AUDIO | CAMERA) && (!enabled || !IsWindowEnabled(item).as_bool()) {
-                    let check = if fixed_on { BST_CHECKED } else { BST_UNCHECKED };
-                    SendMessageW(item, BM_SETCHECK, Some(WPARAM(check.0 as usize)), None);
+                if let Some(remembered) = remembered_check(id) {
+                    let was_enabled = IsWindowEnabled(item).as_bool();
+                    let mut checks = dialog.remembered.get();
+                    let check = if enabled && !was_enabled {
+                        // Back to the user's own check (or the default), never a fixed
+                        // audio-only checkmark: that must not opt in to a video recording.
+                        Some(*remembered(&mut checks))
+                    } else if !enabled {
+                        if was_enabled {
+                            *remembered(&mut checks) =
+                                SendMessageW(item, BM_GETCHECK, None, None).0 == BST_CHECKED.0 as isize;
+                            dialog.remembered.set(checks);
+                        }
+                        Some(fixed_on)
+                    } else {
+                        None
+                    };
+                    if let Some(check) = check {
+                        let state = if check { BST_CHECKED } else { BST_UNCHECKED };
+                        SendMessageW(item, BM_SETCHECK, Some(WPARAM(state.0 as usize)), None);
+                    }
                 }
                 let _ = EnableWindow(item, enabled);
             }
         }
+    }
+}
+
+/// The remembered check of a video-only option; `None` for other controls.
+fn remembered_check(id: i32) -> Option<fn(&mut SetupChecks) -> &mut bool> {
+    match id {
+        MIC => Some(|checks| &mut checks.microphone),
+        APP_AUDIO => Some(|checks| &mut checks.application),
+        SYSTEM_AUDIO => Some(|checks| &mut checks.system),
+        CAMERA => Some(|checks| &mut checks.camera),
+        _ => None,
     }
 }

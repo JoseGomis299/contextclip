@@ -584,7 +584,7 @@ impl App {
         };
         let prompt = recording_prompt(&job.request, Some(&source.label()), source.is_audio_only());
         match confirm_recording_request(&prompt, remaining) {
-            Answer::Yes => Ok(ConfirmedStart { source: audio_source, setup: None, live_transcription: false }),
+            Answer::Yes => Ok(ConfirmedStart::from_confirmation(audio_source)),
             Answer::No => Err(Decision::Declined),
             Answer::TimedOut => Err(Decision::TimedOut),
         }

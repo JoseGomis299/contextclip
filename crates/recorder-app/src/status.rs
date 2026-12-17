@@ -64,6 +64,7 @@ pub fn stage_status(stage: &ProcessingStage) -> (StatusState, &'static str) {
         ProcessingStage::Completed { has_segments: true } => (Done, "transcript_ready"),
         ProcessingStage::Completed { has_segments: false } => (Done, "no_transcript_text"),
         ProcessingStage::SkippedNoAudio => (Done, "no_audio"),
+        ProcessingStage::TranscriptOff => (Done, "transcript_off"),
         ProcessingStage::Unavailable(_) => (Failed, "whisper_unavailable"),
         ProcessingStage::Failed(_) => (Failed, "transcription_failed"),
     }

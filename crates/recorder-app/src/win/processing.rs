@@ -75,6 +75,7 @@ fn terminal_label(stage: &ProcessingStage) -> Option<&'static str> {
         ProcessingStage::Completed { has_segments: true } => Some("Recording saved — transcript ready"),
         ProcessingStage::Completed { has_segments: false } => Some("Recording saved — no transcript text found"),
         ProcessingStage::SkippedNoAudio => Some("Recording saved — no audio to transcribe"),
+        ProcessingStage::TranscriptOff => Some("Recording saved — transcript off"),
         ProcessingStage::Unavailable(_) => Some("Recording saved — Whisper unavailable"),
         ProcessingStage::Failed(_) => Some("Recording saved — transcription failed"),
         _ => None,
@@ -166,6 +167,18 @@ mod tests {
         );
         assert_eq!(overlay.label(None).as_deref(), Some("Processing recording — transcribing with Whisper"));
         assert_eq!(ProcessingOverlay::default().label(Some("Live: hola")).as_deref(), Some("Live: hola"));
+    }
+
+    #[test]
+    fn transcript_off_is_a_terminal_outcome_not_pending_work() {
+        let now = Instant::now();
+        let id = "00000000000000000000000000000003".parse().unwrap();
+        let mut overlay = ProcessingOverlay::default();
+        overlay.update(ProcessingUpdate { id, stage: ProcessingStage::Finalized }, now);
+        overlay.update(ProcessingUpdate { id, stage: ProcessingStage::TranscriptOff }, now);
+        assert!(overlay.pending.is_empty());
+        assert_eq!(overlay.result, Some((now + RESULT_DISPLAY, "Recording saved — transcript off")));
+        assert_eq!(overlay.label(None).as_deref(), Some("Recording saved — transcript off"));
     }
 
     #[test]

@@ -58,6 +58,8 @@ pub struct SetupAnswer {
     /// `None` for an audio-only choice.
     pub video: Option<SetupOptions>,
     pub live_transcription: bool,
+    /// Run the final Whisper pass and save `transcript.json` (every choice).
+    pub save_transcript: bool,
 }
 
 /// The capture setup's checkboxes when it opens.
@@ -68,16 +70,19 @@ pub struct SetupChecks {
     pub system: bool,
     pub camera: bool,
     pub live_transcription: bool,
+    pub save_transcript: bool,
 }
 
+/// First-run defaults (no saved choice): everything but the camera is checked.
 impl Default for SetupChecks {
     fn default() -> Self {
         Self {
-            microphone: false,
-            application: false,
-            system: false,
+            microphone: true,
+            application: true,
+            system: true,
             camera: false,
             live_transcription: true,
+            save_transcript: true,
         }
     }
 }
@@ -141,6 +146,13 @@ pub struct SavedSetup {
     pub system: bool,
     pub camera: bool,
     pub live_transcription: bool,
+    /// Absent in files saved before this option existed; those keep saving.
+    #[serde(default = "saves_transcript")]
+    pub save_transcript: bool,
+}
+
+fn saves_transcript() -> bool {
+    true
 }
 
 impl SavedSetup {
@@ -172,6 +184,7 @@ impl SavedSetup {
             system,
             camera,
             live_transcription: answer.live_transcription,
+            save_transcript: answer.save_transcript,
         }
     }
 
@@ -182,6 +195,7 @@ impl SavedSetup {
             system: self.system,
             camera: self.camera,
             live_transcription: self.live_transcription,
+            save_transcript: self.save_transcript,
         }
     }
 
@@ -265,6 +279,14 @@ pub struct ConfirmedStart {
     pub source: Option<Source>,
     pub setup: Option<SetupOptions>,
     pub live_transcription: bool,
+    pub save_transcript: bool,
+}
+
+impl ConfirmedStart {
+    /// A start accepted in the plain confirmation dialog (no capture setup).
+    pub fn from_confirmation(source: Option<Source>) -> Self {
+        Self { source, setup: None, live_transcription: false, save_transcript: true }
+    }
 }
 
 pub fn time_left(deadline: Instant, now: Instant, phase: Phase) -> Result<Duration, Decision> {
@@ -327,7 +349,12 @@ pub fn run_setup(
     if let Err(error) = store.save(&saved) {
         log(format!("Capture setup choice not saved: {error}"));
     }
-    Ok(ConfirmedStart { source: Some(source), setup, live_transcription: answer.live_transcription })
+    Ok(ConfirmedStart {
+        source: Some(source),
+        setup,
+        live_transcription: answer.live_transcription,
+        save_transcript: answer.save_transcript,
+    })
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -365,10 +392,15 @@ pub fn start_confirmed<B: RecorderBackend>(
         warn(format!("Recording requested by an AI assistant did not start: {error}"));
         return Decision::Failed(error.to_string());
     }
+    controller.backend_mut().set_transcript_once(confirmed.save_transcript);
     if let Some(options) = confirmed.setup {
         controller.backend_mut().set_audio_settings(options.audio);
     }
     let result = controller.start_remote(description, |_| true);
+    if result.is_err() {
+        // A refusal before the backend started must not carry the opt-out over.
+        controller.backend_mut().set_transcript_once(true);
+    }
     if let Some(options) = confirmed.setup {
         // The backend takes its audio plan at start; later sessions use the configured defaults.
         controller.backend_mut().set_audio_settings(configured_audio);

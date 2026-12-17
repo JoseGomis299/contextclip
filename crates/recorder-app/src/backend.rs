@@ -54,6 +54,10 @@ pub trait RecorderBackend {
     fn select_source_for_setup(&mut self, source: Source, _live_transcription: bool) -> Result<(), BackendError> {
         self.select_source(source)
     }
+    /// Whether the next start saves a final transcript (`transcript.json`).
+    /// One-shot like the setup's live preview: a start consumes it and any
+    /// source selection resets it to `true`.
+    fn set_transcript_once(&mut self, _save: bool) {}
     fn selected_source(&self) -> Option<&Source> {
         None
     }
@@ -116,6 +120,9 @@ impl<B: RecorderBackend + ?Sized> RecorderBackend for Box<B> {
     }
     fn select_source_for_setup(&mut self, source: Source, live_transcription: bool) -> Result<(), BackendError> {
         (**self).select_source_for_setup(source, live_transcription)
+    }
+    fn set_transcript_once(&mut self, save: bool) {
+        (**self).set_transcript_once(save)
     }
     fn selected_source(&self) -> Option<&Source> {
         (**self).selected_source()
