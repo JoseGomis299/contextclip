@@ -245,6 +245,54 @@ fn search_finds_review_summaries_key_moments_transcripts_and_titles() {
 }
 
 #[test]
+fn search_limits_preserve_the_prefix_across_sources_and_recordings() {
+    let root = TempRoot::new();
+    let library = Library::open(root.path()).unwrap();
+    let older = finalized(&library, "match older");
+    let newer = finalized(&library, "match newer");
+    for (summary, notes) in [
+        ("match first review", ["match first note", "match second note"]),
+        ("match second review", ["unrelated note", "match third note"]),
+    ] {
+        library.append_review(newer, NewReview {
+            summary: summary.into(),
+            key_moments: notes.into_iter().zip([900, 600])
+                .map(|(note, at_ms)| KeyMoment { at_ms, note: note.into() })
+                .collect(),
+            reviewer: "pi".into(),
+        }).unwrap();
+    }
+    library.write_transcript(newer, &Transcript {
+        language: None,
+        segments: [(800, "match first spoken"), (200, "match second spoken")]
+            .into_iter()
+            .map(|(start_ms, text)| TranscriptSegment {
+                start_ms, end_ms: start_ms + 100, source: AudioSource::Microphone, text: text.into(),
+            })
+            .collect(),
+    }).unwrap();
+
+    let expected = [
+        (newer, HitKind::Title, None, None, "match newer"),
+        (newer, HitKind::ReviewSummary, None, Some(1), "match first review"),
+        (newer, HitKind::KeyMoment, Some(900), Some(1), "match first note"),
+        (newer, HitKind::KeyMoment, Some(600), Some(1), "match second note"),
+        (newer, HitKind::ReviewSummary, None, Some(2), "match second review"),
+        (newer, HitKind::KeyMoment, Some(600), Some(2), "match third note"),
+        (newer, HitKind::Transcript, Some(800), None, "match first spoken"),
+        (newer, HitKind::Transcript, Some(200), None, "match second spoken"),
+        (older, HitKind::Title, None, None, "match older"),
+    ];
+    for limit in 0..=expected.len() + 1 {
+        let hits = library.search("MATCH", limit).unwrap();
+        let actual: Vec<_> = hits.iter().map(|h| {
+            (h.recording_id, h.kind, h.media_time_ms, h.review_number, h.text.as_str())
+        }).collect();
+        assert_eq!(actual, expected[..limit.min(expected.len())], "limit {limit}");
+    }
+}
+
+#[test]
 fn transcript_round_trips_and_is_absent_until_written() {
     let root = TempRoot::new();
     let library = Library::open(root.path()).unwrap();

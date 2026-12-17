@@ -326,6 +326,9 @@ fn search_gives_snippets_for_titles_and_reviews_but_not_transcripts() {
     assert_eq!(hits[2]["recording_id"], id.to_string());
     assert!(hits[2].get("snippet").is_none(), "{}", hits[2]);
     assert!(!found.to_string().contains("BANANA"), "transcript text leaked: {found}");
+    let limited = call(root.path(), &app, "search_recordings", json!({"query": "coupon", "limit": 2}));
+    assert_eq!(limited["isError"], false);
+    assert_eq!(limited["structuredContent"]["hits"], json!(hits[..2]));
 
     let titled = call(root.path(), &app, "search_recordings", json!({"query": "walkthrough", "limit": 5}));
     assert_eq!(titled["structuredContent"]["hits"][0]["field"], "title");
@@ -406,6 +409,55 @@ fn approved_transcript_returns_only_segments_overlapping_the_range() {
 }
 
 #[test]
+fn approved_transcript_skips_invalid_intervals_without_changing_the_archive() {
+    let root = TempRoot::new();
+    let library = Library::open(root.path()).unwrap();
+    let id = finalized(&library, "Range controls", 5);
+    let transcript = Transcript {
+        language: None,
+        segments: vec![
+            segment(500, 1_000, "ends at lower boundary"),
+            segment(900, 1_500, "overlaps lower boundary"),
+            segment(1_000, 1_000, "zero length at lower boundary"),
+            segment(1_800, 1_600, "reversed inside range"),
+            segment(2_000, 2_000, "zero length inside range"),
+            segment(2_800, 3_100, "overlaps upper boundary"),
+            segment(3_000, 4_000, "starts at explicit upper boundary"),
+            segment(5_000, 5_200, "starts at recording duration"),
+        ],
+    };
+    library.write_transcript(id, &transcript).unwrap();
+    let app = FakeApp::answering(Ok(true));
+
+    for (to, indexes) in [(Some(3_000), &[1, 5][..]), (None, &[1, 5, 6][..])] {
+        let result = call(root.path(), &app, "get_transcript", json!({
+            "id": id.to_string(), "from_ms": 1_000, "to_ms": to,
+        }));
+        let segments: Vec<_> = indexes.iter().map(|&i| &transcript.segments[i]).collect();
+        let body = json!({
+            "recording_id": id.to_string(), "language": null, "from_ms": 1_000, "to_ms": to,
+            "segments": segments, "truncated": false, "next_from_ms": null,
+        });
+        assert_eq!(result, json!({
+            "resultType": "complete", "content": [{"type": "text", "text": body.to_string()}],
+            "isError": false,
+        }));
+    }
+    let approvals: Vec<_> = ["from 00:01.000 to 00:03.000", "from 00:01.000 to the end"]
+        .into_iter()
+        .map(|range| ControlRequest::AuthorizeShare {
+            client: "pi".into(),
+            recording_id: id.to_string(),
+            recording_title: "Range controls".into(),
+            content: recorder_mcp::ShareContent::Transcript,
+            detail: format!("transcript of \"Range controls\" {range}"),
+        })
+        .collect();
+    assert_eq!(*app.requests.borrow(), approvals);
+    assert_eq!(library.transcript(id).unwrap(), Some(transcript));
+}
+
+#[test]
 fn transcript_pages_return_every_overlapping_segment_exactly_once() {
     let root = TempRoot::new();
     let (library, id) = demo_library(root.path());
@@ -417,7 +469,11 @@ fn transcript_pages_return_every_overlapping_segment_exactly_once() {
     segments.push(TranscriptSegment { source: AudioSource::Application, ..segment(4_000, 9_000, &words(100, 700)) });
     segments.push(segment(26_000, 29_000, &words(200, 6_000)));
     segments.push(segment(27_000, 28_000, "after the long one"));
-    library.write_transcript(id, &Transcript { language: None, segments: segments.clone() }).unwrap();
+    let stored = segments.iter().cloned().chain([
+        segment(3_000, 2_900, "reversed at the first page start"),
+        segment(6_000, 6_000, "zero length at the next page start"),
+    ]).collect();
+    library.write_transcript(id, &Transcript { language: None, segments: stored }).unwrap();
     let app = FakeApp::answering(Ok(true));
     // Cursors live in the server process, as with one stdio session.
     let mut server = Server::new(root.path(), &app);
@@ -431,12 +487,13 @@ fn transcript_pages_return_every_overlapping_segment_exactly_once() {
     let (from, to) = (3_000u64, 28_000u64);
     let mut expected: Vec<&TranscriptSegment> = segments
         .iter()
-        .filter(|s| s.start_ms < to && (s.end_ms > from || s.start_ms >= from))
+        .filter(|s| s.start_ms < to && s.end_ms > from)
         .collect();
     expected.sort_by_key(|s| s.start_ms);
     let mut seen = Vec::new();
     let mut cursor = from;
-    for _ in 0..40 {
+    let next_pages = [Some(6_000), Some(14_000), Some(22_000), Some(26_000), Some(27_000), None];
+    for next_expected in next_pages {
         let page = call(root.path(), &app, "get_transcript", json!({"id": id.to_string(), "from_ms": cursor, "to_ms": to}));
         let body: Value = serde_json::from_str(&text_of(&page)).unwrap();
         assert!(text_of(&page).len() <= 17 * 1024, "page too large");
@@ -444,7 +501,8 @@ fn transcript_pages_return_every_overlapping_segment_exactly_once() {
             let words = s["text"].as_str().unwrap().split(' ').take(2).collect::<Vec<_>>().join(" ");
             seen.push((s["start_ms"].as_u64().unwrap(), s["source"].as_str().unwrap().to_string(), words));
         }
-        match body["next_from_ms"].as_u64() {
+        assert_eq!(body["next_from_ms"], json!(next_expected), "page from {cursor}");
+        match next_expected {
             Some(next) => {
                 assert!((from..to).contains(&next), "cursor {next} left the range");
                 cursor = next;
@@ -458,6 +516,7 @@ fn transcript_pages_return_every_overlapping_segment_exactly_once() {
         .map(|s| (s.start_ms, source(s), s.text.split(' ').take(2).collect::<Vec<_>>().join(" ")))
         .collect();
     assert_eq!(seen, wanted);
+    assert_eq!(app.requests.borrow().len(), next_pages.len());
 }
 
 #[test]

@@ -246,26 +246,32 @@ impl Library {
                 review_number,
                 text: text.to_string(),
             };
-            if matches(&recording.title) {
-                hits.push(hit(HitKind::Title, None, None, &recording.title));
+            // Stop at the limit, without reading further reviews or transcripts.
+            let mut push = |found: SearchHit| {
+                hits.push(found);
+                hits.len() >= limit
+            };
+            if matches(&recording.title) && push(hit(HitKind::Title, None, None, &recording.title)) {
+                break;
             }
-            let review_files = numbered(&self.package(recording.id).reviews(), "json")?;
-            let reviews = review_files.iter().filter_map(|(_, path)| read_json::<Review>(path).ok());
-            for review in &reviews.collect::<Vec<_>>() {
-                if matches(&review.summary) {
-                    hits.push(hit(HitKind::ReviewSummary, None, Some(review.number), &review.summary));
+            for (_, path) in numbered(&self.package(recording.id).reviews(), "json")? {
+                let Ok(review) = read_json::<Review>(&path) else { continue };
+                if matches(&review.summary)
+                    && push(hit(HitKind::ReviewSummary, None, Some(review.number), &review.summary))
+                {
+                    return Ok(hits);
                 }
                 for moment in review.key_moments.iter().filter(|m| matches(&m.note)) {
-                    hits.push(hit(HitKind::KeyMoment, Some(moment.at_ms), Some(review.number), &moment.note));
+                    if push(hit(HitKind::KeyMoment, Some(moment.at_ms), Some(review.number), &moment.note)) {
+                        return Ok(hits);
+                    }
                 }
             }
             let transcript = self.transcript(recording.id).ok().flatten().unwrap_or_default();
             for segment in transcript.segments.iter().filter(|s| matches(&s.text)) {
-                hits.push(hit(HitKind::Transcript, Some(segment.start_ms), None, &segment.text));
-            }
-            if hits.len() >= limit {
-                hits.truncate(limit);
-                break;
+                if push(hit(HitKind::Transcript, Some(segment.start_ms), None, &segment.text)) {
+                    return Ok(hits);
+                }
             }
         }
         Ok(hits)

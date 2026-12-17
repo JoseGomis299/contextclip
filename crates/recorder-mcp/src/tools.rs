@@ -375,7 +375,8 @@ fn get_transcript<C: AppControl>(cx: &Context<C>, args: &Value) -> Outcome {
     // Cap default end at duration_ms when known so Whisper tail segments starting
     // at/after duration_ms never emit an uncallable next_from_ms.
     let end = to.or(details.metadata.duration_ms).unwrap_or(u64::MAX);
-    let overlaps = |s: &TranscriptSegment, at: u64| s.start_ms < end && (s.end_ms > at || s.start_ms >= at);
+    // Half-open overlap with [at, end); empty or reversed stored intervals never overlap.
+    let overlaps = |s: &TranscriptSegment, at: u64| s.start_ms < s.end_ms && s.start_ms < end && s.end_ms > at;
     let skip = cx
         .pages
         .borrow()
