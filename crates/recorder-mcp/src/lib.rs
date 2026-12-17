@@ -1,0 +1,170 @@
+//! MCP stdio server for the Video Prompting recording library.
+//!
+//! One JSON-RPC message per line on stdin/stdout; logs go to stderr only.
+//! Dual-era: answers the legacy `initialize` handshake (2025-11-25 and
+//! earlier) and modern per-request `_meta` versions with `server/discover`
+//! (2026-07-28). Metadata is served directly; any recording content needs a
+//! per-call approval from the desktop app through [`AppControl`].
+
+mod control;
+mod frames;
+mod tools;
+
+pub use control::{AppControl, ControlRequest, PIPE_NAME, PipeControl, ShareContent};
+pub use frames::{MAX_FRAME_WIDTH, MAX_FRAMES, extract_frames, plan_frames};
+
+use serde_json::{Value, json};
+use std::io::{self, BufRead, Write};
+use std::path::PathBuf;
+
+pub const SERVER_NAME: &str = "video-prompting";
+/// Modern revisions: version carried on every request in `_meta`.
+pub const MODERN_VERSIONS: &[&str] = &["2026-07-28"];
+/// Legacy revisions negotiated by `initialize`, newest first.
+pub const LEGACY_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+
+const VERSION_META: &str = "io.modelcontextprotocol/protocolVersion";
+const CLIENT_INFO_META: &str = "io.modelcontextprotocol/clientInfo";
+const INSTRUCTIONS: &str = "Local screen recordings made with the Video Prompting app. \
+Metadata and search are free; transcripts, screenshots, frames and the video file are shared \
+only after the user approves each call in the app. After reviewing a recording, call \
+save_review once with a short summary and key moments.";
+
+/// A JSON-RPC protocol error (as opposed to a tool result with `isError`).
+#[derive(Debug)]
+pub(crate) struct RpcError {
+    code: i64,
+    message: String,
+    data: Option<Value>,
+}
+
+impl RpcError {
+    pub(crate) fn new(code: i64, message: impl Into<String>) -> Self {
+        Self { code, message: message.into(), data: None }
+    }
+}
+
+pub struct Server<C> {
+    library_root: PathBuf,
+    control: C,
+    /// `clientInfo.name` from the legacy handshake; reviewer of saved reviews.
+    client_name: Option<String>,
+}
+
+impl<C: AppControl> Server<C> {
+    pub fn new(library_root: impl Into<PathBuf>, control: C) -> Self {
+        Self { library_root: library_root.into(), control, client_name: None }
+    }
+
+    /// Serves requests until `input` reaches end of file.
+    pub fn serve(&mut self, input: impl BufRead, mut output: impl Write) -> io::Result<()> {
+        for line in input.lines() {
+            let line = line?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            if let Some(reply) = self.handle_message(&line) {
+                writeln!(output, "{reply}")?;
+                output.flush()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Handles one JSON-RPC message; notifications and responses get no reply.
+    pub fn handle_message(&mut self, line: &str) -> Option<String> {
+        let message: Value = match serde_json::from_str(line) {
+            Ok(message) => message,
+            Err(error) => {
+                return Some(reply(Value::Null, Err(RpcError::new(-32700, format!("Parse error: {error}")))));
+            }
+        };
+        let id = message.get("id").cloned();
+        let Some(method) = message.get("method").and_then(Value::as_str) else {
+            let is_response = message.get("result").is_some() || message.get("error").is_some();
+            return (!is_response).then(|| reply(id.unwrap_or(Value::Null), Err(RpcError::new(-32600, "Invalid Request"))));
+        };
+        let id = id?;
+        if id.is_null() {
+            return Some(reply(id, Err(RpcError::new(-32600, "Invalid Request: id must not be null"))));
+        }
+        let params = message.get("params").cloned().unwrap_or_else(|| json!({}));
+        Some(reply(id, self.dispatch(method, &params)))
+    }
+
+    fn dispatch(&mut self, method: &str, params: &Value) -> Result<Value, RpcError> {
+        let meta = params.get("_meta");
+        if method != "initialize"
+            && let Some(requested) = meta.and_then(|m| m.get(VERSION_META))
+            && !requested.as_str().is_some_and(|v| MODERN_VERSIONS.contains(&v) || LEGACY_VERSIONS.contains(&v))
+        {
+            return Err(RpcError {
+                code: -32022,
+                message: "Unsupported protocol version".into(),
+                data: Some(json!({"supported": supported_versions(), "requested": requested})),
+            });
+        }
+        let client = meta
+            .and_then(|m| m.get(CLIENT_INFO_META))
+            .and_then(|info| info.get("name"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| self.client_name.clone())
+            .unwrap_or_else(|| "unknown client".into());
+        match method {
+            "initialize" => Ok(self.initialize(params)),
+            "server/discover" => Ok(json!({
+                "resultType": "complete",
+                "supportedVersions": supported_versions(),
+                "capabilities": {"tools": {}},
+                "_meta": {"io.modelcontextprotocol/serverInfo": server_info()},
+                "instructions": INSTRUCTIONS,
+            })),
+            "ping" => Ok(json!({"resultType": "complete"})),
+            "tools/list" => Ok(json!({"resultType": "complete", "tools": tools::definitions()})),
+            "tools/call" => {
+                let context = tools::Context { root: &self.library_root, control: &self.control, client: &client };
+                tools::call(&context, params)
+            }
+            _ => Err(RpcError::new(-32601, format!("Method not found: {method}"))),
+        }
+    }
+
+    fn initialize(&mut self, params: &Value) -> Value {
+        if let Some(name) = params.pointer("/clientInfo/name").and_then(Value::as_str) {
+            self.client_name = Some(name.to_owned());
+        }
+        let requested = params.get("protocolVersion").and_then(Value::as_str);
+        let version = requested
+            .filter(|v| LEGACY_VERSIONS.contains(v))
+            .unwrap_or(LEGACY_VERSIONS[0]);
+        json!({
+            "protocolVersion": version,
+            "capabilities": {"tools": {}},
+            "serverInfo": server_info(),
+            "instructions": INSTRUCTIONS,
+        })
+    }
+}
+
+fn server_info() -> Value {
+    json!({"name": SERVER_NAME, "title": "Video Prompting", "version": env!("CARGO_PKG_VERSION")})
+}
+
+fn supported_versions() -> Vec<&'static str> {
+    MODERN_VERSIONS.iter().chain(LEGACY_VERSIONS).copied().collect()
+}
+
+fn reply(id: Value, outcome: Result<Value, RpcError>) -> String {
+    match outcome {
+        Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+        Err(error) => {
+            let mut body = json!({"code": error.code, "message": error.message});
+            if let Some(data) = error.data {
+                body["data"] = data;
+            }
+            json!({"jsonrpc": "2.0", "id": id, "error": body})
+        }
+    }
+    .to_string()
+}
