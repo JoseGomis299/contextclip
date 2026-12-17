@@ -56,7 +56,26 @@ Default shortcuts (configurable in `%APPDATA%\video-prompting\config.toml`):
 
 - **Floating dockable toolbar:** appears while recording, docked centered at the top edge by default; drag the handle to move freely or dock to top, bottom, left, or right (flips horizontal/vertical automatically). Never steals focus (`WS_EX_NOACTIVATE`) and is hidden from capture (`WDA_EXCLUDEFROMCAPTURE`).
 - **Audio policy:** microphone on by default (`narration.wav` + MP4 track); window targets record only that process tree's application audio (never silently falling back to the global mix); monitor targets keep system audio muted unless enabled under `[audio]` in `config.toml`.
-- **Storage & Whisper:** recordings live in `VIDEO_PROMPTING_LIBRARY` (default `%USERPROFILE%\Videos\VideoPrompting`), including optional `events.json` (structured clicks & keystrokes recorded only while the input overlay is on). Set `VIDEO_PROMPTING_WHISPER_CLI` and `VIDEO_PROMPTING_WHISPER_MODEL` — or place `whisper-cli.exe` and a `ggml-*.bin` model inside `%LOCALAPPDATA%\video-prompting\whisper\` — to enable automatic background transcription after finalization; missing Whisper never blocks finalizing a recording.
+- **Storage & Whisper:** recordings live in `VIDEO_PROMPTING_LIBRARY` (default `%USERPROFILE%\Videos\VideoPrompting`), including optional `events.json` (structured clicks & keystrokes recorded only while the input overlay is on). Missing Whisper never blocks finalizing a recording; see [Whisper Setup](#whisper-setup-local-transcription) below to install it with zero environment variables, or override paths with `VIDEO_PROMPTING_WHISPER_CLI`, `VIDEO_PROMPTING_WHISPER_MODEL`, and `VIDEO_PROMPTING_WHISPER_VAD_MODEL`.
+
+## Whisper Setup (Local Transcription)
+
+Run the Windows installer script to set up `whisper-cli.exe`, `whisper-server.exe`, required DLLs, the multilingual `ggml-tiny-q5_1.bin` model (~32 MB), and the Silero VAD model `ggml-silero-v6.2.0.bin` (~0.9 MB) inside `%LOCALAPPDATA%\video-prompting\whisper\` for automatic discovery with no environment variables:
+
+```powershell
+# Auto-selects CUDA if an NVIDIA GPU is detected, otherwise CPU
+powershell -ExecutionPolicy Bypass -File scripts/install-whisper.ps1
+```
+
+Options:
+
+- `-Backend auto|cpu|cuda` (default `auto`): `cpu` downloads ~8 MB (`whisper-bin-x64.zip`); `cuda` downloads ~671 MB (`whisper-cublas-12.4.0-bin-x64.zip`, self-contained CUDA 12.4 DLLs requiring only an NVIDIA GPU driver).
+- `-NoVad`: skip installing the Silero VAD model (`ggml-silero-v6.2.0.bin`).
+- `-Destination <path>`: install to a custom folder instead of `%LOCALAPPDATA%\video-prompting\whisper\`.
+- `-Force`: re-download and overwrite existing verified files.
+- `-SourceDir <path>`: install offline from a local directory containing the archives and model files.
+
+Every archive and model is verified against its pinned `whisper.cpp` `v1.9.2` SHA-256 hash before extraction or placement, and the script runs `whisper-cli.exe --help` and `whisper-server.exe --help` to confirm the installed binaries load cleanly.
 
 ## MCP & AI Skill Integration (Gentle Shell / Pi)
 
