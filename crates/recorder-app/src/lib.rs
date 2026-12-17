@@ -5,6 +5,7 @@
 
 pub mod audio_mix;
 pub mod backend;
+pub mod camera;
 pub mod canvas;
 pub mod config;
 pub mod control;

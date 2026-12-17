@@ -23,6 +23,7 @@ pub struct ShellState {
     pub frozen: bool,
     pub trail: bool,
     pub input_overlay: bool,
+    pub camera: bool,
     pub audio_only: bool,
 }
 
@@ -34,6 +35,7 @@ pub enum Request {
     ToggleFreeze,
     ToggleTrail,
     ToggleInputOverlay,
+    ToggleCamera,
 }
 
 /// What happened, for the shell to show.
@@ -53,6 +55,8 @@ pub enum Outcome {
     TrailOff,
     InputOverlayOn,
     InputOverlayOff,
+    CameraOn,
+    CameraOff,
 }
 
 #[derive(Debug)]
@@ -90,6 +94,7 @@ pub struct Controller<B> {
     backend: B,
     screen: Size,
     state: ShellState,
+    camera: Option<RgbaLayer>,
     marks: Option<RgbaLayer>,
     trail: Option<RgbaLayer>,
     input_hud: Option<RgbaLayer>,
@@ -98,8 +103,15 @@ pub struct Controller<B> {
 impl<B: RecorderBackend> Controller<B> {
     /// `screen` sizes the blank frame used when the backend has none.
     pub fn new(backend: B, screen: Size) -> Self {
-        let state = ShellState { phase: Phase::Idle, frozen: false, trail: false, input_overlay: true, audio_only: false };
-        Self { backend, screen, state, marks: None, trail: None, input_hud: None }
+        let state = ShellState {
+            phase: Phase::Idle,
+            frozen: false,
+            trail: false,
+            input_overlay: true,
+            camera: false,
+            audio_only: false,
+        };
+        Self { backend, screen, state, camera: None, marks: None, trail: None, input_hud: None }
     }
 
     pub fn state(&self) -> ShellState {
@@ -127,6 +139,7 @@ impl<B: RecorderBackend> Controller<B> {
                 if self.state.frozen {
                     self.unfreeze()?;
                 }
+                self.camera = None;
                 self.input_hud = None;
                 self.backend.stop()?;
                 self.state.phase = Phase::Idle;
@@ -151,6 +164,16 @@ impl<B: RecorderBackend> Controller<B> {
                 } else {
                     self.update_input_hud(None);
                     Ok(Outcome::InputOverlayOff)
+                }
+            }
+            Request::ToggleCamera if self.state.audio_only => Err(Refusal::AudioOnly),
+            Request::ToggleCamera => {
+                self.state.camera = !self.state.camera;
+                if self.state.camera {
+                    Ok(Outcome::CameraOn)
+                } else {
+                    self.update_camera(None);
+                    Ok(Outcome::CameraOff)
                 }
             }
             _ if phase == Phase::Idle => Err(Refusal::NotRecording),
@@ -199,6 +222,12 @@ impl<B: RecorderBackend> Controller<B> {
             return Err(Refusal::NotRecording);
         }
         Ok(self.backend.screenshot(capture)?)
+    }
+
+    /// Replaces the webcam Picture-in-Picture / fullscreen layer sent to the video.
+    pub fn update_camera(&mut self, camera: Option<RgbaLayer>) {
+        self.camera = camera;
+        self.push_overlay();
     }
 
     /// Replaces the canvas layer sent to the video.
@@ -267,7 +296,7 @@ impl<B: RecorderBackend> Controller<B> {
             return;
         }
         let mut combined: Option<RgbaLayer> = None;
-        for layer in [&self.trail, &self.input_hud, &self.marks].into_iter().flatten() {
+        for layer in [&self.camera, &self.trail, &self.input_hud, &self.marks].into_iter().flatten() {
             combined = Some(match combined {
                 Some(bottom) => blend_over(&bottom, layer),
                 None => layer.clone(),

@@ -161,7 +161,7 @@ fn toolbar_handles_tiny_work_areas_and_all_render_states() {
             for hovered in std::iter::once(None).chain(ToolbarItem::ALL.into_iter().map(Some)) {
                 let layer = render_toolbar(
                     orientation,
-                    ToolbarSnapshot { phase, frozen: true, trail: true, input_overlay: false, audio_only: false, hovered },
+                    ToolbarSnapshot { phase, frozen: true, trail: true, input_overlay: false, camera: false, audio_only: false, hovered },
                 );
                 assert_eq!(layer.size(), toolbar_size(orientation));
             }

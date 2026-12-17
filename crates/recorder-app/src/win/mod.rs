@@ -3,6 +3,7 @@
 //! Every decision is delegated to the pure modules; this file only turns
 //! window messages into their inputs and their outputs into pixels.
 
+mod camera;
 pub mod control;
 mod hooks;
 mod layered;
@@ -12,7 +13,7 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -24,12 +25,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     TRACKMOUSEEVENT, TrackMouseEvent, UnregisterHotKey, VK_CONTROL, VK_ESCAPE, VK_RETURN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW, GetCursorPos,
-    GetMessageW, GetSystemMetrics, IDC_ARROW, IDC_CROSS, KillTimer, LoadCursorW, MA_NOACTIVATE, MENU_ITEM_FLAGS,
-    MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, PostQuitMessage, RegisterClassW, SM_CXSCREEN,
-    SM_CYSCREEN, SetForegroundWindow, SetTimer, TPM_RETURNCMD, TrackPopupMenu, TranslateMessage, WM_APP,
-    WM_CAPTURECHANGED, WM_CONTEXTMENU, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
-    WM_MOUSEMOVE, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+    AppendMenuW, CS_DBLCLKS, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
+    GetCursorPos, GetMessageW, GetSystemMetrics, IDC_ARROW, IDC_CROSS, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS,
+    IDC_SIZENWSE, IDC_SIZEWE, KillTimer, LoadCursorW, MA_NOACTIVATE, MENU_ITEM_FLAGS, MF_CHECKED, MF_GRAYED,
+    MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, PostQuitMessage, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SetCursor,
+    SetForegroundWindow, SetTimer, TPM_RETURNCMD, TrackPopupMenu, TranslateMessage, WM_APP, WM_CAPTURECHANGED,
+    WM_CONTEXTMENU, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
+    WM_MOUSEMOVE, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{PCWSTR, Result, w};
 
@@ -37,6 +39,7 @@ use recorder_interaction::{FramePoint, FrozenCanvas, PreviewPoint, PreviewRect, 
 use recorder_library::{InputEventKind, MouseButtonKind};
 
 use crate::backend::{Frame, RecorderBackend};
+use crate::camera::{CameraFrame, CameraHit, CameraOverlayState, composite_camera_layer, render_camera_window};
 use crate::canvas::{Brush, CanvasKey, PALETTE_ORIGIN, PaletteItem, canvas_key, palette_hit, render_palette};
 use crate::config::{Action, Config};
 use crate::control::{Decision, OneAtATime, RecordingMode, recording_prompt};
@@ -48,6 +51,7 @@ use crate::picker::{PickerEvent, PickerSession, PickerStep};
 use crate::sources::{AudioOnlyMode, ScreenRect, Source};
 use crate::toolbar::{ToolbarItem, ToolbarSnapshot, ToolbarState, render_toolbar};
 use crate::pixels::{compose_canvas_window, compose_picker_window, premultiplied_bgra};
+use camera::{CameraCapture, CameraDevice, list_cameras};
 use control::{AppDecider, Answer, ControlPipe, RemoteStart};
 use hooks::{InputHooks, RawInput};
 use layered::{Kind, Overlay};
@@ -56,6 +60,7 @@ use tray::Tray;
 const SHELL_CLASS: PCWSTR = w!("VideoPromptingShell");
 pub(crate) const OVERLAY_CLASS: PCWSTR = w!("VideoPromptingOverlay");
 pub(crate) const TOOLBAR_CLASS: PCWSTR = w!("VideoPromptingToolbar");
+pub(crate) const CAMERA_CLASS: PCWSTR = w!("VideoPromptingCamera");
 pub(crate) const WM_TRAY: u32 = WM_APP + 1;
 /// A recording request from the control pipe is waiting (see `control`).
 pub(crate) const WM_REMOTE: u32 = WM_APP + 2;
@@ -64,9 +69,15 @@ const TRAIL_TIMER: usize = 1;
 const NOTICE_TIMER: usize = 2;
 /// Refreshes mouse-click ripples and pressed-key HUD while recording.
 const INPUT_TIMER: usize = 3;
+/// Refreshes the floating webcam window and video overlay (~30 fps).
+const CAMERA_TIMER: usize = 4;
+/// Temporary hotkey registered ONLY while the camera box is fullscreen so `Esc` always exits it.
+const CAMERA_ESC_HOTKEY: i32 = 100;
 const MK_LBUTTON: usize = 0x1;
 /// Menu ids of the source submenu entries start here.
 const SOURCE_MENU_BASE: usize = 100;
+/// Menu ids of the camera device submenu entries start here.
+const CAMERA_MENU_BASE: usize = 1000;
 
 pub(crate) fn instance() -> HINSTANCE {
     // SAFETY: querying the current module's handle has no preconditions.
@@ -112,6 +123,7 @@ fn request_for(action: Action) -> Option<Request> {
         Action::FreezeCanvas => Some(Request::ToggleFreeze),
         Action::CursorTrail => Some(Request::ToggleTrail),
         Action::InputOverlay => Some(Request::ToggleInputOverlay),
+        Action::Camera => Some(Request::ToggleCamera),
         Action::AudioOnly => None,
     }
 }
@@ -139,6 +151,16 @@ struct Toolbar {
     rect: ScreenRect,
 }
 
+struct CameraWindow {
+    overlay: Overlay,
+    capture: CameraCapture,
+    state: CameraOverlayState,
+    hovered: Option<CameraHit>,
+    last_frame: Option<Arc<CameraFrame>>,
+    last_seq: u64,
+    esc_hotkey_registered: bool,
+}
+
 struct Canvas {
     overlay: Overlay,
     canvas: FrozenCanvas<Vec<u8>>,
@@ -159,10 +181,17 @@ struct App {
     trail: Option<Trail>,
     input_hud: Option<InputHud>,
     toolbar: Option<Toolbar>,
+    camera: Option<CameraWindow>,
     canvas: Option<Canvas>,
     picker: Option<Picker>,
     /// The source submenu's entries, in menu order.
     sources: Vec<Source>,
+    /// The camera device submenu's entries, in menu order.
+    cameras: Vec<CameraDevice>,
+    /// Symbolic link of the selected webcam (`None` uses the first available camera).
+    selected_camera: Option<String>,
+    /// Last PiP camera rectangle remembered within this session.
+    last_camera_rect: Option<ScreenRect>,
     /// Previous source to restore after a one-shot remote audio-only recording stops.
     restore_source_after_stop: Option<Source>,
     /// Recording requests from the control pipe (MCP server).
@@ -186,6 +215,10 @@ pub fn run(backend: Box<dyn RecorderBackend>, control: Option<ControlPipe>) -> R
         class.hCursor = LoadCursorW(None, IDC_CROSS).unwrap_or_default();
         RegisterClassW(&class);
         class.lpszClassName = TOOLBAR_CLASS;
+        class.hCursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
+        RegisterClassW(&class);
+        class.lpszClassName = CAMERA_CLASS;
+        class.style = CS_DBLCLKS;
         class.hCursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
         RegisterClassW(&class);
         CreateWindowExW(WS_EX_TOOLWINDOW, SHELL_CLASS, w!("Video Prompting"), WS_POPUP, 0, 0, 0, 0, None, None, Some(instance()), None)?
@@ -246,9 +279,13 @@ pub fn run(backend: Box<dyn RecorderBackend>, control: Option<ControlPipe>) -> R
         trail: None,
         input_hud: None,
         toolbar: None,
+        camera: None,
         canvas: None,
         picker: None,
         sources: Vec::new(),
+        cameras: Vec::new(),
+        selected_camera: None,
+        last_camera_rect: None,
         restore_source_after_stop: None,
         remote,
     };
@@ -287,15 +324,20 @@ impl App {
         if hwnd == self.hwnd {
             match msg {
                 WM_HOTKEY => {
-                    let action = *Action::ALL.get(wparam.0.wrapping_sub(1))?;
-                    match request_for(action) {
-                        Some(req) => self.request(req),
-                        None => self.trigger_audio_only(),
+                    if wparam.0 == CAMERA_ESC_HOTKEY as usize {
+                        self.exit_camera_fullscreen();
+                    } else {
+                        let action = *Action::ALL.get(wparam.0.wrapping_sub(1))?;
+                        match request_for(action) {
+                            Some(req) => self.request(req),
+                            None => self.trigger_audio_only(),
+                        }
                     }
                 }
                 WM_TRAY if matches!(lparam.0 as u32 & 0xFFFF, WM_RBUTTONUP | WM_LBUTTONUP | WM_CONTEXTMENU) => self.menu(),
                 WM_TIMER if wparam.0 == TRAIL_TIMER => self.tick_trail(),
                 WM_TIMER if wparam.0 == INPUT_TIMER => self.tick_input_hud(),
+                WM_TIMER if wparam.0 == CAMERA_TIMER => self.tick_camera(),
                 WM_TIMER if wparam.0 == NOTICE_TIMER => {
                     self.poll_notices();
                     // Also catches a WM_REMOTE that arrived while a modal menu was open.
@@ -306,6 +348,8 @@ impl App {
             }
         } else if self.toolbar.as_ref().is_some_and(|toolbar| toolbar.overlay.hwnd() == hwnd) {
             return self.toolbar_input(hwnd, msg, wparam, lparam);
+        } else if self.camera.as_ref().is_some_and(|cam| cam.overlay.hwnd() == hwnd) {
+            return self.camera_input(hwnd, msg, wparam, lparam);
         } else if self.canvas.as_ref().is_some_and(|canvas| canvas.overlay.hwnd() == hwnd) {
             return self.canvas_input(hwnd, msg, wparam, lparam).then_some(LRESULT(0));
         } else if self.picker.as_ref().is_some_and(|picker| picker.overlay.hwnd() == hwnd) {
@@ -387,6 +431,7 @@ impl App {
         }
         self.sync_toolbar();
         self.sync_input_hud();
+        self.sync_camera();
         self.tray.update(self.controller.state().phase, &self.controller.tooltip());
         match result {
             Ok(_) => Decision::Approved,
@@ -442,6 +487,7 @@ impl App {
         }
         self.sync_toolbar();
         self.sync_input_hud();
+        self.sync_camera();
         self.tray.update(state.phase, &self.controller.tooltip());
         self.poll_notices();
     }
@@ -531,14 +577,21 @@ impl App {
             (4, label("Freeze canvas", Action::FreezeCanvas), active && !state.audio_only, state.frozen),
             (5, label("Cursor trail", Action::CursorTrail), !state.audio_only, state.trail),
             (6, label("Clicks & keys", Action::InputOverlay), !state.audio_only, state.input_overlay),
+            (8, label("Camera", Action::Camera), !state.audio_only, state.camera),
         ];
         let sources = self.source_menu(active);
+        let cameras = self.camera_menu();
         // SAFETY: the menu is created, shown modally and destroyed here; the
         // label buffers outlive `AppendMenuW`, which copies them.
         let chosen = unsafe {
             let Ok(menu) = CreatePopupMenu() else { return };
             if let Some(sources) = sources {
                 let _ = AppendMenuW(menu, MF_STRING | MF_POPUP, sources.0 as usize, w!("Source"));
+            }
+            if let Some(cameras) = cameras {
+                let _ = AppendMenuW(menu, MF_STRING | MF_POPUP, cameras.0 as usize, w!("Camera device"));
+            }
+            if sources.is_some() || cameras.is_some() {
                 let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
             }
             for (id, text, enabled, checked) in &items {
@@ -569,6 +622,8 @@ impl App {
             5 => self.request(Request::ToggleTrail),
             6 => self.request(Request::ToggleInputOverlay),
             7 => self.trigger_audio_only(),
+            8 => self.request(Request::ToggleCamera),
+            id if id >= CAMERA_MENU_BASE as i32 => self.choose_camera(id as usize - CAMERA_MENU_BASE),
             id if id >= SOURCE_MENU_BASE as i32 => self.choose_source(id as usize - SOURCE_MENU_BASE),
             9 => {
                 if active {
@@ -638,6 +693,321 @@ impl App {
         })
     }
 
+    fn monitor_bounds_for(&self, x: i32, y: i32) -> ScreenRect {
+        desktop::monitor_bounds_at(x, y).unwrap_or(ScreenRect {
+            x: 0,
+            y: 0,
+            width: self.screen.width(),
+            height: self.screen.height(),
+        })
+    }
+
+    fn camera_menu(&mut self) -> Option<windows::Win32::UI::WindowsAndMessaging::HMENU> {
+        self.cameras = list_cameras();
+        if self.cameras.is_empty() {
+            return None;
+        }
+        let selected = self
+            .selected_camera
+            .as_deref()
+            .or_else(|| self.cameras.first().map(|c| c.symbolic_link.as_str()));
+        // SAFETY: menu is owned by parent menu once appended and destroyed with it.
+        unsafe {
+            let menu = CreatePopupMenu().ok()?;
+            for (index, cam) in self.cameras.iter().enumerate() {
+                let mut flags: MENU_ITEM_FLAGS = MF_STRING;
+                if Some(cam.symbolic_link.as_str()) == selected {
+                    flags |= MF_CHECKED;
+                }
+                let text = wide(&cam.name.replace('&', "&&"));
+                let _ = AppendMenuW(menu, flags, CAMERA_MENU_BASE + index, PCWSTR(text.as_ptr()));
+            }
+            Some(menu)
+        }
+    }
+
+    fn choose_camera(&mut self, index: usize) {
+        let Some(cam) = self.cameras.get(index).cloned() else { return };
+        log(&format!("camera device: {}", cam.name));
+        self.selected_camera = Some(cam.symbolic_link);
+        if self.camera.is_some() {
+            self.close_camera();
+            self.sync_camera();
+        }
+    }
+
+    fn close_camera(&mut self) {
+        if let Some(cam) = self.camera.take() {
+            self.last_camera_rect = Some(cam.state.pip_rect());
+            if cam.esc_hotkey_registered {
+                // SAFETY: matches our `RegisterHotKey` for `CAMERA_ESC_HOTKEY`.
+                let _ = unsafe { UnregisterHotKey(Some(self.hwnd), CAMERA_ESC_HOTKEY) };
+            }
+            // SAFETY: timer was set on our own window.
+            let _ = unsafe { KillTimer(Some(self.hwnd), CAMERA_TIMER) };
+        }
+        self.controller.update_camera(None);
+    }
+
+    fn sync_camera(&mut self) {
+        let state = self.controller.state();
+        let active = state.phase != Phase::Idle && state.camera && !state.audio_only;
+        if !active {
+            self.close_camera();
+            return;
+        }
+        if self.camera.is_some() {
+            return;
+        }
+        let capture = match CameraCapture::start(self.selected_camera.clone()) {
+            Ok(capture) => capture,
+            Err(error) => {
+                self.warn(&format!("cannot start camera: {error}"));
+                let _ = self.controller.handle(Request::ToggleCamera);
+                self.redraw_toolbar();
+                return;
+            }
+        };
+        let bounds = self.mapping().bounds();
+        let area = self.work_area_for(bounds.x + bounds.width as i32 / 2, bounds.y + bounds.height as i32 / 2);
+        let cam_state = match self.last_camera_rect {
+            Some(saved) => {
+                let m = self.monitor_bounds_for(saved.x + saved.width as i32 / 2, saved.y + saved.height as i32 / 2);
+                CameraOverlayState::from_rect(saved, m)
+            }
+            None => CameraOverlayState::new(area),
+        };
+        let rect = cam_state.rect();
+        match Overlay::create(Kind::Camera, rect) {
+            Ok(overlay) => {
+                self.camera = Some(CameraWindow {
+                    overlay,
+                    capture,
+                    state: cam_state,
+                    hovered: None,
+                    last_frame: None,
+                    last_seq: 0,
+                    esc_hotkey_registered: false,
+                });
+                self.redraw_camera(true);
+                // SAFETY: timer on our own window, killed in `close_camera`.
+                unsafe { SetTimer(Some(self.hwnd), CAMERA_TIMER, 33, None) };
+            }
+            Err(error) => {
+                self.warn(&format!("cannot show camera window: {error}"));
+                let _ = self.controller.handle(Request::ToggleCamera);
+                self.redraw_toolbar();
+            }
+        }
+    }
+
+    fn tick_camera(&mut self) {
+        let runtime_error = self.camera.as_ref().and_then(|cam| cam.capture.take_error());
+        if let Some(error) = runtime_error {
+            self.warn(&error);
+            self.close_camera();
+            if self.controller.state().camera {
+                let _ = self.controller.handle(Request::ToggleCamera);
+                self.redraw_toolbar();
+            }
+            return;
+        }
+        let Some((seq, frame)) = self.camera.as_ref().map(|cam| cam.capture.latest_frame()) else { return };
+        let changed = self.camera.as_mut().is_some_and(|cam| {
+            if seq != cam.last_seq && frame.is_some() {
+                cam.last_seq = seq;
+                cam.last_frame = frame;
+                true
+            } else {
+                false
+            }
+        });
+        if changed {
+            self.redraw_camera(true);
+        }
+    }
+
+    fn redraw_camera(&mut self, update_video: bool) {
+        let video = self.mapping();
+        let (frame_to_push, rect, fullscreen) = {
+            let Some(cam) = self.camera.as_mut() else { return };
+            let rect = cam.state.rect();
+            let fullscreen = cam.state.is_fullscreen();
+            cam.overlay.set_bounds(rect);
+            let bgra = render_camera_window(cam.last_frame.as_deref(), cam.overlay.size(), fullscreen, cam.hovered);
+            if let Err(error) = cam.overlay.present(&bgra) {
+                log(&format!("camera draw failed: {error}"));
+            }
+            let push = if update_video { cam.last_frame.clone() } else { None };
+            (push, rect, fullscreen)
+        };
+        if let Some(frame) = frame_to_push {
+            let layer = composite_camera_layer(&frame, rect, fullscreen, &video);
+            self.controller.update_camera(layer);
+        }
+    }
+
+    fn set_camera_esc_hotkey(&mut self, enable: bool) {
+        let Some(cam) = self.camera.as_mut() else { return };
+        if enable && !cam.esc_hotkey_registered {
+            // SAFETY: registered on our own shell HWND and unregistered on fullscreen exit / camera close.
+            if unsafe { RegisterHotKey(Some(self.hwnd), CAMERA_ESC_HOTKEY, HOT_KEY_MODIFIERS(0), VK_ESCAPE.0 as u32) }
+                .is_ok()
+            {
+                cam.esc_hotkey_registered = true;
+            }
+        } else if !enable && cam.esc_hotkey_registered {
+            // SAFETY: matches our `RegisterHotKey` above.
+            let _ = unsafe { UnregisterHotKey(Some(self.hwnd), CAMERA_ESC_HOTKEY) };
+            cam.esc_hotkey_registered = false;
+        }
+    }
+
+    fn exit_camera_fullscreen(&mut self) {
+        let Some(rect) = self.camera.as_ref().map(|cam| cam.state.rect()) else { return };
+        let bounds = self.monitor_bounds_for(rect.x + rect.width as i32 / 2, rect.y + rect.height as i32 / 2);
+        let exited = self.camera.as_mut().is_some_and(|cam| cam.state.exit_fullscreen(bounds));
+        if exited {
+            self.set_camera_esc_hotkey(false);
+            self.redraw_camera(true);
+        }
+    }
+
+    fn camera_input(&mut self, hwnd: HWND, msg: u32, wparam: WPARAM, _lparam: LPARAM) -> Option<LRESULT> {
+        match msg {
+            WM_MOUSEACTIVATE => {
+                // Keep PiP dragging/resizing non-focus-stealing; fullscreen activates on double-click for Esc.
+                if self.camera.as_ref().is_some_and(|cam| !cam.state.is_fullscreen()) {
+                    return Some(LRESULT(MA_NOACTIVATE as isize));
+                }
+                None
+            }
+            WM_SETCURSOR => {
+                let mut pt = POINT::default();
+                // SAFETY: writes into a local POINT.
+                let _ = unsafe { GetCursorPos(&mut pt) };
+                let hit = self.camera.as_ref().and_then(|cam| cam.state.hit_test(pt.x, pt.y));
+                let cursor_id = match hit {
+                    Some(CameraHit::TopLeft | CameraHit::BottomRight) => IDC_SIZENWSE,
+                    Some(CameraHit::TopRight | CameraHit::BottomLeft) => IDC_SIZENESW,
+                    Some(CameraHit::Left | CameraHit::Right) => IDC_SIZEWE,
+                    Some(CameraHit::Top | CameraHit::Bottom) => IDC_SIZENS,
+                    Some(CameraHit::Body) => {
+                        if self.camera.as_ref().is_some_and(|cam| cam.state.is_fullscreen()) {
+                            IDC_ARROW
+                        } else {
+                            IDC_SIZEALL
+                        }
+                    }
+                    None => IDC_ARROW,
+                };
+                // SAFETY: loading a system cursor and setting it during `WM_SETCURSOR`.
+                unsafe {
+                    if let Ok(cursor) = LoadCursorW(None, cursor_id) {
+                        let _ = SetCursor(Some(cursor));
+                    }
+                }
+                Some(LRESULT(1))
+            }
+            WM_LBUTTONDBLCLK => {
+                let mut pt = POINT::default();
+                // SAFETY: writes into a local POINT.
+                let _ = unsafe { GetCursorPos(&mut pt) };
+                let bounds = self.monitor_bounds_for(pt.x, pt.y);
+                let now_fullscreen = self.camera.as_mut().is_some_and(|cam| cam.state.toggle_fullscreen(bounds));
+                self.set_camera_esc_hotkey(now_fullscreen);
+                self.redraw_camera(true);
+                if now_fullscreen
+                    && let Some(cam) = self.camera.as_ref()
+                {
+                    cam.overlay.focus();
+                }
+                Some(LRESULT(0))
+            }
+            WM_LBUTTONDOWN => {
+                let mut pt = POINT::default();
+                // SAFETY: writes into a local POINT.
+                let _ = unsafe { GetCursorPos(&mut pt) };
+                let started = self.camera.as_mut().is_some_and(|cam| {
+                    let hit = cam.state.begin_pointer(pt.x, pt.y);
+                    hit.is_some() && cam.state.is_interacting()
+                });
+                if started {
+                    // SAFETY: capturing the pointer for our own camera window.
+                    unsafe { SetCapture(hwnd) };
+                }
+                Some(LRESULT(0))
+            }
+            WM_MOUSEMOVE => {
+                let mut pt = POINT::default();
+                // SAFETY: writes into a local POINT.
+                let _ = unsafe { GetCursorPos(&mut pt) };
+                let interacting = self.camera.as_ref().is_some_and(|cam| cam.state.is_interacting());
+                if interacting {
+                    let bounds = self.monitor_bounds_for(pt.x, pt.y);
+                    let moved = self.camera.as_mut().is_some_and(|cam| cam.state.move_pointer(pt.x, pt.y, bounds));
+                    if moved {
+                        self.redraw_camera(true);
+                    }
+                } else {
+                    let changed = self.camera.as_mut().is_some_and(|cam| {
+                        let next = cam.state.hit_test(pt.x, pt.y);
+                        if next != cam.hovered {
+                            cam.hovered = next;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    if changed {
+                        let mut track = TRACKMOUSEEVENT {
+                            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: hwnd,
+                            dwHoverTime: 0,
+                        };
+                        // SAFETY: valid local TRACKMOUSEEVENT for our own camera HWND.
+                        let _ = unsafe { TrackMouseEvent(&mut track) };
+                        self.redraw_camera(false);
+                    }
+                }
+                Some(LRESULT(0))
+            }
+            WM_MOUSELEAVE => {
+                if let Some(cam) = self.camera.as_mut()
+                    && cam.hovered.take().is_some()
+                {
+                    self.redraw_camera(false);
+                }
+                Some(LRESULT(0))
+            }
+            WM_LBUTTONUP => {
+                let ended = self.camera.as_mut().is_some_and(|cam| cam.state.end_pointer());
+                if ended {
+                    // SAFETY: releases capture taken on button down.
+                    let _ = unsafe { ReleaseCapture() };
+                    if let Some(cam) = self.camera.as_ref()
+                        && !cam.state.is_fullscreen()
+                    {
+                        self.last_camera_rect = Some(cam.state.rect());
+                    }
+                }
+                Some(LRESULT(0))
+            }
+            WM_CAPTURECHANGED => {
+                if let Some(cam) = self.camera.as_mut() {
+                    cam.state.end_pointer();
+                }
+                Some(LRESULT(0))
+            }
+            WM_KEYDOWN if wparam.0 == usize::from(VK_ESCAPE.0) => {
+                self.exit_camera_fullscreen();
+                Some(LRESULT(0))
+            }
+            _ => None,
+        }
+    }
+
     fn sync_toolbar(&mut self) {
         let state = self.controller.state();
         if state.phase == Phase::Idle {
@@ -670,6 +1040,7 @@ impl App {
             frozen: state.frozen,
             trail: state.trail,
             input_overlay: state.input_overlay,
+            camera: state.camera,
             audio_only: state.audio_only,
             hovered: toolbar.hovered,
         };
@@ -702,6 +1073,7 @@ impl App {
                     Some(ToolbarItem::FreezeCanvas) if !self.controller.state().audio_only => self.request(Request::ToggleFreeze),
                     Some(ToolbarItem::CursorTrail) if !self.controller.state().audio_only => self.request(Request::ToggleTrail),
                     Some(ToolbarItem::InputOverlay) if !self.controller.state().audio_only => self.request(Request::ToggleInputOverlay),
+                    Some(ToolbarItem::Camera) if !self.controller.state().audio_only => self.request(Request::ToggleCamera),
                     Some(ToolbarItem::Stop) => self.request(Request::ToggleRecording),
                     _ => {}
                 }
@@ -842,8 +1214,9 @@ impl App {
             match event {
                 RawInput::Click { x, y, button } => {
                     let on_toolbar = self.toolbar.as_ref().is_some_and(|tb| tb.state.covers_click(tb.rect, x, y));
+                    let on_camera = self.camera.as_ref().is_some_and(|cam| cam.state.covers_click(x, y));
                     let on_canvas_palette = canvas_origin.is_some_and(|b| palette_hit(x - b.x, y - b.y).is_some());
-                    if !on_toolbar && !on_canvas_palette {
+                    if !on_toolbar && !on_camera && !on_canvas_palette {
                         hud.state.push_click(x, y, button, now);
                         if let Some(frame_pt) = video.to_frame(x, y) {
                             let btn = match button {
@@ -868,6 +1241,9 @@ impl App {
         }
         if let Some(tb) = self.toolbar.as_mut() {
             tb.state.clear_settled_drag_origin();
+        }
+        if let Some(cam) = self.camera.as_mut() {
+            cam.state.clear_settled_interaction_origin();
         }
         hud.state.prune(now);
         for event in recorded_events {
@@ -1014,6 +1390,7 @@ impl App {
 
 impl Drop for App {
     fn drop(&mut self) {
+        self.close_camera();
         self.input_hud = None;
         self.toolbar = None;
         // SAFETY: unregistering our own timers and hotkeys; failures are harmless.

@@ -15,7 +15,7 @@ use windows::core::{Result, w};
 
 use recorder_interaction::Size;
 
-use super::{OVERLAY_CLASS, TOOLBAR_CLASS, instance};
+use super::{CAMERA_CLASS, OVERLAY_CLASS, TOOLBAR_CLASS, instance};
 use crate::sources::ScreenRect;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -26,6 +26,8 @@ pub enum Kind {
     Interactive,
     /// Takes mouse clicks and drags without ever stealing keyboard focus.
     Toolbar,
+    /// Interactive floating camera PiP / fullscreen window (supports drag, resize, double-click, Esc).
+    Camera,
 }
 
 /// An overlay window, destroyed on drop.
@@ -46,10 +48,14 @@ impl Overlay {
         match kind {
             Kind::ClickThrough => style |= WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
             Kind::Toolbar => style |= WS_EX_NOACTIVATE,
-            Kind::Interactive => {}
+            Kind::Interactive | Kind::Camera => {}
         }
         let (width, height) = (size.width() as i32, size.height() as i32);
-        let class = if kind == Kind::Toolbar { TOOLBAR_CLASS } else { OVERLAY_CLASS };
+        let class = match kind {
+            Kind::Toolbar => TOOLBAR_CLASS,
+            Kind::Camera => CAMERA_CLASS,
+            Kind::ClickThrough | Kind::Interactive => OVERLAY_CLASS,
+        };
         // SAFETY: the class was registered by `run` before any overlay exists;
         // all pointers passed are static strings or null.
         let hwnd = unsafe {

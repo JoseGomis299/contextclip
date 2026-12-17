@@ -65,6 +65,25 @@ pub fn work_area_at(x: i32, y: i32) -> Option<ScreenRect> {
     }
 }
 
+/// Full monitor rectangle (including taskbar) of the monitor containing `(x, y)`.
+pub fn monitor_bounds_at(x: i32, y: i32) -> Option<ScreenRect> {
+    // SAFETY: `MONITORINFO` has `cbSize` set and lives on this stack frame.
+    unsafe {
+        let monitor = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+        if monitor.is_invalid() {
+            return None;
+        }
+        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+            return None;
+        }
+        let r = info.rcMonitor;
+        let width = u32::try_from(r.right - r.left).ok().filter(|w| *w > 0)?;
+        let height = u32::try_from(r.bottom - r.top).ok().filter(|h| *h > 0)?;
+        Some(ScreenRect { x: r.left, y: r.top, width, height })
+    }
+}
+
 /// Top-level windows of other processes that are actually shown.
 pub fn window_sources() -> Vec<Source> {
     let own = std::process::id();

@@ -220,6 +220,29 @@ fn input_overlay_defaults_on_and_clears_immediately_when_toggled_off() {
 }
 
 #[test]
+fn camera_starts_off_updates_video_overlay_and_clears_on_off_or_stop() {
+    let mut app = Controller::new(Fake::default(), size());
+    assert!(!app.state().camera);
+
+    app.handle(Request::ToggleRecording).unwrap();
+    assert!(matches!(app.handle(Request::ToggleCamera), Ok(Outcome::CameraOn)));
+    assert!(app.state().camera);
+
+    app.update_camera(Some(RgbaLayer::new(size())));
+    assert_eq!(app.backend().overlays, [Some(32)]);
+
+    assert!(matches!(app.handle(Request::ToggleCamera), Ok(Outcome::CameraOff)));
+    assert!(!app.state().camera);
+    assert_eq!(app.backend().overlays, [Some(32), None]);
+
+    // Turning camera on again and stopping recording clears the overlay cleanly.
+    app.handle(Request::ToggleCamera).unwrap();
+    app.update_camera(Some(RgbaLayer::new(size())));
+    app.handle(Request::ToggleRecording).unwrap();
+    assert_eq!(app.state().phase, Phase::Idle);
+}
+
+#[test]
 fn audio_only_mode_refuses_visual_actions_and_updates_tooltip() {
     use recorder_app::sources::{AudioOnlyMode, Source};
 
@@ -247,15 +270,22 @@ fn audio_only_mode_refuses_visual_actions_and_updates_tooltip() {
     assert!(matches!(app.handle(Request::ToggleFreeze), Err(Refusal::AudioOnly)));
     assert!(matches!(app.handle(Request::ToggleTrail), Err(Refusal::AudioOnly)));
     assert!(matches!(app.handle(Request::ToggleInputOverlay), Err(Refusal::AudioOnly)));
+    assert!(matches!(app.handle(Request::ToggleCamera), Err(Refusal::AudioOnly)));
+    assert!(!app.state().camera);
     assert!(app.state().input_overlay);
     app.handle(Request::TogglePause).unwrap();
     assert_eq!(app.tooltip(), "Video Prompting: ❚❚ paused (audio)");
     assert!(matches!(app.handle(Request::ToggleTrail), Err(Refusal::AudioOnly)));
     assert!(matches!(app.handle(Request::ToggleInputOverlay), Err(Refusal::AudioOnly)));
+    assert!(matches!(app.handle(Request::ToggleCamera), Err(Refusal::AudioOnly)));
     assert!(!app.tooltip().contains("cursor trail"));
     app.handle(Request::ToggleRecording).unwrap();
     assert!(!app.state().audio_only);
     assert!(app.tooltip().contains("cursor trail"));
     app.handle(Request::ToggleTrail).unwrap();
     app.handle(Request::ToggleInputOverlay).unwrap();
+    assert!(matches!(app.handle(Request::ToggleCamera), Ok(Outcome::CameraOn)));
+    assert!(app.state().camera);
+    assert!(matches!(app.handle(Request::ToggleCamera), Ok(Outcome::CameraOff)));
+    assert!(!app.state().camera);
 }

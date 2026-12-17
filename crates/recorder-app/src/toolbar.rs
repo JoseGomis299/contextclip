@@ -56,17 +56,19 @@ pub enum ToolbarItem {
     FreezeCanvas,
     CursorTrail,
     InputOverlay,
+    Camera,
     Stop,
 }
 
 impl ToolbarItem {
-    pub const ALL: [ToolbarItem; 7] = [
+    pub const ALL: [ToolbarItem; 8] = [
         Self::Handle,
         Self::PauseResume,
         Self::Screenshot,
         Self::FreezeCanvas,
         Self::CursorTrail,
         Self::InputOverlay,
+        Self::Camera,
         Self::Stop,
     ];
 
@@ -85,6 +87,7 @@ pub struct ToolbarSnapshot {
     pub frozen: bool,
     pub trail: bool,
     pub input_overlay: bool,
+    pub camera: bool,
     pub audio_only: bool,
     pub hovered: Option<ToolbarItem>,
 }
@@ -297,7 +300,9 @@ pub fn render_toolbar(orientation: Orientation, state: ToolbarSnapshot) -> RgbaL
     for (item, rect) in items_for(orientation) {
         let disabled = match item {
             ToolbarItem::Screenshot => state.audio_only || state.phase == Phase::Paused,
-            ToolbarItem::FreezeCanvas | ToolbarItem::CursorTrail | ToolbarItem::InputOverlay => state.audio_only,
+            ToolbarItem::FreezeCanvas | ToolbarItem::CursorTrail | ToolbarItem::InputOverlay | ToolbarItem::Camera => {
+                state.audio_only
+            }
             _ => false,
         };
         let active = !disabled
@@ -305,6 +310,7 @@ pub fn render_toolbar(orientation: Orientation, state: ToolbarSnapshot) -> RgbaL
                 ToolbarItem::FreezeCanvas => state.frozen,
                 ToolbarItem::CursorTrail => state.trail,
                 ToolbarItem::InputOverlay => state.input_overlay,
+                ToolbarItem::Camera => state.camera,
                 _ => false,
             };
         let hovered = state.hovered == Some(item);
@@ -317,6 +323,7 @@ pub fn render_toolbar(orientation: Orientation, state: ToolbarSnapshot) -> RgbaL
                     ToolbarItem::FreezeCanvas => [37, 99, 235, 230],
                     ToolbarItem::CursorTrail => [180, 120, 12, 230],
                     ToolbarItem::InputOverlay => [2, 132, 199, 230],
+                    ToolbarItem::Camera => [16, 185, 129, 230],
                     _ => [63, 63, 70, 220],
                 }
             } else if hovered && !disabled {
@@ -413,6 +420,32 @@ pub fn render_toolbar(orientation: Orientation, state: ToolbarSnapshot) -> RgbaL
                     ],
                 });
                 marks.push(Mark::Pen { color, width: 2, points: vec![at(cx - 4, cy), at(cx + 4, cy)] });
+            }
+            ToolbarItem::Camera => {
+                // Video camera body + side lens cone.
+                let color = if disabled {
+                    muted
+                } else if active {
+                    white
+                } else {
+                    Color { r: 200, g: 200, b: 210 }
+                };
+                marks.push(Mark::Pen {
+                    color,
+                    width: 2,
+                    points: vec![
+                        at(cx - 8, cy - 5),
+                        at(cx + 2, cy - 5),
+                        at(cx + 2, cy + 5),
+                        at(cx - 8, cy + 5),
+                        at(cx - 8, cy - 5),
+                    ],
+                });
+                marks.push(Mark::Pen {
+                    color,
+                    width: 2,
+                    points: vec![at(cx + 3, cy - 2), at(cx + 8, cy - 5), at(cx + 8, cy + 5), at(cx + 3, cy + 2)],
+                });
             }
             ToolbarItem::Stop => {
                 // Solid red-accented stop square.

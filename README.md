@@ -51,6 +51,7 @@ Default shortcuts (configurable in `%APPDATA%\video-prompting\config.toml`):
 | `Ctrl+Alt+D` | `freeze_canvas` | Toggle frozen annotation canvas (`P` pen, `A` arrow, `E` eraser, `1`–`6` colors, `Ctrl+Z` undo; closing discards marks) |
 | `Ctrl+Alt+T` | `cursor_trail` | Toggle cursor trail |
 | `Ctrl+Alt+K` | `input_overlay` | Toggle visual click ripples & pressed-key HUD (on by default while recording; off unhooks global input hooks immediately for privacy) |
+| `Ctrl+Alt+C` | `camera` | Toggle floating webcam overlay while recording (off by default; drag to move, drag edges/corners to resize, double-click for fullscreen, double-click or `Esc` to exit fullscreen; hardware camera closes immediately when off or stopped) |
 | `Ctrl+Alt+A` | `audio_only` | Audio-only mode: choose Microphone, Microphone + System, or System audio only (no video captured); stops when already recording |
 
 - **Floating dockable toolbar:** appears while recording, docked centered at the top edge by default; drag the handle to move freely or dock to top, bottom, left, or right (flips horizontal/vertical automatically). Never steals focus (`WS_EX_NOACTIVATE`) and is hidden from capture (`WDA_EXCLUDEFROMCAPTURE`).

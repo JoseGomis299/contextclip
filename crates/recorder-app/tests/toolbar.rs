@@ -93,9 +93,10 @@ fn hit_testing_covers_handle_and_every_action_in_both_orientations() {
     for edge in [DockEdge::Top, DockEdge::Left] {
         toolbar.set_placement(ToolbarPlacement::Docked { edge, offset: 100 });
         let items: Vec<_> = toolbar.items().collect();
-        assert_eq!(items.len(), 7);
+        assert_eq!(items.len(), 8);
         assert_eq!(items[0].0, ToolbarItem::Handle);
-        assert_eq!(items[6].0, ToolbarItem::Stop);
+        assert_eq!(items[6].0, ToolbarItem::Camera);
+        assert_eq!(items[7].0, ToolbarItem::Stop);
         for (item, rect) in items {
             let cx = (rect.x + rect.width / 2) as i32;
             let cy = (rect.y + rect.height / 2) as i32;
@@ -113,6 +114,7 @@ fn toolbar_renders_non_empty_pixels_for_both_orientations_and_states() {
         frozen: true,
         trail: true,
         input_overlay: true,
+        camera: true,
         audio_only: false,
         hovered: Some(ToolbarItem::PauseResume),
     };
