@@ -227,10 +227,12 @@ fn describe(library: &Library, id: RecordingId) -> Result<Value, String> {
     if details.system_audio.is_some() {
         audio_files.push("system.wav");
     }
+    let is_audio_only = details.metadata.encoder.as_deref() == Some("audio-only (wav)")
+        || details.metadata.source.starts_with("audio only");
     Ok(json!({
         "id": m.id.to_string(),
         "title": m.title,
-        "media": if details.has_video { "video" } else { "audio" },
+        "media": if !details.has_video && is_audio_only { "audio" } else { "video" },
         "target": m.source,
         "audio": m.audio,
         "audio_files": audio_files,
@@ -572,7 +574,13 @@ fn get_frames<C: AppControl>(cx: &Context<C>, args: &Value) -> Outcome {
     };
     let (_, details) = details(cx, id)?;
     if !details.has_video {
-        return Err(format!("Recording {id} is audio-only and has no video file."));
+        let is_audio_only = details.metadata.encoder.as_deref() == Some("audio-only (wav)")
+            || details.metadata.source.starts_with("audio only");
+        return Err(if is_audio_only {
+            format!("Recording {id} is audio-only and has no video file.")
+        } else {
+            format!("Recording {id} has no video file.")
+        });
     }
     let duration = details.metadata.duration_ms.unwrap_or(0);
     let times = plan_frames(from, to, count, duration)?;
@@ -594,7 +602,13 @@ fn get_video<C: AppControl>(cx: &Context<C>, args: &Value) -> Outcome {
     let id = recording_id(args)?;
     let (_, details) = details(cx, id)?;
     if !details.has_video {
-        return Err(format!("Recording {id} is audio-only and has no video file."));
+        let is_audio_only = details.metadata.encoder.as_deref() == Some("audio-only (wav)")
+            || details.metadata.source.starts_with("audio only");
+        return Err(if is_audio_only {
+            format!("Recording {id} is audio-only and has no video file.")
+        } else {
+            format!("Recording {id} has no video file.")
+        });
     }
     let size = fs::metadata(&details.video)
         .ok()

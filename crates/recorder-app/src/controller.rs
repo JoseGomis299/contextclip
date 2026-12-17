@@ -133,6 +133,7 @@ impl<B: RecorderBackend> Controller<B> {
                 self.state.audio_only = false;
                 Ok(Outcome::Stopped)
             }
+            Request::ToggleTrail if self.state.audio_only => Err(Refusal::AudioOnly),
             Request::ToggleTrail => {
                 self.state.trail = !self.state.trail;
                 if self.state.trail {
@@ -142,6 +143,7 @@ impl<B: RecorderBackend> Controller<B> {
                     Ok(Outcome::TrailOff)
                 }
             }
+            Request::ToggleInputOverlay if self.state.audio_only => Err(Refusal::AudioOnly),
             Request::ToggleInputOverlay => {
                 self.state.input_overlay = !self.state.input_overlay;
                 if self.state.input_overlay {
@@ -238,7 +240,7 @@ impl<B: RecorderBackend> Controller<B> {
         if self.state.frozen {
             text.push_str(", canvas frozen");
         }
-        if self.state.trail {
+        if self.state.trail && !self.state.audio_only {
             text.push_str(", cursor trail");
         }
         text

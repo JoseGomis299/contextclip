@@ -264,9 +264,14 @@ pub fn share_prompt(request: &ShareRequest) -> String {
 /// The confirmation text for a remote recording request; `source` is what
 /// would be captured.
 pub fn recording_prompt(request: &RecordingRequest, source: Option<&str>) -> String {
+    let kind = if source.is_some_and(|s| s.to_ascii_lowercase().starts_with("audio only")) {
+        "an audio-only recording"
+    } else {
+        "a screen recording"
+    };
     let target = source.map(|source| format!(" of {}", shown(source, false))).unwrap_or_default();
     format!(
-        "\"{}\" is asking to start a screen recording{target}:\n\n{}\n\n\
+        "\"{}\" is asking to start {kind}{target}:\n\n{}\n\n\
          Nothing is captured unless you choose Yes. This request is declined automatically after {}.",
         shown(&request.client, false),
         shown(&request.description, true),

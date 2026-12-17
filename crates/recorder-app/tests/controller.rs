@@ -238,11 +238,16 @@ fn audio_only_mode_refuses_visual_actions_and_updates_tooltip() {
     }
 
     let mut app = Controller::new(AudioOnlyFake(Source::audio_only(AudioOnlyMode::Microphone)), size());
+    app.handle(Request::ToggleTrail).unwrap();
+    assert!(app.state().trail);
     app.handle(Request::ToggleRecording).unwrap();
     assert!(app.state().audio_only);
     assert_eq!(app.tooltip(), "Video Prompting: ● REC (audio)");
     assert!(matches!(app.handle(Request::Screenshot), Err(Refusal::AudioOnly)));
     assert!(matches!(app.handle(Request::ToggleFreeze), Err(Refusal::AudioOnly)));
+    assert!(matches!(app.handle(Request::ToggleTrail), Err(Refusal::AudioOnly)));
+    assert!(matches!(app.handle(Request::ToggleInputOverlay), Err(Refusal::AudioOnly)));
+    assert!(app.state().input_overlay);
     app.handle(Request::TogglePause).unwrap();
     assert_eq!(app.tooltip(), "Video Prompting: ❚❚ paused (audio)");
     app.handle(Request::ToggleRecording).unwrap();

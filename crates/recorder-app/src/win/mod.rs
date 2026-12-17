@@ -394,9 +394,12 @@ impl App {
         if !state.frozen {
             self.canvas = None;
         }
-        if !state.trail && self.trail.take().is_some() {
+        if (!state.trail || state.audio_only) && self.trail.take().is_some() {
             // SAFETY: the timer was set on our own window.
             let _ = unsafe { KillTimer(Some(self.hwnd), TRAIL_TIMER) };
+        }
+        if state.trail && !state.audio_only && self.trail.is_none() {
+            self.open_trail();
         }
         if state.phase == Phase::Idle {
             self.picker = None;

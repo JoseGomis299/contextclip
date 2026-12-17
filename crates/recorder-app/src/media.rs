@@ -87,8 +87,7 @@ impl Media for WindowsMedia {
             }
         };
         if audio_only && audio.is_none() {
-            let reason = notices.pop().unwrap_or_else(|| "no audio source could be opened".into());
-            return Err(reason);
+            return Err("no requested audio source could be opened for audio-only recording".into());
         }
         let recorded: Vec<AudioSource> = plan.iter().map(|s| library_source(s.audio_source())).collect();
         let package = create(&recorded)?;
