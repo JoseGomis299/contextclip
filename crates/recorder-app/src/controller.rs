@@ -1,0 +1,233 @@
+//! The shell's state machine. State only advances after the backend accepts
+//! a call, so a failed call leaves everything as it was.
+
+use std::fmt;
+use std::time::Duration;
+
+use recorder_interaction::{ComposedFrame, RegionCapture, RgbaLayer, Size};
+
+use crate::backend::{BackendError, Frame, RecorderBackend};
+use crate::pixels::blend_over;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    Idle,
+    Recording,
+    Paused,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShellState {
+    pub phase: Phase,
+    pub frozen: bool,
+    pub trail: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Request {
+    ToggleRecording,
+    TogglePause,
+    Screenshot,
+    ToggleFreeze,
+    ToggleTrail,
+}
+
+/// What happened, for the shell to show.
+#[derive(Debug)]
+pub enum Outcome {
+    Started,
+    Stopped,
+    Paused,
+    Resumed,
+    /// Open the canvas over this base frame.
+    Frozen(Frame),
+    /// Close the canvas; its marks are gone.
+    Unfrozen,
+    /// Open the region picker over this frame, taken now.
+    PickRegion(Frame),
+    TrailOn,
+    TrailOff,
+}
+
+#[derive(Debug)]
+pub enum Refusal {
+    NotRecording,
+    /// Screenshots need a live recording (S6/S7).
+    Paused,
+    AlreadyRecording,
+    Declined,
+    Backend(BackendError),
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotRecording => f.write_str("not recording"),
+            Self::Paused => f.write_str("recording is paused"),
+            Self::AlreadyRecording => f.write_str("already recording"),
+            Self::Declined => f.write_str("recording request declined"),
+            Self::Backend(error) => write!(f, "recorder error: {error}"),
+        }
+    }
+}
+
+impl From<BackendError> for Refusal {
+    fn from(error: BackendError) -> Self {
+        Self::Backend(error)
+    }
+}
+
+pub struct Controller<B> {
+    backend: B,
+    screen: Size,
+    state: ShellState,
+    marks: Option<RgbaLayer>,
+    trail: Option<RgbaLayer>,
+}
+
+impl<B: RecorderBackend> Controller<B> {
+    /// `screen` sizes the blank frame used when the backend has none.
+    pub fn new(backend: B, screen: Size) -> Self {
+        let state = ShellState { phase: Phase::Idle, frozen: false, trail: false };
+        Self { backend, screen, state, marks: None, trail: None }
+    }
+
+    pub fn state(&self) -> ShellState {
+        self.state
+    }
+
+    pub fn backend(&self) -> &B {
+        &self.backend
+    }
+
+    pub fn backend_mut(&mut self) -> &mut B {
+        &mut self.backend
+    }
+
+    pub fn handle(&mut self, request: Request) -> Result<Outcome, Refusal> {
+        let phase = self.state.phase;
+        match request {
+            Request::ToggleRecording if phase == Phase::Idle => {
+                self.backend.start()?;
+                self.state.phase = Phase::Recording;
+                Ok(Outcome::Started)
+            }
+            Request::ToggleRecording => {
+                if self.state.frozen {
+                    self.unfreeze()?;
+                }
+                self.backend.stop()?;
+                self.state.phase = Phase::Idle;
+                Ok(Outcome::Stopped)
+            }
+            Request::ToggleTrail => {
+                self.state.trail = !self.state.trail;
+                if self.state.trail {
+                    Ok(Outcome::TrailOn)
+                } else {
+                    self.update_trail(None);
+                    Ok(Outcome::TrailOff)
+                }
+            }
+            _ if phase == Phase::Idle => Err(Refusal::NotRecording),
+            Request::TogglePause if phase == Phase::Recording => {
+                self.backend.pause()?;
+                self.state.phase = Phase::Paused;
+                Ok(Outcome::Paused)
+            }
+            Request::TogglePause => {
+                self.backend.resume()?;
+                self.state.phase = Phase::Recording;
+                Ok(Outcome::Resumed)
+            }
+            Request::Screenshot if phase == Phase::Paused => Err(Refusal::Paused),
+            Request::Screenshot => Ok(Outcome::PickRegion(self.frame_now())),
+            Request::ToggleFreeze if self.state.frozen => {
+                self.unfreeze()?;
+                Ok(Outcome::Unfrozen)
+            }
+            Request::ToggleFreeze => {
+                let frame = self.frame_now();
+                self.backend.freeze()?;
+                self.state.frozen = true;
+                Ok(Outcome::Frozen(frame))
+            }
+        }
+    }
+
+    /// Starts a recording asked for from outside (the MCP server). Nothing is
+    /// captured unless `confirm` — a local prompt — accepts `description`.
+    pub fn start_remote(&mut self, description: &str, confirm: impl FnOnce(&str) -> bool) -> Result<Outcome, Refusal> {
+        if self.state.phase != Phase::Idle {
+            return Err(Refusal::AlreadyRecording);
+        }
+        if !confirm(description) {
+            return Err(Refusal::Declined);
+        }
+        self.handle(Request::ToggleRecording)
+    }
+
+    pub fn save_screenshot(&mut self, capture: RegionCapture<Vec<u8>>) -> Result<(), Refusal> {
+        if self.state.phase == Phase::Idle {
+            return Err(Refusal::NotRecording);
+        }
+        Ok(self.backend.screenshot(capture)?)
+    }
+
+    /// Replaces the canvas layer sent to the video.
+    pub fn update_marks(&mut self, marks: Option<RgbaLayer>) {
+        self.marks = marks;
+        self.push_overlay();
+    }
+
+    /// Replaces the cursor trail layer sent to the video.
+    pub fn update_trail(&mut self, trail: Option<RgbaLayer>) {
+        self.trail = trail;
+        self.push_overlay();
+    }
+
+    /// Tray tooltip, carrying the recording indicator.
+    pub fn tooltip(&self) -> String {
+        let mut text = String::from("Video Prompting: ");
+        text.push_str(match self.state.phase {
+            Phase::Idle => "idle",
+            Phase::Recording => "● REC",
+            Phase::Paused => "❚❚ paused",
+        });
+        if self.state.frozen {
+            text.push_str(", canvas frozen");
+        }
+        if self.state.trail {
+            text.push_str(", cursor trail");
+        }
+        text
+    }
+
+    fn unfreeze(&mut self) -> Result<(), Refusal> {
+        self.backend.unfreeze()?;
+        self.state.frozen = false;
+        self.update_marks(None);
+        Ok(())
+    }
+
+    fn frame_now(&mut self) -> Frame {
+        self.backend.latest_composed_frame().unwrap_or(ComposedFrame {
+            id: 0,
+            media_time: Duration::ZERO,
+            size: self.screen,
+            image: Vec::new(),
+        })
+    }
+
+    fn push_overlay(&mut self) {
+        if self.state.phase == Phase::Idle {
+            return;
+        }
+        let overlay = match (&self.marks, &self.trail) {
+            (Some(marks), Some(trail)) => Some(blend_over(marks, trail)),
+            (layer @ Some(_), None) | (None, layer @ Some(_)) => layer.clone(),
+            (None, None) => None,
+        };
+        self.backend.set_overlay(overlay);
+    }
+}

@@ -1,0 +1,23 @@
+//! Tray shell for the recorder.
+//!
+//! The pure modules hold every decision (shortcuts, state, canvas input,
+//! pixels) so they test without a desktop; `win` is thin Win32 glue.
+
+pub mod audio_mix;
+pub mod backend;
+pub mod canvas;
+pub mod config;
+pub mod controller;
+#[cfg(windows)]
+pub mod desktop;
+pub mod hotkey;
+pub mod mapping;
+#[cfg(windows)]
+pub mod media;
+pub mod picker;
+pub mod pixels;
+pub mod session;
+pub mod sources;
+pub mod transcription;
+#[cfg(windows)]
+pub mod win;
