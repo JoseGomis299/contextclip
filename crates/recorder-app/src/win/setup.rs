@@ -1,10 +1,13 @@
 //! Native capture picker for the control pipe's setup mode.
 
-use std::cell::Cell;
+mod preview;
+
+use std::cell::{Cell, RefCell};
 use std::time::Instant;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::UI::Controls::{BST_CHECKED, BST_UNCHECKED};
+use windows::Win32::Graphics::Gdi::InvalidateRect;
+use windows::Win32::UI::Controls::{BST_CHECKED, BST_UNCHECKED, DRAWITEMSTRUCT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
@@ -12,7 +15,7 @@ use windows::core::{PCWSTR, w};
 use recorder_audio::CaptureSource;
 
 use crate::control::{Decision, shown};
-use crate::remote_setup::{SetupAnswer, SetupChecks, SetupOptions};
+use crate::remote_setup::{SetupAnswer, SetupChecks, SetupOptions, VideoQuality};
 use crate::sources::{AudioSettings, Source, SourceKind, audio_plan};
 
 use super::{instance, wide};
@@ -23,6 +26,14 @@ const APP_AUDIO: i32 = 102;
 const SYSTEM_AUDIO: i32 = 103;
 const CAMERA: i32 = 104;
 const LIVE: i32 = 105;
+const QUALITY: i32 = 106;
+const PREVIEW: i32 = 107;
+const SS_OWNERDRAW: u32 = 0x000D;
+const QUALITIES: [(PCWSTR, VideoQuality); 3] = [
+    (w!("Original"), VideoQuality::Original),
+    (w!("1080p"), VideoQuality::P1080),
+    (w!("720p"), VideoQuality::P720),
+];
 const TIMEOUT: isize = 3;
 const TIMER: usize = 1;
 
@@ -34,6 +45,8 @@ struct Dialog<'a> {
     checks: SetupChecks,
     deadline: Instant,
     choice: Cell<Option<SetupAnswer>>,
+    preview: RefCell<Option<preview::Preview>>,
+    picker_excluded: Cell<bool>,
 }
 
 pub(super) fn ask(
@@ -57,8 +70,8 @@ pub(super) fn ask(
             cdit: 0,
             x: 0,
             y: 0,
-            cx: 300,
-            cy: 246,
+            cx: 404,
+            cy: 259,
         },
         menu: 0,
         class: 0,
@@ -66,7 +79,10 @@ pub(super) fn ask(
         point_size: 9,
         font: [83, 101, 103, 111, 101, 32, 85, 73, 0], // Segoe UI
     };
-    let dialog = Dialog { client, sources, initial, checks, deadline, choice: Cell::new(None) };
+    let dialog = Dialog {
+        client, sources, initial, checks, deadline, choice: Cell::new(None),
+        preview: RefCell::new(None), picker_excluded: Cell::new(false),
+    };
     // SAFETY: the aligned template and dialog state stay alive throughout this
     // modal call; it owns and destroys the dialog window and all children.
     let result = unsafe {
@@ -80,6 +96,19 @@ pub(super) fn ask(
         result if result == IDOK.0 as isize => dialog.choice.take().ok_or_else(setup_failed),
         _ => Err(setup_failed()),
     }
+}
+
+/// Every exit (Start, Cancel, close, timeout, failure) revokes preview admission
+/// before ending the dialog, so no capture starts or pixels return afterwards.
+fn end(hwnd: HWND, dialog: &Dialog<'_>, result: isize) {
+    // No preview borrow is held across message dispatch, so this borrow succeeds.
+    if let Ok(preview) = dialog.preview.try_borrow()
+        && let Some(preview) = preview.as_ref()
+    {
+        preview.revoke();
+    }
+    // SAFETY: `hwnd` is this modal dialog.
+    let _ = unsafe { EndDialog(hwnd, result) };
 }
 
 fn setup_failed() -> Decision {
@@ -98,13 +127,17 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
         match msg {
             WM_INITDIALOG => {
                 if Instant::now() >= dialog.deadline {
-                    let _ = EndDialog(hwnd, TIMEOUT);
-                } else if initialize(hwnd, dialog).is_err() || SetTimer(Some(hwnd), TIMER, 250, None) == 0 {
-                    let _ = EndDialog(hwnd, -1);
+                    end(hwnd, dialog, TIMEOUT);
+                } else if initialize(hwnd, dialog).is_err() || SetTimer(Some(hwnd), TIMER, preview::TICK_MS, None) == 0 {
+                    end(hwnd, dialog, -1);
                 } else if Instant::now() >= dialog.deadline {
-                    let _ = EndDialog(hwnd, TIMEOUT);
+                    end(hwnd, dialog, TIMEOUT);
                 } else {
                     let _ = ShowWindow(hwnd, SW_SHOW);
+                    // Never feed the picker back into its display preview.
+                    // If exclusion fails, window previews remain available.
+                    dialog.picker_excluded.set(SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE).is_ok());
+                    select_preview(hwnd, dialog);
                     let _ = SetForegroundWindow(hwnd);
                     if let Ok(cancel) = GetDlgItem(Some(hwnd), IDCANCEL.0) {
                         let _ = SetFocus(Some(cancel));
@@ -116,7 +149,7 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                 match i32::from(wparam.0 as u16) {
                     id if id == IDOK.0 => {
                         if Instant::now() >= dialog.deadline {
-                            let _ = EndDialog(hwnd, TIMEOUT);
+                            end(hwnd, dialog, TIMEOUT);
                         } else if let Some((index, source)) = selection(hwnd, dialog.sources) {
                             let checked = |id| item_message(hwnd, id, BM_GETCHECK, 0).0 == BST_CHECKED.0 as isize;
                             let options = (!source.is_audio_only()).then(|| SetupOptions {
@@ -126,26 +159,53 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                                     system: matches!(source.kind, SourceKind::Monitor { .. }) && checked(SYSTEM_AUDIO),
                                 },
                                 camera: checked(CAMERA),
+                                quality: QUALITIES.get(item_message(hwnd, QUALITY, CB_GETCURSEL, 0).0 as usize)
+                                    .map_or(VideoQuality::Original, |(_, quality)| *quality),
                             });
                             dialog.choice.set(Some(SetupAnswer { index, video: options, live_transcription: checked(LIVE) }));
-                            let _ = EndDialog(hwnd, IDOK.0 as isize);
+                            end(hwnd, dialog, IDOK.0 as isize);
                         }
                     }
                     id if id == IDCANCEL.0 => {
-                        let _ = EndDialog(hwnd, IDCANCEL.0 as isize);
+                        end(hwnd, dialog, IDCANCEL.0 as isize);
                     }
-                    SOURCE if (wparam.0 >> 16) as u32 == LBN_SELCHANGE => sync_options(hwnd, dialog.sources),
+                    SOURCE if (wparam.0 >> 16) as u32 == LBN_SELCHANGE => {
+                        sync_options(hwnd, dialog.sources);
+                        select_preview(hwnd, dialog);
+                    }
                     _ => return 0,
                 }
                 1
             }
             WM_CLOSE => {
-                let _ = EndDialog(hwnd, IDCANCEL.0 as isize);
+                end(hwnd, dialog, IDCANCEL.0 as isize);
                 1
             }
-            WM_TIMER if wparam.0 == TIMER && Instant::now() >= dialog.deadline => {
-                let _ = EndDialog(hwnd, TIMEOUT);
+            WM_TIMER if wparam.0 == TIMER => {
+                if Instant::now() >= dialog.deadline {
+                    end(hwnd, dialog, TIMEOUT);
+                } else {
+                    let label = dialog.preview.borrow_mut().as_mut().and_then(preview::Preview::tick);
+                    if let Some(label) = label {
+                        set_preview_text(hwnd, label);
+                    }
+                }
                 1
+            }
+            WM_DRAWITEM if wparam.0 == PREVIEW as usize => {
+                if let Ok(preview) = dialog.preview.try_borrow()
+                    && let Some(preview) = preview.as_ref()
+                    && let Some(item) = (lparam.0 as *const DRAWITEMSTRUCT).as_ref()
+                {
+                    preview.draw(item);
+                    return 1;
+                }
+                0
+            }
+            WM_DESTROY => {
+                // Backstop: revoke and disconnect the worker without joining it.
+                dialog.preview.take();
+                0
             }
             _ => 0,
         }
@@ -168,7 +228,9 @@ fn initialize(hwnd: HWND, dialog: &Dialog<'_>) -> windows::core::Result<()> {
         };
         control(w!("STATIC"), w!("Choose a display, window, or audio-only mode:"), 0, WINDOW_STYLE(0), [8, 8, 284, 10])?;
         let list = control(w!("LISTBOX"), w!(""), SOURCE,
-            WS_BORDER | WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE((LBS_NOTIFY | LBS_NOINTEGRALHEIGHT) as u32), [8, 20, 284, 122])?;
+            WS_BORDER | WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE((LBS_NOTIFY | LBS_NOINTEGRALHEIGHT) as u32), [8, 20, 210, 122])?;
+        control(w!("STATIC"), w!("Live preview (local only)"), 0, WINDOW_STYLE(0), [224, 8, 172, 10])?;
+        control(w!("STATIC"), w!(""), PREVIEW, WS_BORDER | WINDOW_STYLE(SS_OWNERDRAW), [224, 20, 172, 122])?;
         for source in dialog.sources {
             let prefix = match source.kind {
                 SourceKind::Window { .. } => "Window: ",
@@ -183,11 +245,20 @@ fn initialize(hwnd: HWND, dialog: &Dialog<'_>) -> windows::core::Result<()> {
         if let Some(initial) = dialog.initial {
             SendMessageW(list, LB_SETCURSEL, Some(WPARAM(initial)), None);
         }
+        control(w!("STATIC"), w!("Video &quality:"), 0, WINDOW_STYLE(0), [8, 149, 62, 12])?;
+        let quality = control(w!("COMBOBOX"), w!(""), QUALITY,
+            WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE(CBS_DROPDOWNLIST as u32), [74, 146, 80, 72])?;
+        for (label, _) in QUALITIES {
+            if SendMessageW(quality, CB_ADDSTRING, None, Some(LPARAM(label.as_ptr() as isize))).0 < 0 {
+                return Err(windows::core::Error::from_win32());
+            }
+        }
+        item_message(hwnd, QUALITY, CB_SETCURSEL, 0);
         for (id, label, y, checked) in [
-            (MIC, w!("&Microphone (voice)"), 148, dialog.checks.microphone),
-            (APP_AUDIO, w!("&Application audio (selected window only)"), 161, dialog.checks.application),
-            (SYSTEM_AUDIO, w!("&System audio (everything playing)"), 174, dialog.checks.system),
-            (CAMERA, w!("&Camera overlay"), 187, dialog.checks.camera),
+            (MIC, w!("&Microphone (voice)"), 166, dialog.checks.microphone),
+            (APP_AUDIO, w!("&Application audio (selected window only)"), 179, dialog.checks.application),
+            (SYSTEM_AUDIO, w!("&System audio (everything playing)"), 192, dialog.checks.system),
+            (CAMERA, w!("&Camera overlay"), 205, dialog.checks.camera),
         ] {
             let checkbox = control(w!("BUTTON"), label, id, WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), [8, y, 284, 12])?;
             if checked {
@@ -196,16 +267,35 @@ fn initialize(hwnd: HWND, dialog: &Dialog<'_>) -> windows::core::Result<()> {
         }
         // Available for every choice; defaults to checked when no prior choice was saved.
         let live = control(w!("BUTTON"), w!("&Live transcription (local Whisper)"), LIVE,
-            WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), [8, 200, 284, 12])?;
+            WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), [8, 218, 284, 12])?;
         if dialog.checks.live_transcription {
             SendMessageW(live, BM_SETCHECK, Some(WPARAM(BST_CHECKED.0 as usize)), None);
         }
-        control(w!("BUTTON"), w!("S&tart"), IDOK.0, WS_TABSTOP, [180, 222, 52, 16])?;
-        control(w!("BUTTON"), w!("Cancel"), IDCANCEL.0, WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32), [240, 222, 52, 16])?;
+        control(w!("BUTTON"), w!("S&tart"), IDOK.0, WS_TABSTOP, [284, 235, 52, 16])?;
+        control(w!("BUTTON"), w!("Cancel"), IDCANCEL.0, WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32), [344, 235, 52, 16])?;
         SendMessageW(hwnd, DM_SETDEFID, Some(WPARAM(IDCANCEL.0 as usize)), None);
         sync_options(hwnd, dialog.sources);
+        dialog.preview.replace(Some(preview::Preview::new(dialog.deadline)));
     }
     Ok(())
+}
+
+fn select_preview(hwnd: HWND, dialog: &Dialog<'_>) {
+    let source = selection(hwnd, dialog.sources).map(|(_, source)| source);
+    let label = dialog.preview.borrow_mut().as_mut().map(|preview| preview.select(source, dialog.picker_excluded.get()));
+    if let Some(label) = label {
+        set_preview_text(hwnd, label);
+    }
+}
+
+fn set_preview_text(hwnd: HWND, label: PCWSTR) {
+    // SAFETY: updates only our preview static; labels are null-terminated literals.
+    unsafe {
+        if let Ok(pane) = GetDlgItem(Some(hwnd), PREVIEW) {
+            let _ = SetWindowTextW(pane, label);
+            let _ = InvalidateRect(Some(pane), None, false);
+        }
+    }
 }
 
 fn item_message(hwnd: HWND, id: i32, msg: u32, value: usize) -> LRESULT {
@@ -232,16 +322,44 @@ mod tests {
         use windows::Win32::System::Threading::GetCurrentThreadId;
         use crate::sources::ScreenRect;
 
+        thread_local! {
+            static QUALITY_UI: Cell<Option<(bool, isize, bool, bool)>> = const { Cell::new(None) };
+            static PREVIEW_TEXT: RefCell<String> = const { RefCell::new(String::new()) };
+        }
+
         unsafe extern "system" fn choose(hwnd: HWND, opt_out: LPARAM) -> windows::core::BOOL {
             unsafe {
-                if GetDlgItem(Some(hwnd), SOURCE).is_err() {
-                    return true.into();
-                }
+                let Ok(list) = GetDlgItem(Some(hwnd), SOURCE) else { return true.into() };
                 if opt_out.0 != 0
                     && let Ok(check) = GetDlgItem(Some(hwnd), LIVE)
                     && IsWindowEnabled(check).as_bool()
                 {
                     SendMessageW(check, BM_CLICK, None, None);
+                }
+                if let Ok(quality) = GetDlgItem(Some(hwnd), QUALITY) {
+                    let enabled = IsWindowEnabled(quality).as_bool();
+                    let initial = item_message(hwnd, QUALITY, CB_GETCURSEL, 0).0;
+                    let labels_ok = item_message(hwnd, QUALITY, CB_GETCOUNT, 0).0 == 3
+                        && ["Original", "1080p", "720p"].into_iter().enumerate().all(|(index, expected)| {
+                            let mut text = [0; 16];
+                            if !(0..16).contains(&item_message(hwnd, QUALITY, CB_GETLBTEXTLEN, index).0) {
+                                return false;
+                            }
+                            let len = SendMessageW(quality, CB_GETLBTEXT, Some(WPARAM(index)), Some(LPARAM(text.as_mut_ptr() as isize))).0;
+                            len >= 0 && String::from_utf16_lossy(&text[..len as usize]) == expected
+                        });
+                    if enabled {
+                        item_message(hwnd, QUALITY, CB_SETCURSEL, if opt_out.0 != 0 { 2 } else { 1 });
+                    }
+                    // The native tab order includes quality for video and skips it for audio-only.
+                    let next = GetDlgItem(Some(hwnd), if enabled { QUALITY } else { LIVE }).ok();
+                    let tab_ok = next.is_some() && GetNextDlgTabItem(hwnd, Some(list), false).ok() == next;
+                    QUALITY_UI.set(Some((enabled, initial, labels_ok, tab_ok)));
+                }
+                if let Ok(pane) = GetDlgItem(Some(hwnd), PREVIEW) {
+                    let mut text = [0; 96];
+                    let len = GetWindowTextW(pane, &mut text) as usize;
+                    PREVIEW_TEXT.replace(String::from_utf16_lossy(&text[..len]));
                 }
                 let _ = PostMessageW(Some(hwnd), WM_COMMAND, WPARAM(IDOK.0 as usize), LPARAM(0));
                 false.into()
@@ -257,19 +375,40 @@ mod tests {
         }
 
         let video = Source {
-            handle: 1,
+            handle: 0,
             name: "Synthetic display".into(),
             kind: SourceKind::Monitor { primary: true },
             bounds: ScreenRect { x: 0, y: 0, width: 100, height: 100 },
         };
-        let sources: Vec<_> = std::iter::once(video)
+        struct TestWindow(HWND);
+        impl Drop for TestWindow {
+            fn drop(&mut self) {
+                // SAFETY: this test owns the synthetic source window.
+                let _ = unsafe { DestroyWindow(self.0) };
+            }
+        }
+        // SAFETY: create a synthetic minimized window on this test thread.
+        let minimized = TestWindow(unsafe {
+            CreateWindowExW(WS_EX_TOOLWINDOW, w!("STATIC"), w!("Synthetic minimized window"),
+                WS_POPUP | WS_MINIMIZE, 0, 0, 100, 100, None, None, Some(instance()), None).unwrap()
+        });
+        assert!(unsafe { IsIconic(minimized.0) }.as_bool());
+        let synthetic_window = Source {
+            handle: minimized.0.0 as isize, name: "Synthetic minimized window".into(),
+            kind: SourceKind::Window { process_id: std::process::id(), process_name: None }, bounds: video.bounds,
+        };
+        let sources: Vec<_> = [video, synthetic_window].into_iter()
             .chain(AudioOnlyMode::ALL.map(Source::audio_only))
             .collect();
-        // Reopening the dialog after opting out must restore the default.
-        for (index, opt_out) in [(0, true), (0, false), (1, false), (2, true), (2, false), (3, false)] {
+        // Reopening after opting out restores the defaults. No valid live pixels
+        // are requested: the monitor is synthetic and the real test HWND is minimized.
+        for (index, opt_out) in [(0, true), (0, false), (1, false), (2, false), (3, true), (3, false), (4, false)] {
             OPT_OUT.set(opt_out);
+            QUALITY_UI.set(None);
+            PREVIEW_TEXT.take();
+            // Allow two preview ticks only for the minimized-window fallback.
             // SAFETY: this test runs a UI timer on this test thread only.
-            let timer = unsafe { SetTimer(None, 0, 100, Some(start)) };
+            let timer = unsafe { SetTimer(None, 0, if index == 1 { 3 * preview::TICK_MS } else { 100 }, Some(start)) };
             assert_ne!(timer, 0);
             let result = ask(
                 HWND::default(), "test", &sources, Some(index), SetupChecks::default(), Instant::now() + Duration::from_secs(2),
@@ -277,7 +416,16 @@ mod tests {
             let _ = unsafe { KillTimer(None, timer) };
             let selected = result.unwrap();
             assert_eq!(selected.index, index);
-            assert_eq!(selected.video.is_some(), index == 0);
+            assert_eq!(QUALITY_UI.take(), Some((index < 2, 0, true, true)));
+            assert_eq!(
+                selected.video.map(|video| video.quality),
+                (index < 2).then_some(if opt_out { VideoQuality::P720 } else { VideoQuality::P1080 }),
+            );
+            assert_eq!(PREVIEW_TEXT.take(), match index {
+                0 => "Preview unavailable",
+                1 => "Preview unavailable: window is minimized",
+                _ => "No preview for audio-only recording",
+            });
             assert_eq!(selected.live_transcription, !opt_out, "source {index}");
         }
     }
@@ -308,12 +456,13 @@ fn sync_options(hwnd: HWND, sources: &[Source]) {
         (APP_AUDIO, matches!(kind, Some(SourceKind::Window { .. })), false),
         (SYSTEM_AUDIO, matches!(kind, Some(SourceKind::Monitor { .. })), fixed.contains(&CaptureSource::SystemMix)),
         (CAMERA, video, false),
+        (QUALITY, video, false),
     ] {
         // SAFETY: only acts on existing child controls of this dialog.
         unsafe {
             if let Ok(item) = GetDlgItem(Some(hwnd), id) {
                 // A fixed audio-only checkmark must not opt in to a later video recording.
-                if id != IDOK.0 && (!enabled || !IsWindowEnabled(item).as_bool()) {
+                if matches!(id, MIC | APP_AUDIO | SYSTEM_AUDIO | CAMERA) && (!enabled || !IsWindowEnabled(item).as_bool()) {
                     let check = if fixed_on { BST_CHECKED } else { BST_UNCHECKED };
                     SendMessageW(item, BM_SETCHECK, Some(WPARAM(check.0 as usize)), None);
                 }

@@ -70,7 +70,12 @@ decider); the pipe and dialogs in `src/win/control.rs`.
   System**, or **System**; those devices are shown as fixed and camera is
   unavailable. Only **Start** begins capture. Cancel, Esc, the close button,
   and timeout do not start a recording or save settings. The choices apply to
-  this recording, not `config.toml`.
+  this recording, not `config.toml`. The selected display or window has a local
+  live thumbnail when Windows permits it. The preview is never saved or shared.
+  Minimized, unavailable and audio-only sources show a placeholder.
+  **Original** uses `[video]` unchanged; **1080p** and **720p** cap the resolution
+  for this recording only, without upscaling or overriding the configured
+  bitrate. Quality is disabled for audio-only choices.
   **Live transcription (local Whisper)** is checked by default for every
   choice. It follows one source that is already being recorded (the
   microphone when it opened, otherwise the recorded loopback), opens no extra

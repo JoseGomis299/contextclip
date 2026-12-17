@@ -523,6 +523,13 @@ impl App {
             Ok(confirmed) => confirmed,
             Err(decision) => return decision,
         };
+        let configured_video = self.config.video();
+        let setup_video = confirmed.setup
+            .map(|setup| setup.video_settings(configured_video))
+            .filter(|&video| video != configured_video);
+        if let Some(video) = setup_video {
+            self.controller.backend_mut().set_video_settings(video);
+        }
         let mut warnings = Vec::new();
         let decision = start_confirmed(
             &mut self.controller,
@@ -532,6 +539,11 @@ impl App {
             &mut self.after_stop,
             &mut |message| warnings.push(message),
         );
+        // The backend snapshots settings on start. Preserve the configured
+        // defaults for the next recording even if this start was refused.
+        if setup_video.is_some() {
+            self.controller.backend_mut().set_video_settings(configured_video);
+        }
         for message in warnings {
             self.warn(&message);
         }

@@ -8,11 +8,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use recorder_app::backend::{BackendError, Frame, RecorderBackend};
+use recorder_app::config::VideoSettings;
 use recorder_app::control::{Decision, RecordingMode};
 use recorder_app::controller::{Controller, Phase, Request};
 use recorder_app::remote_setup::{
     AfterStop, ConfirmedStart, SavedAudioMode, SavedSetup, SavedTarget, SetupAnswer, SetupChecks,
-    SetupOptions, SetupStore, initial_setup, mode_source, run_setup, same_target, start_confirmed,
+    SetupOptions, SetupStore, VideoQuality, initial_setup, mode_source, run_setup, same_target, start_confirmed,
     time_left,
 };
 use recorder_app::sources::{AudioOnlyMode, AudioSettings, ScreenRect, Source, SourceKind};
@@ -129,6 +130,33 @@ impl RecorderBackend for FakeBackend {
 }
 
 #[test]
+fn setup_video_presets_only_tighten_resolution_and_keep_bitrate() {
+    let configured = VideoSettings { max_width: Some(2560), max_height: Some(1440), bitrate_kbps: Some(12_000) };
+    let options = |quality| SetupOptions { audio: AudioSettings::default(), camera: false, quality };
+    assert_eq!(options(VideoQuality::Original).video_settings(configured), configured);
+    for (quality, width, height) in [(VideoQuality::P1080, 1920, 1080), (VideoQuality::P720, 1280, 720)] {
+        let expected = VideoSettings { max_width: Some(width), max_height: Some(height), ..configured };
+        let capped = options(quality).video_settings(configured);
+        assert_eq!(capped, expected);
+        let narrower = VideoSettings { max_width: Some(800), ..VideoSettings::default() };
+        assert_eq!(
+            options(quality).video_settings(narrower),
+            VideoSettings { max_height: Some(height), ..narrower },
+        );
+        #[cfg(windows)]
+        {
+            use recorder_capture::{FrameSize, fit_even_size};
+            let small = FrameSize::new(640, 480);
+            assert_eq!(fit_even_size(small, capped.max_width, capped.max_height).unwrap(), small);
+            assert_eq!(
+                fit_even_size(FrameSize::new(3840, 2160), capped.max_width, capped.max_height).unwrap(),
+                FrameSize::new(width, height),
+            );
+        }
+    }
+}
+
+#[test]
 fn default_checks_enable_only_live_transcription() {
     assert_eq!(
         SetupChecks::default(),
@@ -198,6 +226,7 @@ fn setup_store_saves_and_reloads_atomically_for_all_target_kinds() {
             video: Some(SetupOptions {
                 audio: AudioSettings { microphone: true, application: false, system: true },
                 camera: true,
+                quality: VideoQuality::Original,
             }),
             live_transcription: false,
         },
@@ -215,6 +244,7 @@ fn setup_store_saves_and_reloads_atomically_for_all_target_kinds() {
             video: Some(SetupOptions {
                 audio: AudioSettings { microphone: true, application: true, system: false },
                 camera: false,
+                quality: VideoQuality::Original,
             }),
             live_transcription: true,
         },
@@ -297,6 +327,7 @@ fn initial_setup_remembers_target_with_monitor_name_fallback_and_handles_missing
             video: Some(SetupOptions {
                 audio: AudioSettings { microphone: true, application: false, system: true },
                 camera: false,
+                quality: VideoQuality::Original,
             }),
             live_transcription: false,
         },
@@ -318,6 +349,7 @@ fn initial_setup_remembers_target_with_monitor_name_fallback_and_handles_missing
             video: Some(SetupOptions {
                 audio: AudioSettings { microphone: true, application: true, system: false },
                 camera: true,
+                quality: VideoQuality::Original,
             }),
             live_transcription: true,
         },
@@ -377,6 +409,7 @@ fn run_setup_confirms_saves_choice_revalidates_bounds_and_remembers_across_resta
     let chosen_video = SetupOptions {
         audio: AudioSettings { microphone: true, application: false, system: true },
         camera: true,
+        quality: VideoQuality::P1080,
     };
 
     let confirmed = run_setup(
@@ -454,6 +487,7 @@ fn run_setup_cancel_does_not_overwrite_saved_choice() {
             video: Some(SetupOptions {
                 audio: AudioSettings { microphone: true, application: false, system: false },
                 camera: false,
+                quality: VideoQuality::Original,
             }),
             live_transcription: false,
         },
@@ -512,7 +546,7 @@ fn run_setup_timeout_before_or_after_dialog_does_not_save() {
             clock.set(deadline);
             Ok(SetupAnswer {
                 index: 0,
-                video: Some(SetupOptions { audio: AudioSettings::default(), camera: false }),
+                video: Some(SetupOptions { audio: AudioSettings::default(), camera: false, quality: VideoQuality::Original }),
                 live_transcription: true,
             })
         },
@@ -550,7 +584,7 @@ fn run_setup_rejects_window_closed_or_handle_reused_during_dialog_without_saving
         |_, _| {
             Ok(SetupAnswer {
                 index: 1,
-                video: Some(SetupOptions { audio: AudioSettings::default(), camera: false }),
+                video: Some(SetupOptions { audio: AudioSettings::default(), camera: false, quality: VideoQuality::Original }),
                 live_transcription: true,
             })
         },
@@ -570,7 +604,7 @@ fn run_setup_rejects_window_closed_or_handle_reused_during_dialog_without_saving
         |_, _| {
             Ok(SetupAnswer {
                 index: 1,
-                video: Some(SetupOptions { audio: AudioSettings::default(), camera: false }),
+                video: Some(SetupOptions { audio: AudioSettings::default(), camera: false, quality: VideoQuality::Original }),
                 live_transcription: true,
             })
         },
@@ -623,7 +657,7 @@ fn start_confirmed_applies_oneshot_settings_and_restores_after_stop() {
         &mut controller,
         ConfirmedStart {
             source: Some(w1.clone()),
-            setup: Some(SetupOptions { audio: oneshot, camera: true }),
+            setup: Some(SetupOptions { audio: oneshot, camera: true, quality: VideoQuality::Original }),
             live_transcription: true,
         },
         "record demo",
@@ -667,7 +701,7 @@ fn start_confirmed_restores_prior_source_and_audio_on_failure_and_warns() {
         &mut controller,
         ConfirmedStart {
             source: Some(w1.clone()),
-            setup: Some(SetupOptions { audio: oneshot, camera: true }),
+            setup: Some(SetupOptions { audio: oneshot, camera: true, quality: VideoQuality::Original }),
             live_transcription: true,
         },
         "record demo",
@@ -693,7 +727,7 @@ fn start_confirmed_restores_prior_source_and_audio_on_failure_and_warns() {
         &mut controller2,
         ConfirmedStart {
             source: Some(w1),
-            setup: Some(SetupOptions { audio: oneshot, camera: true }),
+            setup: Some(SetupOptions { audio: oneshot, camera: true, quality: VideoQuality::Original }),
             live_transcription: false,
         },
         "record demo",
@@ -721,7 +755,7 @@ fn start_confirmed_warns_on_camera_refusal_and_respects_keep_current_source() {
         &mut controller,
         ConfirmedStart {
             source: Some(Source::audio_only(AudioOnlyMode::Microphone)),
-            setup: Some(SetupOptions { audio: configured, camera: true }),
+            setup: Some(SetupOptions { audio: configured, camera: true, quality: VideoQuality::Original }),
             live_transcription: false,
         },
         "audio note",
@@ -746,7 +780,7 @@ fn start_confirmed_warns_on_camera_refusal_and_respects_keep_current_source() {
         &mut controller,
         ConfirmedStart {
             source: Some(m2.clone()),
-            setup: Some(SetupOptions { audio: configured, camera: false }),
+            setup: Some(SetupOptions { audio: configured, camera: false, quality: VideoQuality::Original }),
             live_transcription: false,
         },
         "second demo",

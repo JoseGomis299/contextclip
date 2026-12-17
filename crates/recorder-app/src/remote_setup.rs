@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::backend::RecorderBackend;
+use crate::config::VideoSettings;
 use crate::control::{Decision, RecordingMode};
 use crate::controller::{Controller, Phase, Refusal, Request};
 use crate::sources::{AudioOnlyMode, AudioSettings, Source, SourceKind};
@@ -19,11 +20,35 @@ use crate::sources::{AudioOnlyMode, AudioSettings, Source, SourceKind};
 /// Schema version of `setup.json`.
 pub const SETUP_VERSION: u32 = 1;
 
+/// One-shot resolution choice in Capture setup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoQuality {
+    Original,
+    P1080,
+    P720,
+}
+
 /// A display or window recording's options from the capture setup.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SetupOptions {
     pub audio: AudioSettings,
     pub camera: bool,
+    pub quality: VideoQuality,
+}
+
+impl SetupOptions {
+    /// Apply only an additional resolution ceiling; the encoder already preserves
+    /// aspect ratio and never upscales.
+    pub fn video_settings(self, mut configured: VideoSettings) -> VideoSettings {
+        let (width, height) = match self.quality {
+            VideoQuality::Original => return configured,
+            VideoQuality::P1080 => (1920, 1080),
+            VideoQuality::P720 => (1280, 720),
+        };
+        configured.max_width = Some(configured.max_width.map_or(width, |limit| limit.min(width)));
+        configured.max_height = Some(configured.max_height.map_or(height, |limit| limit.min(height)));
+        configured
+    }
 }
 
 /// What the user confirmed with Start: a row of the offered sources.
