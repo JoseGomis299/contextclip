@@ -80,7 +80,7 @@ Point your MCP client to `target\release\video-prompting-mcp.exe` (stdio transpo
 
 ## Pi Extension (Record & Stage Into Chat Without Auto-Sending)
 
-[extensions/pi-video-prompting/index.ts](extensions/pi-video-prompting/index.ts) is a zero-dependency Pi / Gentle Shell extension that triggers audio-only or screen recordings via `/rec` (or `Alt+R`) and automatically stages the transcript, screenshots, and `events.json` into Pi's chat box **without sending** — ready to review or edit before pressing `Enter` (just like Codex voice dictation).
+[extensions/pi-video-prompting/index.ts](extensions/pi-video-prompting/index.ts) is a zero-dependency Pi / Gentle Shell extension. Use `/rec`, `Alt+R`, or **[ Rec ]** in fullscreen mode to open capture setup in the Windows app. Choose a target and confirm **Start** locally; nothing records until then. Direct arguments are still available. When you stop, the extension stages the recording context, transcript, screenshots, and `events.json` **without sending** — review the input before pressing `Enter`.
 
 Add it to `%USERPROFILE%\.gentle-shell\agent\settings.json` (or launch `pi -e C:\Users\joseg\GitHub\video-prompting\extensions\pi-video-prompting\index.ts`):
 
@@ -93,5 +93,3 @@ Add it to `%USERPROFILE%\.gentle-shell\agent\settings.json` (or launch `pi -e C:
 ```
 
 See [extensions/pi-video-prompting/README.md](extensions/pi-video-prompting/README.md) for all subcommands (`/rec video|audio|audio+sys|system|attach [id]|ready|clear`).
-
-The feature specification and verification log are in [odd/tasks/windows-recorder.md](odd/tasks/windows-recorder.md).
