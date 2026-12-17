@@ -14,6 +14,7 @@ pub use control::{AppControl, ControlRequest, PIPE_NAME, PipeControl, ShareConte
 pub use frames::{MAX_FRAME_WIDTH, MAX_FRAMES, extract_frames, plan_frames};
 
 use serde_json::{Value, json};
+use std::cell::RefCell;
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 
@@ -49,21 +50,68 @@ pub struct Server<C> {
     control: C,
     /// `clientInfo.name` from the legacy handshake; reviewer of saved reviews.
     client_name: Option<String>,
+    /// Transcript pages handed out by this process (see `get_transcript`).
+    pages: RefCell<Vec<tools::PageCursor>>,
+}
+
+/// Longest accepted input line (one JSON-RPC message), in bytes. Longer lines
+/// are discarded without being buffered and answered with `-32600`.
+pub const MAX_LINE_BYTES: usize = 1024 * 1024;
+
+enum Line {
+    Message(Vec<u8>),
+    TooLong,
+}
+
+/// Reads up to the next `\n`, keeping at most [`MAX_LINE_BYTES`]; `None` at
+/// end of input.
+fn read_line(input: &mut impl BufRead) -> io::Result<Option<Line>> {
+    let (mut line, mut too_long, mut any) = (Vec::new(), false, false);
+    loop {
+        let available = input.fill_buf()?;
+        if available.is_empty() {
+            break;
+        }
+        any = true;
+        let (chunk, used, done) = match available.iter().position(|&b| b == b'\n') {
+            Some(end) => (&available[..end], end + 1, true),
+            None => (available, available.len(), false),
+        };
+        if !too_long && line.len() + chunk.len() > MAX_LINE_BYTES {
+            too_long = true;
+            line = Vec::new();
+        }
+        if !too_long {
+            line.extend_from_slice(chunk);
+        }
+        input.consume(used);
+        if done {
+            break;
+        }
+    }
+    Ok(any.then(|| if too_long { Line::TooLong } else { Line::Message(line) }))
 }
 
 impl<C: AppControl> Server<C> {
     pub fn new(library_root: impl Into<PathBuf>, control: C) -> Self {
-        Self { library_root: library_root.into(), control, client_name: None }
+        Self { library_root: library_root.into(), control, client_name: None, pages: RefCell::new(Vec::new()) }
     }
 
     /// Serves requests until `input` reaches end of file.
-    pub fn serve(&mut self, input: impl BufRead, mut output: impl Write) -> io::Result<()> {
-        for line in input.lines() {
-            let line = line?;
-            if line.trim().is_empty() {
-                continue;
-            }
-            if let Some(reply) = self.handle_message(&line) {
+    pub fn serve(&mut self, mut input: impl BufRead, mut output: impl Write) -> io::Result<()> {
+        while let Some(line) = read_line(&mut input)? {
+            let response = match line {
+                Line::TooLong => Some(reply(
+                    Value::Null,
+                    Err(RpcError::new(-32600, format!("Invalid Request: messages are limited to {MAX_LINE_BYTES} bytes"))),
+                )),
+                Line::Message(bytes) => match String::from_utf8(bytes) {
+                    Ok(line) if line.trim().is_empty() => None,
+                    Ok(line) => self.handle_message(&line),
+                    Err(_) => Some(reply(Value::Null, Err(RpcError::new(-32700, "Parse error: not UTF-8")))),
+                },
+            };
+            if let Some(reply) = response {
                 writeln!(output, "{reply}")?;
                 output.flush()?;
             }
@@ -80,6 +128,13 @@ impl<C: AppControl> Server<C> {
             }
         };
         let id = message.get("id").cloned();
+        if message.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+            // Not JSON-RPC 2.0: never dispatched, so it can have no effect.
+            let is_notification = message.get("method").is_some() && id.is_none();
+            return (!is_notification).then(|| {
+                reply(id.unwrap_or(Value::Null), Err(RpcError::new(-32600, "Invalid Request: jsonrpc must be \"2.0\"")))
+            });
+        }
         let Some(method) = message.get("method").and_then(Value::as_str) else {
             let is_response = message.get("result").is_some() || message.get("error").is_some();
             return (!is_response).then(|| reply(id.unwrap_or(Value::Null), Err(RpcError::new(-32600, "Invalid Request"))));
@@ -123,7 +178,12 @@ impl<C: AppControl> Server<C> {
             "ping" => Ok(json!({"resultType": "complete"})),
             "tools/list" => Ok(json!({"resultType": "complete", "tools": tools::definitions()})),
             "tools/call" => {
-                let context = tools::Context { root: &self.library_root, control: &self.control, client: &client };
+                let context = tools::Context {
+                    root: &self.library_root,
+                    control: &self.control,
+                    client: &client,
+                    pages: &self.pages,
+                };
                 tools::call(&context, params)
             }
             _ => Err(RpcError::new(-32601, format!("Method not found: {method}"))),

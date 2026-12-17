@@ -340,7 +340,8 @@ fn invalid_or_path_like_ids_are_tool_errors_that_touch_nothing() {
     let app = FakeApp::answering(Ok(true));
     for bad in ["../secrets", "0123456789ABCDEF0123456789ABCDEF", r"C:\Windows\win.ini", ""] {
         for tool in ["get_recording", "get_transcript", "get_video", "save_review"] {
-            let result = call(root.path(), &app, tool, json!({"id": bad, "summary": "x"}));
+            let args = if tool == "save_review" { json!({"id": bad, "summary": "x"}) } else { json!({"id": bad}) };
+            let result = call(root.path(), &app, tool, args);
             assert_eq!(result["isError"], true, "{tool} {bad}: {result}");
             assert!(text_of(&result).contains("recording id"), "{tool}: {result}");
         }
@@ -376,7 +377,8 @@ fn declined_or_unreachable_approval_discloses_no_transcript_text() {
     let offline = FakeApp::answering(Err("pipe not found".to_string()));
     let result = call(root.path(), &offline, "get_transcript", json!({"id": id.to_string()}));
     assert_eq!(result["isError"], true);
-    assert!(text_of(&result).contains("pipe not found"), "{result}");
+    assert!(text_of(&result).contains("could not be reached"), "{result}");
+    assert!(!text_of(&result).contains("pipe not found"), "control details stay in the log: {result}");
     assert!(!result.to_string().contains("BANANA"), "{result}");
 }
 
@@ -401,6 +403,61 @@ fn approved_transcript_returns_only_segments_overlapping_the_range() {
     let backwards = call(root.path(), &app, "get_transcript", json!({"id": id.to_string(), "from_ms": 5_000, "to_ms": 5_000}));
     assert_eq!(backwards["isError"], true);
     assert_eq!(app.requests.borrow().len(), 2, "invalid ranges are rejected before asking");
+}
+
+#[test]
+fn transcript_pages_return_every_overlapping_segment_exactly_once() {
+    let root = TempRoot::new();
+    let (library, id) = demo_library(root.path());
+    let words = |i: u64, n: usize| format!("segment {i} {}", "word ".repeat(n));
+    // Long overlapping segments, equal start times, one segment far over a page.
+    let mut segments: Vec<TranscriptSegment> = (0..12)
+        .map(|i| segment(i * 2_000, i * 2_000 + 5_000, &words(i, 700)))
+        .collect();
+    segments.push(TranscriptSegment { source: AudioSource::Application, ..segment(4_000, 9_000, &words(100, 700)) });
+    segments.push(segment(26_000, 29_000, &words(200, 6_000)));
+    segments.push(segment(27_000, 28_000, "after the long one"));
+    library.write_transcript(id, &Transcript { language: None, segments: segments.clone() }).unwrap();
+    let app = FakeApp::answering(Ok(true));
+    // Cursors live in the server process, as with one stdio session.
+    let mut server = Server::new(root.path(), &app);
+    let mut call = |_: &Path, _: &FakeApp, tool: &str, arguments: Value| -> Value {
+        let line = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": arguments}});
+        let mut output = Vec::new();
+        server.serve(format!("{line}\n").as_bytes(), &mut output).unwrap();
+        serde_json::from_slice::<Value>(&output).unwrap()["result"].clone()
+    };
+
+    let (from, to) = (3_000u64, 28_000u64);
+    let mut expected: Vec<&TranscriptSegment> = segments
+        .iter()
+        .filter(|s| s.start_ms < to && (s.end_ms > from || s.start_ms >= from))
+        .collect();
+    expected.sort_by_key(|s| s.start_ms);
+    let mut seen = Vec::new();
+    let mut cursor = from;
+    for _ in 0..40 {
+        let page = call(root.path(), &app, "get_transcript", json!({"id": id.to_string(), "from_ms": cursor, "to_ms": to}));
+        let body: Value = serde_json::from_str(&text_of(&page)).unwrap();
+        assert!(text_of(&page).len() <= 17 * 1024, "page too large");
+        for s in body["segments"].as_array().unwrap() {
+            let words = s["text"].as_str().unwrap().split(' ').take(2).collect::<Vec<_>>().join(" ");
+            seen.push((s["start_ms"].as_u64().unwrap(), s["source"].as_str().unwrap().to_string(), words));
+        }
+        match body["next_from_ms"].as_u64() {
+            Some(next) => {
+                assert!((from..to).contains(&next), "cursor {next} left the range");
+                cursor = next;
+            }
+            None => break,
+        }
+    }
+    let source = |s: &TranscriptSegment| serde_json::to_value(s.source).unwrap().as_str().unwrap().to_string();
+    let wanted: Vec<_> = expected
+        .iter()
+        .map(|s| (s.start_ms, source(s), s.text.split(' ').take(2).collect::<Vec<_>>().join(" ")))
+        .collect();
+    assert_eq!(seen, wanted);
 }
 
 #[test]
@@ -463,7 +520,8 @@ fn start_recording_reports_the_users_answer_and_fails_closed() {
     let offline = FakeApp::answering(Err("app not found".to_string()));
     let result = call(root.path(), &offline, "start_recording", json!({"description": "x"}));
     assert_eq!(result["isError"], true);
-    assert!(text_of(&result).contains("app not found"));
+    assert!(text_of(&result).contains("could not be reached"), "{result}");
+    assert!(!text_of(&result).contains("app not found"), "control details stay in the log: {result}");
 }
 
 #[test]
@@ -525,7 +583,12 @@ fn a_modern_client_names_itself_per_request() {
 fn frame_requests_are_bounded_and_spread_over_the_range() {
     use recorder_mcp::plan_frames;
     assert_eq!(plan_frames(0, 8_000, 4, 30_000).unwrap(), vec![1_000, 3_000, 5_000, 7_000]);
-    assert_eq!(plan_frames(10_000, 40_000, 2, 20_000).unwrap(), vec![12_500, 17_500], "clamped to the duration");
+    assert_eq!(plan_frames(10_000, 20_000, 2, 20_000).unwrap(), vec![12_500, 17_500]);
+    assert_eq!(
+        plan_frames(10_000, 40_000, 2, 20_000).unwrap_err(),
+        "`to_ms` 40000 is after the end of the recording (20000 ms)",
+        "never silently clamped"
+    );
     assert_eq!(plan_frames(0, 30_000, 8, 30_000).unwrap().len(), 8);
     assert!(plan_frames(0, 1_000, 0, 30_000).is_err());
     assert!(plan_frames(0, 1_000, 9, 30_000).is_err());
