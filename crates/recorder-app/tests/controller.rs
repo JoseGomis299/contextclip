@@ -12,6 +12,7 @@ struct Fake {
     calls: Vec<String>,
     fail: bool,
     overlays: Vec<Option<usize>>,
+    last_overlay: Option<RgbaLayer>,
 }
 
 impl Fake {
@@ -44,7 +45,8 @@ impl RecorderBackend for Fake {
         self.call("unfreeze")
     }
     fn set_overlay(&mut self, overlay: Option<RgbaLayer>) {
-        self.overlays.push(overlay.map(|layer| layer.pixels().len()));
+        self.overlays.push(overlay.as_ref().map(|layer| layer.pixels().len()));
+        self.last_overlay = overlay;
     }
     fn latest_composed_frame(&mut self) -> Option<Frame> {
         self.calls.push("frame".into());
@@ -169,6 +171,64 @@ fn trail_toggles_any_time_and_overlays_reach_the_backend_only_while_recording() 
     assert!(matches!(app.handle(Request::ToggleTrail), Ok(Outcome::TrailOff)));
     assert!(!app.state().trail);
     assert_eq!(app.backend().overlays, [Some(32), None]);
+}
+
+#[test]
+fn clearing_an_absent_layer_sends_nothing_once_the_video_already_matches() {
+    let mut app = controller();
+    app.handle(Request::ToggleRecording).unwrap();
+    app.update_input_hud(None);
+    app.update_input_hud(None);
+    app.update_camera(None);
+    app.update_trail(None);
+    app.update_marks(None);
+    assert!(app.backend().overlays.is_empty(), "a fresh recording has no overlay to clear");
+
+    app.update_trail(Some(RgbaLayer::new(size())));
+    app.update_input_hud(None);
+    assert_eq!(app.backend().overlays, [Some(32)]);
+    app.update_trail(None);
+    app.update_trail(None);
+    app.update_input_hud(None);
+    assert_eq!(app.backend().overlays, [Some(32), None]);
+    // Pausing clears the HUD layer; with none shown there is nothing to send.
+    app.handle(Request::TogglePause).unwrap();
+    assert_eq!(app.backend().overlays, [Some(32), None]);
+}
+
+#[test]
+fn a_layer_kept_while_idle_still_reaches_the_video_on_the_next_update() {
+    let mut app = controller();
+    app.handle(Request::ToggleTrail).unwrap();
+    app.update_trail(Some(RgbaLayer::new(size())));
+    app.handle(Request::ToggleRecording).unwrap();
+    app.update_input_hud(None);
+    assert_eq!(app.backend().overlays, [Some(32)]);
+}
+
+#[test]
+fn stacked_layers_reach_the_backend_composited_bottom_to_top() {
+    use recorder_app::pixels::blend_over;
+    let solid = |rgba: [u8; 4]| RgbaLayer::from_pixels(size(), rgba.repeat(8)).unwrap();
+    let (camera, trail, hud, marks) = (solid([10, 20, 30, 255]), solid([200, 0, 0, 100]), solid([0, 90, 0, 0]), solid([0, 0, 250, 30]));
+    let mut app = controller();
+    app.handle(Request::ToggleRecording).unwrap();
+    app.update_camera(Some(camera.clone()));
+    assert_eq!(app.backend().last_overlay, Some(camera.clone()), "a single layer goes through unchanged");
+    app.update_trail(Some(trail.clone()));
+    app.update_input_hud(Some(hud.clone()));
+    app.update_marks(Some(marks.clone()));
+    let expected = blend_over(&blend_over(&blend_over(&camera, &trail), &hud), &marks);
+    assert_eq!(app.backend().last_overlay, Some(expected));
+}
+
+#[test]
+fn replacing_the_camera_layer_hands_back_the_previous_one_for_reuse() {
+    let mut app = controller();
+    let first = RgbaLayer::from_pixels(size(), [1, 2, 3, 255].repeat(8)).unwrap();
+    assert_eq!(app.update_camera(Some(first.clone())), None);
+    assert_eq!(app.update_camera(Some(RgbaLayer::new(size()))), Some(first));
+    assert_eq!(app.update_camera(None), Some(RgbaLayer::new(size())));
 }
 
 #[test]

@@ -3,8 +3,8 @@
 
 use crate::{
     compose::{
-        blend_pixels, check_overlay, compose_rows, copy_pitched_rows, encoded_size, make_opaque, ComposedFrame, FrameError,
-        FrameSize, RgbaLayer,
+        blend_prepared, check_overlay, compose_rows, copy_pitched_rows, encoded_size, make_opaque, ComposedFrame,
+        FrameError, FrameSize, PreparedOverlay, RgbaLayer,
     },
     d3d_device,
     media::{default_bitrate, pcm16, Admission, AudioError, AudioFormat, FramePacer, Timeline},
@@ -193,14 +193,14 @@ pub struct RecordingReport {
 struct Frames {
     live: Option<Arc<Vec<u8>>>,
     frozen: Option<Arc<Vec<u8>>>,
-    overlay: Option<Arc<RgbaLayer>>,
+    overlay: Option<Arc<PreparedOverlay>>,
     /// Recycled live-frame buffer so `read_frame` avoids per-frame allocations
     /// without ever holding the mutex during D3D staging copies or encoding.
     spare: Option<Vec<u8>>,
 }
 
 impl Frames {
-    fn snapshot(&self) -> Option<(Arc<Vec<u8>>, Option<Arc<RgbaLayer>>)> {
+    fn snapshot(&self) -> Option<(Arc<Vec<u8>>, Option<Arc<PreparedOverlay>>)> {
         let base = self.frozen.as_ref().or(self.live.as_ref())?;
         Some((Arc::clone(base), self.overlay.as_ref().map(Arc::clone)))
     }
@@ -335,7 +335,8 @@ impl Recorder {
         if let Some(layer) = &overlay {
             check_overlay(self.shared.size, layer)?;
         }
-        self.shared.frames().overlay = overlay.map(Arc::new);
+        // Its bounds are found once, off this (UI) thread, by the first frame that blends it.
+        self.shared.frames().overlay = overlay.map(|layer| Arc::new(PreparedOverlay::new(layer)));
         Ok(())
     }
 
@@ -344,9 +345,7 @@ impl Recorder {
         let media_time = self.position();
         let (base, overlay) = self.shared.frames().snapshot().ok_or(RecorderError::NoSourceFrame)?;
         let mut bgra = (*base).clone();
-        if let Some(overlay) = overlay.as_deref() {
-            blend_pixels(&mut bgra, overlay.pixels());
-        }
+        blend_prepared(&mut bgra, overlay.as_deref());
         make_opaque(&mut bgra);
         Ok(ComposedFrame { size: self.shared.size, bgra, media_time })
     }
@@ -478,9 +477,8 @@ fn encode(
         }
         let Some(due) = pacer.poll(position) else { continue };
         let Some((base, overlay)) = shared.frames().snapshot() else { continue };
-        let overlay_px = overlay.as_deref().map(RgbaLayer::pixels);
         writer.write_video(due.pts, pacer.frame_duration(), |sample| {
-            compose_rows(sample, &base, overlay_px, source_row, encoded_row);
+            compose_rows(sample, &base, overlay.as_deref(), source_row, encoded_row);
         })?;
         shared.written.fetch_add(1, Ordering::Relaxed);
         shared.dropped.fetch_add(due.skipped, Ordering::Relaxed);

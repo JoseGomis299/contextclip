@@ -42,7 +42,7 @@ use recorder_interaction::{FramePoint, PreviewPoint, PreviewRect, Size, render_t
 use recorder_library::{InputEventKind, MouseButtonKind};
 
 use crate::backend::{Frame, RecorderBackend};
-use crate::camera::{CameraFrame, CameraHit, CameraOverlayState, composite_camera_layer, render_camera_window};
+use crate::camera::{CameraFrame, CameraHit, CameraLayerPool, CameraOverlayState, render_camera_window_into};
 use crate::canvas::{CanvasKey, PaletteItem, canvas_key, close_hit, palette_hit};
 use crate::config::{Action, Config};
 use crate::control::{Decision, OneAtATime, RecordingMode, recording_prompt};
@@ -54,7 +54,7 @@ use crate::picker::{PickerEvent, PickerSession, PickerStep};
 use crate::session::ProcessingUpdate;
 use crate::sources::{AudioOnlyMode, ScreenRect, Source, SourceKind};
 use crate::toolbar::{ToolbarItem, ToolbarSnapshot, ToolbarState, render_toolbar};
-use crate::pixels::{compose_picker_window, premultiplied_bgra};
+use crate::pixels::{compose_picker_window, window_layer_is_video_layer};
 use annotation::{Canvas, HoverTip};
 use camera::{CameraCapture, CameraDevice, list_cameras};
 use control::{AppDecider, Answer, ControlPipe, RemoteStart};
@@ -168,6 +168,10 @@ struct CameraWindow {
     last_frame: Option<Arc<CameraFrame>>,
     last_seq: u64,
     esc_hotkey_registered: bool,
+    /// Recycles the 1080p video layers composited per camera frame.
+    layers: CameraLayerPool,
+    /// A drag moved the box; the next camera tick sends it to the video.
+    video_stale: bool,
 }
 
 struct Picker {
@@ -394,6 +398,18 @@ fn capture_choices_preserve_tray_source_order() {
     assert_eq!(choices[desktop.len()..], AudioOnlyMode::ALL.map(Source::audio_only));
 }
 
+/// See [`App::mapping`]; a free function so hot paths can borrow app fields disjointly.
+fn source_mapping(controller: &Controller<Box<dyn RecorderBackend>>, screen: Size) -> SourceMapping {
+    let backend = controller.backend();
+    let frame = backend.frame_size();
+    let bounds = match backend.selected_source() {
+        Some(source) => desktop::current_bounds(source, frame),
+        None => ScreenRect { x: 0, y: 0, width: screen.width(), height: screen.height() },
+    };
+    let shown = Size::new(bounds.width.max(1), bounds.height.max(1)).expect("non-zero");
+    SourceMapping::new(bounds, frame.unwrap_or(shown))
+}
+
 fn same_target(a: &Source, b: &Source) -> bool {
     a.handle == b.handle && match (&a.kind, &b.kind) {
         (SourceKind::Monitor { .. }, SourceKind::Monitor { .. }) => true,
@@ -579,14 +595,7 @@ impl App {
     /// The selected source on screen now, and the frames it records (its
     /// on-screen size while idle). Overlays cover exactly these bounds.
     fn mapping(&self) -> SourceMapping {
-        let backend = self.controller.backend();
-        let frame = backend.frame_size();
-        let bounds = match backend.selected_source() {
-            Some(source) => desktop::current_bounds(source, frame),
-            None => ScreenRect { x: 0, y: 0, width: self.screen.width(), height: self.screen.height() },
-        };
-        let shown = Size::new(bounds.width.max(1), bounds.height.max(1)).expect("non-zero");
-        SourceMapping::new(bounds, frame.unwrap_or(shown))
+        source_mapping(&self.controller, self.screen)
     }
 
     fn request(&mut self, request: Request) {
@@ -797,19 +806,23 @@ impl App {
     }
 
     fn tick_trail(&mut self) {
+        {
+            let Some(trail) = self.trail.as_mut() else { return };
+            let mut at = POINT::default();
+            // SAFETY: writes into a local POINT.
+            if unsafe { GetCursorPos(&mut at) }.is_ok() && trail.points.back().is_none_or(|(last, _)| *last != (at.x, at.y)) {
+                trail.points.push_back(((at.x, at.y), Instant::now()));
+            }
+            while trail.points.front().is_some_and(|(_, when)| when.elapsed() >= recorder_interaction::TRAIL_LIFETIME) {
+                trail.points.pop_front();
+            }
+            if trail.points.is_empty() && !trail.visible {
+                return;
+            }
+        }
+        // Only a trail with something to draw or clear pays for the source lookup.
         let video = self.mapping();
         let Some(trail) = self.trail.as_mut() else { return };
-        let mut at = POINT::default();
-        // SAFETY: writes into a local POINT.
-        if unsafe { GetCursorPos(&mut at) }.is_ok() && trail.points.back().is_none_or(|(last, _)| *last != (at.x, at.y)) {
-            trail.points.push_back(((at.x, at.y), Instant::now()));
-        }
-        while trail.points.front().is_some_and(|(_, when)| when.elapsed() >= recorder_interaction::TRAIL_LIFETIME) {
-            trail.points.pop_front();
-        }
-        if trail.points.is_empty() && !trail.visible {
-            return;
-        }
         trail.visible = !trail.points.is_empty();
         // Cursor positions are screen pixels: the overlay window wants them
         // relative to itself, the video wants frame pixels of the source.
@@ -819,10 +832,14 @@ impl App {
         let window = trail.window;
         let on_window = points(&|x, y| window.to_window(x, y).map(|(x, y)| FramePoint { x, y }));
         let layer = render_trail(&on_window, trail.overlay.size());
-        if let Err(error) = trail.overlay.present(&premultiplied_bgra(&layer)) {
+        if let Err(error) = trail.overlay.present_layer(&layer) {
             log(&format!("trail draw failed: {error}"));
         }
-        let in_video = render_trail(&points(&|x, y| video.to_frame(x, y)), video.frame());
+        let in_video = if window_layer_is_video_layer(&window, trail.overlay.size(), &video) {
+            layer
+        } else {
+            render_trail(&points(&|x, y| video.to_frame(x, y)), video.frame())
+        };
         let visible = trail.visible;
         self.controller.update_trail(visible.then_some(in_video));
     }
@@ -931,6 +948,8 @@ impl App {
                     last_frame: None,
                     last_seq: 0,
                     esc_hotkey_registered: false,
+                    layers: CameraLayerPool::default(),
+                    video_stale: false,
                 });
                 self.redraw_camera(true);
                 // SAFETY: timer on our own window, killed in `close_camera`.
@@ -967,27 +986,35 @@ impl App {
         });
         if changed {
             self.redraw_camera(true);
+        } else if self.camera.as_ref().is_some_and(|cam| cam.video_stale) {
+            self.push_camera_video();
         }
     }
 
     fn redraw_camera(&mut self, update_video: bool) {
-        let video = self.mapping();
-        let (frame_to_push, rect, fullscreen) = {
-            let Some(cam) = self.camera.as_mut() else { return };
-            let rect = cam.state.rect();
-            let fullscreen = cam.state.is_fullscreen();
-            cam.overlay.set_bounds(rect);
-            let bgra = render_camera_window(cam.last_frame.as_deref(), cam.overlay.size(), fullscreen, cam.hovered);
-            if let Err(error) = cam.overlay.present(&bgra) {
-                log(&format!("camera draw failed: {error}"));
-            }
-            let push = if update_video { cam.last_frame.clone() } else { None };
-            (push, rect, fullscreen)
-        };
-        if let Some(frame) = frame_to_push {
-            let layer = composite_camera_layer(&frame, rect, fullscreen, &video);
-            self.controller.update_camera(layer);
+        let Some(cam) = self.camera.as_mut() else { return };
+        let rect = cam.state.rect();
+        let fullscreen = cam.state.is_fullscreen();
+        cam.overlay.set_bounds(rect);
+        let (size, frame, hovered) = (cam.overlay.size(), cam.last_frame.as_deref(), cam.hovered);
+        let drawn = cam.overlay.present_with(|pixels| render_camera_window_into(frame, size, fullscreen, hovered, pixels));
+        if let Err(error) = drawn {
+            log(&format!("camera draw failed: {error}"));
         }
+        if update_video {
+            self.push_camera_video();
+        }
+    }
+
+    /// Composites the latest camera frame at the box's place into the video.
+    fn push_camera_video(&mut self) {
+        let video = self.mapping();
+        let Some(cam) = self.camera.as_mut() else { return };
+        cam.video_stale = false;
+        let Some(frame) = cam.last_frame.clone() else { return };
+        let layer = cam.layers.composite(&frame, cam.state.rect(), cam.state.is_fullscreen(), &video);
+        let previous = self.controller.update_camera(layer);
+        cam.layers.recycle(previous);
     }
 
     fn set_camera_esc_hotkey(&mut self, enable: bool) {
@@ -1090,7 +1117,12 @@ impl App {
                     let bounds = self.monitor_bounds_for(pt.x, pt.y);
                     let moved = self.camera.as_mut().is_some_and(|cam| cam.state.move_pointer(pt.x, pt.y, bounds));
                     if moved {
-                        self.redraw_camera(true);
+                        // The window follows every move; the 1080p video layer
+                        // follows at the camera timer's pace (`tick_camera`).
+                        self.redraw_camera(false);
+                        if let Some(cam) = self.camera.as_mut() {
+                            cam.video_stale = true;
+                        }
                     }
                 } else {
                     let changed = self.camera.as_mut().is_some_and(|cam| {
@@ -1193,7 +1225,7 @@ impl App {
             tip.set(text.as_deref());
         }
         let layer = render_toolbar(toolbar.state.orientation(), snapshot);
-        if let Err(error) = toolbar.overlay.present(&premultiplied_bgra(&layer)) {
+        if let Err(error) = toolbar.overlay.present_layer(&layer) {
             log(&format!("toolbar draw failed: {error}"));
         }
     }
@@ -1322,15 +1354,13 @@ impl App {
     }
 
     fn tick_input_hud(&mut self) {
-        let video = self.mapping();
         let suppress_all = self.picker.is_some();
+        let screen = self.screen;
         let Some(hud) = self.input_hud.as_mut() else { return };
-        let canvas_bounds = self.canvas.as_ref().and_then(|canvas| {
-            let mut bounds = RECT::default();
-            // SAFETY: the canvas window is live; bounds is a writable out parameter.
-            unsafe { GetWindowRect(canvas.overlay.hwnd(), &mut bounds) }.ok()?;
-            Some(bounds)
-        });
+        // Runs every 33 ms on the thread of the low-level input hooks: look up
+        // the source (DWM calls for windows) and the canvas only when needed.
+        let mut video: Option<SourceMapping> = None;
+        let mut canvas_bounds: Option<Option<RECT>> = None;
         let now = Instant::now();
         let mut recorded_events = Vec::new();
         for event in hud.hooks.drain() {
@@ -1339,6 +1369,13 @@ impl App {
             }
             match event {
                 RawInput::Click { x, y, button } => {
+                    let canvas_bounds = *canvas_bounds.get_or_insert_with(|| {
+                        let canvas = self.canvas.as_ref()?;
+                        let mut bounds = RECT::default();
+                        // SAFETY: the canvas window is live; bounds is a writable out parameter.
+                        unsafe { GetWindowRect(canvas.overlay.hwnd(), &mut bounds) }.ok()?;
+                        Some(bounds)
+                    });
                     let on_toolbar = self.toolbar.as_ref().is_some_and(|tb| tb.state.covers_click(tb.rect, x, y));
                     let on_camera = self.camera.as_ref().is_some_and(|cam| cam.state.covers_click(x, y));
                     let on_canvas_controls = canvas_bounds.is_some_and(|b| {
@@ -1347,6 +1384,7 @@ impl App {
                     });
                     if !on_toolbar && !on_camera && !on_canvas_controls {
                         hud.state.push_click(x, y, button, now);
+                        let video = video.get_or_insert_with(|| source_mapping(&self.controller, screen));
                         if let Some(frame_pt) = video.to_frame(x, y) {
                             let btn = match button {
                                 MouseButton::Left => MouseButtonKind::Left,
@@ -1382,14 +1420,19 @@ impl App {
             return;
         }
         hud.visible = !hud.state.is_empty();
+        let video = video.unwrap_or_else(|| source_mapping(&self.controller, screen));
         let window = hud.window;
         let on_window = render_input_hud(&hud.state, now, hud.overlay.size(), |x, y| {
             window.to_window(x, y).map(|(x, y)| FramePoint { x, y })
         });
-        if let Err(error) = hud.overlay.present(&premultiplied_bgra(&on_window)) {
+        if let Err(error) = hud.overlay.present_layer(&on_window) {
             log(&format!("input hud draw failed: {error}"));
         }
-        let in_video = render_input_hud(&hud.state, now, video.frame(), |x, y| video.to_frame(x, y));
+        let in_video = if window_layer_is_video_layer(&window, hud.overlay.size(), &video) {
+            on_window
+        } else {
+            render_input_hud(&hud.state, now, video.frame(), |x, y| video.to_frame(x, y))
+        };
         let visible = hud.visible;
         self.controller.update_input_hud(visible.then_some(in_video));
     }
@@ -1516,7 +1559,7 @@ impl App {
 
     fn open_picker(&mut self, frame: Frame) {
         match Overlay::create(Kind::Interactive, self.mapping().bounds()) {
-            Ok(overlay) => {
+            Ok(mut overlay) => {
                 let session = PickerSession::open(frame, PreviewRect::new(0, 0, overlay.size()));
                 let window = compose_picker_window(session.frame(), None, overlay.size());
                 if let Err(error) = overlay.present(&window) {
@@ -1546,7 +1589,7 @@ impl App {
             WM_KEYDOWN if wparam.0 == usize::from(VK_ESCAPE.0) => PickerEvent::Escape,
             _ => return false,
         };
-        let Some(Picker { overlay, session }) = self.picker.take() else { return false };
+        let Some(Picker { mut overlay, session }) = self.picker.take() else { return false };
         let before = session.selection();
         match session.handle(event) {
             PickerStep::Open(session) => {

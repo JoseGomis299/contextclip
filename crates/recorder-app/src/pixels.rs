@@ -4,6 +4,15 @@
 use recorder_interaction::{PixelRect, RgbaLayer, Size};
 
 use crate::backend::Frame;
+use crate::mapping::SourceMapping;
+
+/// Whether an overlay window of `window_size` placed by `window` shows exactly
+/// the video layer of `video`: same bounds and a one-to-one frame. Then a
+/// layer rendered for the window serves the video too.
+pub fn window_layer_is_video_layer(window: &SourceMapping, window_size: Size, video: &SourceMapping) -> bool {
+    let (bounds, frame) = (video.bounds(), video.frame());
+    window.bounds() == bounds && window_size == frame && (bounds.width, bounds.height) == (frame.width(), frame.height())
+}
 
 fn mul(c: u8, a: u8) -> u8 {
     ((u32::from(c) * u32::from(a) + 127) / 255) as u8
@@ -15,34 +24,88 @@ fn premultiply(px: &[u8]) -> [u8; 4] {
 
 /// Straight RGBA to premultiplied BGRA, same layout.
 pub fn premultiplied_bgra(layer: &RgbaLayer) -> Vec<u8> {
-    let mut out = Vec::with_capacity(layer.pixels().len());
-    for px in layer.pixels().chunks_exact(4) {
-        out.extend_from_slice(&premultiply(px));
-    }
+    let mut out = vec![0; layer.pixels().len()];
+    premultiply_into(layer, &mut out);
     out
+}
+
+/// [`premultiplied_bgra`] written over every byte of `out` (same length),
+/// e.g. straight into a retained window surface.
+pub fn premultiply_into(layer: &RgbaLayer, out: &mut [u8]) {
+    assert_eq!(out.len(), layer.pixels().len(), "overlay buffer size");
+    const ALPHAS: u128 = u128::from_le_bytes([0, 0, 0, 0xFF, 0, 0, 0, 0xFF, 0, 0, 0, 0xFF, 0, 0, 0, 0xFF]);
+    let whole = out.len() / 16 * 16;
+    let (src, src_rest) = layer.pixels().split_at(whole);
+    let (dst, dst_rest) = out.split_at_mut(whole);
+    // Overlays are mostly transparent: four clear pixels at a time need one test.
+    for (dst, src) in dst.chunks_exact_mut(16).zip(src.chunks_exact(16)) {
+        if u128::from_le_bytes(src.try_into().expect("16 bytes")) & ALPHAS == 0 {
+            dst.fill(0);
+        } else {
+            premultiply_pixels(src, dst);
+        }
+    }
+    premultiply_pixels(src_rest, dst_rest);
+}
+
+fn premultiply_pixels(src: &[u8], dst: &mut [u8]) {
+    for (dst, px) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+        let rgba = u32::from_le_bytes([px[0], px[1], px[2], px[3]]);
+        // Transparent and opaque pixels need no division.
+        let bgra = match rgba >> 24 {
+            0 => 0,
+            255 => (rgba & 0xFF00_FF00) | ((rgba >> 16) & 0xFF) | ((rgba & 0xFF) << 16),
+            _ => u32::from_le_bytes(premultiply(px)),
+        };
+        dst.copy_from_slice(&bgra.to_le_bytes());
+    }
 }
 
 /// `top` over `bottom`, both straight RGBA. Mismatched sizes keep `top`.
 pub fn blend_over(bottom: &RgbaLayer, top: &RgbaLayer) -> RgbaLayer {
-    if bottom.size() != top.size() {
-        return top.clone();
+    blend_stack(&[bottom, top]).expect("two layers")
+}
+
+/// `layers` (bottom to top) folded with [`blend_over`], into one new buffer.
+/// `None` without layers.
+pub fn blend_stack(layers: &[&RgbaLayer]) -> Option<RgbaLayer> {
+    // A size mismatch keeps the upper layer alone, so only the same-size run
+    // ending at the top contributes.
+    let start = (1..layers.len()).rev().find(|&i| layers[i].size() != layers[i - 1].size()).unwrap_or(0);
+    let (bottom, above) = layers.get(start..)?.split_first()?;
+    let mut out = bottom.pixels().to_vec();
+    for top in above {
+        blend_into(&mut out, top.pixels());
     }
-    let mut out = Vec::with_capacity(top.pixels().len());
-    for (b, t) in bottom.pixels().chunks_exact(4).zip(top.pixels().chunks_exact(4)) {
+    Some(RgbaLayer::from_pixels(bottom.size(), out).expect("same size"))
+}
+
+/// Straight-alpha `top` over the straight-alpha pixels of `out`, in place.
+fn blend_into(out: &mut [u8], top: &[u8]) {
+    for (b, t) in out.chunks_exact_mut(4).zip(top.chunks_exact(4)) {
         let (ta, ba) = (u32::from(t[3]), u32::from(b[3]));
+        // Exact shortcuts of the formula below: a clear top keeps the bottom
+        // (clear stays all-zero), an opaque top replaces it.
+        match ta {
+            0 if ba != 0 => continue,
+            0 => {
+                b.fill(0);
+                continue;
+            }
+            255 => {
+                b.copy_from_slice(t);
+                continue;
+            }
+            _ => {}
+        }
         let below = ba * (255 - ta);
         let alpha_255 = ta * 255 + below;
-        if alpha_255 == 0 {
-            out.extend_from_slice(&[0; 4]);
-            continue;
-        }
         for i in 0..3 {
             let c = u32::from(t[i]) * ta * 255 + u32::from(b[i]) * below;
-            out.push(((c + alpha_255 / 2) / alpha_255) as u8);
+            b[i] = ((c + alpha_255 / 2) / alpha_255) as u8;
         }
-        out.push(((alpha_255 + 127) / 255) as u8);
+        b[3] = ((alpha_255 + 127) / 255) as u8;
     }
-    RgbaLayer::from_pixels(top.size(), out).expect("same size")
 }
 
 /// The BGRA pixels of `region` of `frame`, row-major; `None` if the frame has

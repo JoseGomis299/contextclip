@@ -110,3 +110,38 @@ fn renders_click_ripples_with_distinct_colors_and_keystroke_pill() {
     });
     assert!(bottom_has_ink, "expected crisp keycap glyph pixels near bottom center");
 }
+
+/// Per-tick UI work of a typing HUD at 1080p: before (render for window and
+/// video, premultiply into a fresh Vec) vs after (render once, premultiply into
+/// a retained surface). Timing only; run with `--release -- --ignored --nocapture`.
+#[test]
+#[ignore = "micro-benchmark"]
+fn bench_input_hud_tick_at_1080p() {
+    use recorder_app::pixels::{premultiplied_bgra, premultiply_into};
+    let size = Size::new(1920, 1080).unwrap();
+    let map = |x: i32, y: i32| Some(FramePoint { x: x as u32, y: y as u32 });
+    let mut hud = InputHudState::default();
+    let now = Instant::now();
+    hud.push_click(900, 500, MouseButton::Left, now);
+    for ch in "hello".chars() {
+        hud.push_key(KeyToken::Char(ch), now);
+    }
+    let at = now + Duration::from_millis(50);
+    const TICKS: u32 = 30;
+    let started = Instant::now();
+    for _ in 0..TICKS {
+        let on_window = render_input_hud(&hud, at, size, map);
+        std::hint::black_box(premultiplied_bgra(&on_window));
+        std::hint::black_box(render_input_hud(&hud, at, size, map));
+    }
+    let before = started.elapsed() / TICKS;
+    let mut surface = vec![0u8; size.width() as usize * size.height() as usize * 4];
+    let started = Instant::now();
+    for _ in 0..TICKS {
+        let layer = render_input_hud(&hud, at, size, map);
+        premultiply_into(&layer, &mut surface);
+        std::hint::black_box((&layer, &surface));
+    }
+    let after = started.elapsed() / TICKS;
+    println!("input hud tick at 1080p: before {before:?}, after {after:?}");
+}

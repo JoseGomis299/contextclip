@@ -419,8 +419,22 @@ pub fn render_camera_window(
     fullscreen: bool,
     hovered: Option<CameraHit>,
 ) -> Vec<u8> {
+    let mut out = vec![0u8; size.width() as usize * size.height() as usize * 4];
+    render_camera_window_into(frame, size, fullscreen, hovered, &mut out);
+    out
+}
+
+/// [`render_camera_window`] written over every byte of `out`, e.g. straight
+/// into the window's retained surface.
+pub fn render_camera_window_into(
+    frame: Option<&CameraFrame>,
+    size: Size,
+    fullscreen: bool,
+    hovered: Option<CameraHit>,
+    out: &mut [u8],
+) {
     let (w, h) = (size.width(), size.height());
-    let mut out = vec![0u8; w as usize * h as usize * 4];
+    assert_eq!(out.len(), w as usize * h as usize * 4, "camera window buffer size");
     let radius = if fullscreen { 0 } else { PIP_CORNER_RADIUS };
     let border_px = if fullscreen { 0 } else { 2 };
     let border_bgra: [u8; 4] = if hovered.is_some_and(CameraHit::is_resize) {
@@ -451,10 +465,11 @@ pub fn render_camera_window(
             let src_row_off = y_lut[y as usize] * sw * 4;
             let dst_row_off = y as usize * w as usize * 4;
             for x in 0..w {
+                let d = dst_row_off + x as usize * 4;
                 if !inside_rounded(x, y, w, h, radius) {
+                    out[d..d + 4].fill(0);
                     continue;
                 }
-                let d = dst_row_off + x as usize * 4;
                 if on_rounded_border(x, y, w, h, radius, border_px) {
                     out[d..d + 4].copy_from_slice(&premul_border);
                     continue;
@@ -482,10 +497,11 @@ pub fn render_camera_window(
         for y in 0..h {
             let dst_row_off = y as usize * w as usize * 4;
             for x in 0..w {
+                let d = dst_row_off + x as usize * 4;
                 if !inside_rounded(x, y, w, h, radius) {
+                    out[d..d + 4].fill(0);
                     continue;
                 }
-                let d = dst_row_off + x as usize * 4;
                 if on_rounded_border(x, y, w, h, radius, border_px) {
                     out[d..d + 4].copy_from_slice(&premul_border);
                     continue;
@@ -501,7 +517,6 @@ pub fn render_camera_window(
             }
         }
     }
-    out
 }
 
 /// Composites `frame` into a full-frame straight-RGBA overlay layer aligned
@@ -513,6 +528,86 @@ pub fn composite_camera_layer(
     fullscreen: bool,
     mapping: &SourceMapping,
 ) -> Option<RgbaLayer> {
+    composite_camera(frame, camera_rect, fullscreen, mapping, |len| vec![0; len]).map(|(layer, _)| layer)
+}
+
+/// Frame pixels `x0..x1` × `y0..y1` a composite may have painted.
+#[derive(Clone, Copy, Debug)]
+struct Painted {
+    x0: u32,
+    y0: u32,
+    x1: u32,
+    y1: u32,
+}
+
+/// Recycles camera video layers: a 1080p layer per camera frame otherwise
+/// costs a zeroed full-frame allocation. The layer the video replaces comes
+/// back through [`CameraLayerPool::recycle`]; the next composite clears only
+/// the box that layer painted.
+#[derive(Debug, Default)]
+pub struct CameraLayerPool {
+    spare: Option<(Vec<u8>, Size, Option<Painted>)>,
+    /// What the layer now in the video painted, and the one just composited.
+    live: Option<Painted>,
+    pending: Option<Painted>,
+}
+
+impl CameraLayerPool {
+    /// Same pixels as [`composite_camera_layer`].
+    pub fn composite(
+        &mut self,
+        frame: &CameraFrame,
+        camera_rect: ScreenRect,
+        fullscreen: bool,
+        mapping: &SourceMapping,
+    ) -> Option<RgbaLayer> {
+        let size = mapping.frame();
+        let mut spare = self.spare.take().filter(|(pixels, spare_size, _)| {
+            *spare_size == size && pixels.len() == size.width() as usize * size.height() as usize * 4
+        });
+        let composed = composite_camera(frame, camera_rect, fullscreen, mapping, |len| match spare.take() {
+            Some((mut pixels, _, painted)) => {
+                clear(&mut pixels, size, painted);
+                pixels
+            }
+            None => vec![0; len],
+        });
+        self.spare = spare; // Unused when nothing was painted.
+        self.pending = composed.as_ref().map(|(_, painted)| *painted);
+        composed.map(|(layer, _)| layer)
+    }
+
+    /// Takes back the layer the last composite replaced in the video.
+    pub fn recycle(&mut self, previous: Option<RgbaLayer>) {
+        let painted = std::mem::replace(&mut self.live, self.pending.take());
+        if let Some(layer) = previous {
+            let size = layer.size();
+            self.spare = Some((layer.into_pixels(), size, painted));
+        }
+    }
+}
+
+/// Zeroes what a recycled layer painted; all of it when that is unknown.
+fn clear(pixels: &mut [u8], size: Size, painted: Option<Painted>) {
+    let Some(p) = painted else {
+        pixels.fill(0);
+        return;
+    };
+    let stride = size.width() as usize * 4;
+    for y in p.y0..p.y1 {
+        let row = y as usize * stride;
+        pixels[row + p.x0 as usize * 4..row + p.x1 as usize * 4].fill(0);
+    }
+}
+
+/// `buffer(len)` returns `len` zeroed bytes.
+fn composite_camera(
+    frame: &CameraFrame,
+    camera_rect: ScreenRect,
+    fullscreen: bool,
+    mapping: &SourceMapping,
+    buffer: impl FnOnce(usize) -> Vec<u8>,
+) -> Option<(RgbaLayer, Painted)> {
     if frame.width == 0
         || frame.height == 0
         || frame.rgba.len() != frame.width as usize * frame.height as usize * 4
@@ -556,7 +651,7 @@ pub fn composite_camera_layer(
     let y_lut = build_lut(cy, ch, box_h, frame.height);
     let radius = if fullscreen { 0 } else { PIP_CORNER_RADIUS };
 
-    let mut pixels = vec![0u8; fw as usize * fh as usize * 4];
+    let mut pixels = buffer(fw as usize * fh as usize * 4);
     let sw = frame.width as usize;
     let fw_us = fw as usize;
 
@@ -575,5 +670,6 @@ pub fn composite_camera_layer(
         }
     }
 
-    RgbaLayer::from_pixels(mapping.frame(), pixels)
+    let painted = Painted { x0: clip_x0, y0: clip_y0, x1: clip_x1, y1: clip_y1 };
+    RgbaLayer::from_pixels(mapping.frame(), pixels).map(|layer| (layer, painted))
 }

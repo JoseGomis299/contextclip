@@ -8,7 +8,7 @@ use recorder_interaction::{ComposedFrame, RegionCapture, RgbaLayer, Size};
 use recorder_library::InputEventKind;
 
 use crate::backend::{BackendError, Frame, RecorderBackend};
-use crate::pixels::blend_over;
+use crate::pixels::blend_stack;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
@@ -98,6 +98,8 @@ pub struct Controller<B> {
     marks: Option<RgbaLayer>,
     trail: Option<RgbaLayer>,
     input_hud: Option<RgbaLayer>,
+    /// The backend shows exactly the current layers, so clearing an absent one is a no-op.
+    synced: bool,
 }
 
 impl<B: RecorderBackend> Controller<B> {
@@ -111,7 +113,7 @@ impl<B: RecorderBackend> Controller<B> {
             camera: false,
             audio_only: false,
         };
-        Self { backend, screen, state, camera: None, marks: None, trail: None, input_hud: None }
+        Self { backend, screen, state, camera: None, marks: None, trail: None, input_hud: None, synced: false }
     }
 
     pub fn state(&self) -> ShellState {
@@ -132,6 +134,9 @@ impl<B: RecorderBackend> Controller<B> {
             Request::ToggleRecording if phase == Phase::Idle => {
                 self.backend.start()?;
                 self.state.phase = Phase::Recording;
+                // A new recording starts without an overlay; layers kept while idle still need sending.
+                let blank = self.layers().next().is_none();
+                self.synced = blank;
                 self.state.audio_only = self.backend.is_audio_only();
                 Ok(Outcome::Started)
             }
@@ -224,28 +229,33 @@ impl<B: RecorderBackend> Controller<B> {
         Ok(self.backend.screenshot(capture)?)
     }
 
-    /// Replaces the webcam Picture-in-Picture / fullscreen layer sent to the video.
-    pub fn update_camera(&mut self, camera: Option<RgbaLayer>) {
-        self.camera = camera;
-        self.push_overlay();
+    /// Replaces the webcam Picture-in-Picture / fullscreen layer sent to the
+    /// video, handing back the replaced layer so its buffer can be reused.
+    pub fn update_camera(&mut self, camera: Option<RgbaLayer>) -> Option<RgbaLayer> {
+        let previous = std::mem::replace(&mut self.camera, camera);
+        self.layer_changed(previous.is_some() || self.camera.is_some());
+        previous
     }
 
     /// Replaces the canvas layer sent to the video.
     pub fn update_marks(&mut self, marks: Option<RgbaLayer>) {
+        let changed = self.marks.is_some() || marks.is_some();
         self.marks = marks;
-        self.push_overlay();
+        self.layer_changed(changed);
     }
 
     /// Replaces the cursor trail layer sent to the video.
     pub fn update_trail(&mut self, trail: Option<RgbaLayer>) {
+        let changed = self.trail.is_some() || trail.is_some();
         self.trail = trail;
-        self.push_overlay();
+        self.layer_changed(changed);
     }
 
     /// Replaces the click-ripple & keystroke HUD layer sent to the video.
     pub fn update_input_hud(&mut self, input_hud: Option<RgbaLayer>) {
+        let changed = self.input_hud.is_some() || input_hud.is_some();
         self.input_hud = input_hud;
-        self.push_overlay();
+        self.layer_changed(changed);
     }
 
     /// Records a structured click/keystroke event only while actively recording
@@ -291,17 +301,28 @@ impl<B: RecorderBackend> Controller<B> {
         })
     }
 
+    /// Layers bottom to top.
+    fn layers(&self) -> impl Iterator<Item = &RgbaLayer> {
+        [&self.camera, &self.trail, &self.input_hud, &self.marks].into_iter().flatten()
+    }
+
+    /// `changed` is false when an absent layer was cleared again: the HUD and
+    /// camera clear theirs on every UI sync, which needs no 1080p recomposite.
+    fn layer_changed(&mut self, changed: bool) {
+        if changed || !self.synced {
+            self.push_overlay();
+        }
+    }
+
     fn push_overlay(&mut self) {
         if self.state.phase == Phase::Idle {
+            self.synced = false;
             return;
         }
-        let mut combined: Option<RgbaLayer> = None;
-        for layer in [&self.camera, &self.trail, &self.input_hud, &self.marks].into_iter().flatten() {
-            combined = Some(match combined {
-                Some(bottom) => blend_over(&bottom, layer),
-                None => layer.clone(),
-            });
-        }
+        let layers: Vec<&RgbaLayer> = self.layers().collect();
+        // The backend owns what it is given, so one layer alone is copied once.
+        let combined = blend_stack(&layers);
         self.backend.set_overlay(combined);
+        self.synced = true;
     }
 }

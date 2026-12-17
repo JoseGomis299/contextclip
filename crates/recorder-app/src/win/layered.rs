@@ -17,9 +17,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{Error, Result, w};
 
-use recorder_interaction::{PixelRect, Size};
+use recorder_interaction::{PixelRect, RgbaLayer, Size};
 
 use super::{CAMERA_CLASS, OVERLAY_CLASS, TOOLBAR_CLASS, instance};
+use crate::pixels::premultiply_into;
 use crate::sources::ScreenRect;
 
 
@@ -40,6 +41,8 @@ pub struct Overlay {
     hwnd: HWND,
     size: Size,
     origin: POINT,
+    /// Retained source surface for [`Overlay::present`], reused while the size holds.
+    surface: Option<Dib>,
 }
 
 impl Overlay {
@@ -66,7 +69,7 @@ impl Overlay {
         let hwnd = unsafe {
             CreateWindowExW(style, class, w!("Video Prompting overlay"), WS_POPUP, origin.x, origin.y, width, height, None, None, Some(instance()), None)?
         };
-        let overlay = Self { hwnd, size, origin };
+        let overlay = Self { hwnd, size, origin, surface: None };
         // SAFETY: `hwnd` is a live window owned by this thread.
         unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)? };
         Ok(overlay)
@@ -88,8 +91,23 @@ impl Overlay {
     }
 
     /// Shows the window with `bgra` (premultiplied, sized to the overlay).
-    pub fn present(&self, bgra: &[u8]) -> Result<()> {
-        self.present_dib(&Dib::new(self.size, Some(bgra))?, None)
+    pub fn present(&mut self, bgra: &[u8]) -> Result<()> {
+        assert_eq!(bgra.len(), self.size.width() as usize * self.size.height() as usize * 4, "overlay buffer size");
+        self.present_with(|pixels| pixels.copy_from_slice(bgra))
+    }
+
+    /// Shows the window with a straight-RGBA `layer` sized to the overlay,
+    /// premultiplied straight into the retained surface.
+    pub fn present_layer(&mut self, layer: &RgbaLayer) -> Result<()> {
+        assert_eq!(layer.size(), self.size, "overlay buffer size");
+        self.present_with(|pixels| premultiply_into(layer, pixels))
+    }
+
+    /// `fill` must write every byte of the overlay's premultiplied BGRA.
+    pub(super) fn present_with(&mut self, fill: impl FnOnce(&mut [u8])) -> Result<()> {
+        fill(surface_for(&mut self.surface, self.size)?.pixels_mut());
+        let surface = self.surface.as_ref().expect("surface just prepared");
+        self.present_dib(surface, None)
     }
 
     /// First paint is full. Subsequent paints may upload only `dirty`.
@@ -151,8 +169,24 @@ pub(super) struct Dib {
     bits: NonNull<u8>,
 }
 
+/// The surface in `slot`, created only when missing or of another size.
+fn surface_for(slot: &mut Option<Dib>, size: Size) -> Result<&mut Dib> {
+    if slot.as_ref().is_none_or(|dib| dib.size != size) {
+        *slot = None; // Release the old GDI objects before allocating new ones.
+        *slot = Some(Dib::new(size, None)?);
+    }
+    Ok(slot.as_mut().expect("surface just created"))
+}
+
+#[cfg(test)]
+thread_local! {
+    static DIBS_CREATED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Dib {
     pub(super) fn new(size: Size, bgra: Option<&[u8]>) -> Result<Self> {
+        #[cfg(test)]
+        DIBS_CREATED.with(|count| count.set(count.get() + 1));
         let (width, height) = (size.width() as i32, size.height() as i32);
         let len = width as usize * height as usize * 4;
         if let Some(bgra) = bgra {
@@ -227,5 +261,32 @@ impl Drop for Overlay {
     fn drop(&mut self) {
         // SAFETY: the window belongs to this thread and is destroyed once.
         let _ = unsafe { DestroyWindow(self.hwnd) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn created() -> usize {
+        DIBS_CREATED.with(std::cell::Cell::get)
+    }
+
+    #[test]
+    fn repeated_presents_of_one_size_reuse_a_single_surface() {
+        let mut slot = None;
+        let small = Size::new(4, 2).unwrap();
+        let before = created();
+        for frame in 0..30u8 {
+            let pixels = surface_for(&mut slot, small).unwrap().pixels_mut();
+            pixels.fill(frame);
+            assert!(pixels.iter().all(|&byte| byte == frame));
+        }
+        assert_eq!(created() - before, 1, "one DIB for 30 same-size presents");
+
+        let wide = Size::new(8, 2).unwrap();
+        let resized = surface_for(&mut slot, wide).unwrap();
+        assert_eq!((resized.size, resized.pixels_mut().len()), (wide, 8 * 2 * 4));
+        assert_eq!(created() - before, 2, "a new size makes exactly one new DIB");
     }
 }

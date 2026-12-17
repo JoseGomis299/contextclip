@@ -1,6 +1,7 @@
 use recorder_app::camera::{
     CameraFrame, CameraHit, CameraOverlayState, DEFAULT_HEIGHT, DEFAULT_MARGIN, DEFAULT_WIDTH, MIN_HEIGHT,
-    MIN_WIDTH, composite_camera_layer, cover_crop_region, render_camera_window,
+    MIN_WIDTH, CameraLayerPool, composite_camera_layer, cover_crop_region, render_camera_window,
+    render_camera_window_into,
 };
 use recorder_app::mapping::SourceMapping;
 use recorder_app::sources::ScreenRect;
@@ -174,4 +175,92 @@ fn cover_crop_and_compositing_handle_rounded_pip_fullscreen_and_window_clipping(
     // Pixel (10, 10) in window space -> transparent.
     let outside_idx = (10 * 200 + 10) * 4;
     assert_eq!(layer.pixels()[outside_idx + 3], 0);
+}
+
+fn gradient_frame(width: u32, height: u32) -> CameraFrame {
+    let rgba = (0..width * height).flat_map(|i| [(i * 7 % 256) as u8, (i * 13 % 256) as u8, (i % 256) as u8, 255]).collect();
+    CameraFrame { width, height, rgba }
+}
+
+#[test]
+fn camera_window_renders_identically_into_a_reused_surface() {
+    let frame = gradient_frame(16, 9);
+    let size = Size::new(64, 48).unwrap();
+    let len = 64 * 48 * 4;
+    for (frame, fullscreen, hovered) in [
+        (Some(&frame), false, None),
+        (Some(&frame), true, None),
+        (Some(&frame), false, Some(CameraHit::Left)),
+        (None, false, Some(CameraHit::Body)),
+    ] {
+        let mut surface = vec![0x5A; len];
+        render_camera_window_into(frame, size, fullscreen, hovered, &mut surface);
+        assert_eq!(surface, render_camera_window(frame, size, fullscreen, hovered));
+    }
+}
+
+#[test]
+fn pooled_camera_layers_match_fresh_composites_and_reuse_the_replaced_buffer() {
+    let frame = gradient_frame(32, 18);
+    let mapping = SourceMapping::new(ScreenRect { x: 0, y: 0, width: 400, height: 300 }, Size::new(400, 300).unwrap());
+    let steps = [
+        (ScreenRect { x: 10, y: 10, width: 160, height: 90 }, false),
+        (ScreenRect { x: 30, y: 25, width: 160, height: 90 }, false),
+        (ScreenRect { x: 250, y: 200, width: 200, height: 120 }, false), // clipped by the source edge
+        (ScreenRect { x: 0, y: 0, width: 400, height: 300 }, true),
+        (ScreenRect { x: 900, y: 900, width: 160, height: 90 }, false), // off the source: no layer
+        (ScreenRect { x: 5, y: 120, width: 170, height: 100 }, false),
+        (ScreenRect { x: 6, y: 121, width: 170, height: 100 }, false),
+    ];
+    let mut pool = CameraLayerPool::default();
+    // Stands in for the controller, which hands back the layer it replaces.
+    let mut in_video = None;
+    let mut recycled: Option<*const u8> = None;
+    let mut reused = 0;
+    for (rect, fullscreen) in steps {
+        let layer = pool.composite(&frame, rect, fullscreen, &mapping);
+        assert_eq!(layer, composite_camera_layer(&frame, rect, fullscreen, &mapping), "{rect:?}");
+        let out = layer.as_ref().map(|l| l.pixels().as_ptr());
+        if out.is_some() && out == recycled {
+            reused += 1;
+            recycled = None;
+        }
+        let previous = std::mem::replace(&mut in_video, layer);
+        if let Some(previous) = &previous {
+            recycled = Some(previous.pixels().as_ptr());
+        }
+        pool.recycle(previous);
+    }
+    // Steps 3, 4 and 6 had a replaced layer waiting; 5 painted nothing.
+    assert_eq!(reused, 3);
+
+    // A spare of another frame size is never reused.
+    let other = SourceMapping::new(ScreenRect { x: 0, y: 0, width: 200, height: 100 }, Size::new(200, 100).unwrap());
+    let rect = ScreenRect { x: 10, y: 10, width: 160, height: 90 };
+    assert_eq!(pool.composite(&frame, rect, false, &other), composite_camera_layer(&frame, rect, false, &other));
+}
+
+/// A 1080p PiP video layer per camera frame: before (fresh zeroed frame each
+/// time) vs after (pooled). Timing only; run with `--release -- --ignored --nocapture`.
+#[test]
+#[ignore = "micro-benchmark"]
+fn bench_camera_layer_at_1080p() {
+    let frame = gradient_frame(640, 360);
+    let mapping = SourceMapping::new(screen(), Size::new(1920, 1080).unwrap());
+    let rect = |i: i32| ScreenRect { x: 1500 - i, y: 850, width: 320, height: 180 };
+    const RUNS: i32 = 30;
+    let started = std::time::Instant::now();
+    for i in 0..RUNS {
+        std::hint::black_box(composite_camera_layer(&frame, rect(i), false, &mapping));
+    }
+    let before = started.elapsed() / RUNS as u32;
+    let mut pool = CameraLayerPool::default();
+    let mut in_video = None;
+    let started = std::time::Instant::now();
+    for i in 0..RUNS {
+        let layer = pool.composite(&frame, rect(i), false, &mapping);
+        pool.recycle(std::mem::replace(&mut in_video, layer));
+    }
+    let after = started.elapsed() / RUNS as u32;
+    println!("camera layer at 1080p: before {before:?}, after {after:?}");
 }
