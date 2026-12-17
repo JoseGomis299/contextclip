@@ -139,7 +139,8 @@ impl HoverTip {
         let mut tip = Self {
             hwnd,
             tool: TTTOOLINFOW {
-                cbSize: std::mem::size_of::<TTTOOLINFOW>() as u32,
+                // TTTOOLINFOW_V2_SIZE: the v5 common controls reject the v6-only lpReserved tail.
+                cbSize: std::mem::offset_of!(TTTOOLINFOW, lpReserved) as u32,
                 hwnd: owner,
                 uFlags: TTF_TRACK | TTF_TRANSPARENT,
                 uId: 1,
@@ -196,5 +197,66 @@ impl Drop for HoverTip {
     fn drop(&mut self) {
         // SAFETY: destroyed on its creating UI thread while the tool text still lives.
         let _ = unsafe { DestroyWindow(self.hwnd) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::controller::Phase;
+    use crate::toolbar::{ToolbarItem, ToolbarSnapshot};
+    use windows::Win32::UI::Controls::TTM_GETTEXTW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowDisplayAffinity, IsWindowVisible, SW_SHOWNOACTIVATE, ShowWindow,
+    };
+    use windows::core::w;
+
+    struct TestOwner(HWND);
+
+    impl Drop for TestOwner {
+        fn drop(&mut self) {
+            // SAFETY: this test owns the window on its creating thread.
+            let _ = unsafe { DestroyWindow(self.0) };
+        }
+    }
+
+    #[test]
+    #[ignore = "opens a synthetic native tooltip without recording"]
+    fn native_hover_tip_shows_each_control_and_hides_without_recording() {
+        // SAFETY: creates a synthetic, non-activating owner without moving the pointer.
+        let owner = TestOwner(unsafe {
+            let hwnd = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, w!("STATIC"),
+                PCWSTR::null(), WS_POPUP, -32000, -32000, 1, 1, None, None, None, None)
+                .unwrap();
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            hwnd
+        });
+        let mut tip = HoverTip::new(owner.0).unwrap();
+        let config = Config::default();
+        let state = ToolbarSnapshot {
+            phase: Phase::Recording, frozen: false, trail: false, input_overlay: false,
+            camera: false, audio_only: false, hovered: None,
+        };
+        let mut affinity = 0;
+        // SAFETY: live popup and valid output pointer on the creating thread.
+        unsafe { GetWindowDisplayAffinity(tip.hwnd, &mut affinity) }.unwrap();
+        assert_eq!(affinity, WDA_EXCLUDEFROMCAPTURE.0);
+        for item in ToolbarItem::ALL {
+            let expected = item.tooltip(state, &config);
+            tip.set(Some(&expected));
+            let mut text = [0u16; 256];
+            let tool = TTTOOLINFOW { lpszText: PWSTR(text.as_mut_ptr()), ..tip.tool };
+            // SAFETY: synchronous native calls; tool and its destination are live.
+            unsafe {
+                assert!(IsWindowVisible(tip.hwnd).as_bool(), "{item:?}");
+                SendMessageW(tip.hwnd, TTM_GETTEXTW, Some(WPARAM(text.len())),
+                    Some(LPARAM(std::ptr::from_ref(&tool) as isize)));
+            }
+            let len = text.iter().position(|&ch| ch == 0).unwrap();
+            assert_eq!(String::from_utf16_lossy(&text[..len]), expected);
+        }
+        tip.set(None);
+        // SAFETY: the popup is still alive.
+        assert!(!unsafe { IsWindowVisible(tip.hwnd) }.as_bool());
     }
 }
