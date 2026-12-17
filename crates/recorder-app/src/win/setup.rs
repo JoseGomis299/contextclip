@@ -12,6 +12,7 @@ use windows::core::{PCWSTR, w};
 use recorder_audio::CaptureSource;
 
 use crate::control::{Decision, shown};
+use crate::remote_setup::{SetupAnswer, SetupChecks, SetupOptions};
 use crate::sources::{AudioSettings, Source, SourceKind, audio_plan};
 
 use super::{instance, wide};
@@ -25,30 +26,19 @@ const LIVE: i32 = 105;
 const TIMEOUT: isize = 3;
 const TIMER: usize = 1;
 
-#[derive(Clone, Copy)]
-pub(super) struct Options {
-    pub audio: AudioSettings,
-    pub camera: bool,
-}
-
-pub(super) struct Selection {
-    pub index: usize,
-    pub video: Option<Options>,
-    pub live_transcription: bool,
-}
-
 struct Dialog<'a> {
     /// The control-pipe client that opened setup, shown in the title.
     client: &'a str,
     sources: &'a [Source],
     initial: Option<usize>,
+    checks: SetupChecks,
     deadline: Instant,
-    choice: Cell<Option<Selection>>,
+    choice: Cell<Option<SetupAnswer>>,
 }
 
 pub(super) fn ask(
-    owner: HWND, client: &str, sources: &[Source], initial: Option<usize>, deadline: Instant,
-) -> Result<Selection, Decision> {
+    owner: HWND, client: &str, sources: &[Source], initial: Option<usize>, checks: SetupChecks, deadline: Instant,
+) -> Result<SetupAnswer, Decision> {
     // Win32's standard dialog template starts on a DWORD boundary; its
     // variable-length menu, class, caption and font follow the packed header.
     #[repr(C, align(4))]
@@ -76,7 +66,7 @@ pub(super) fn ask(
         point_size: 9,
         font: [83, 101, 103, 111, 101, 32, 85, 73, 0], // Segoe UI
     };
-    let dialog = Dialog { client, sources, initial, deadline, choice: Cell::new(None) };
+    let dialog = Dialog { client, sources, initial, checks, deadline, choice: Cell::new(None) };
     // SAFETY: the aligned template and dialog state stay alive throughout this
     // modal call; it owns and destroys the dialog window and all children.
     let result = unsafe {
@@ -129,7 +119,7 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                             let _ = EndDialog(hwnd, TIMEOUT);
                         } else if let Some((index, source)) = selection(hwnd, dialog.sources) {
                             let checked = |id| item_message(hwnd, id, BM_GETCHECK, 0).0 == BST_CHECKED.0 as isize;
-                            let options = (!source.is_audio_only()).then(|| Options {
+                            let options = (!source.is_audio_only()).then(|| SetupOptions {
                                 audio: AudioSettings {
                                     microphone: checked(MIC),
                                     application: matches!(source.kind, SourceKind::Window { .. }) && checked(APP_AUDIO),
@@ -137,7 +127,7 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                                 },
                                 camera: checked(CAMERA),
                             });
-                            dialog.choice.set(Some(Selection { index, video: options, live_transcription: checked(LIVE) }));
+                            dialog.choice.set(Some(SetupAnswer { index, video: options, live_transcription: checked(LIVE) }));
                             let _ = EndDialog(hwnd, IDOK.0 as isize);
                         }
                     }
@@ -193,18 +183,23 @@ fn initialize(hwnd: HWND, dialog: &Dialog<'_>) -> windows::core::Result<()> {
         if let Some(initial) = dialog.initial {
             SendMessageW(list, LB_SETCURSEL, Some(WPARAM(initial)), None);
         }
-        for (id, label, y) in [
-            (MIC, w!("&Microphone (voice)"), 148),
-            (APP_AUDIO, w!("&Application audio (selected window only)"), 161),
-            (SYSTEM_AUDIO, w!("&System audio (everything playing)"), 174),
-            (CAMERA, w!("&Camera overlay"), 187),
+        for (id, label, y, checked) in [
+            (MIC, w!("&Microphone (voice)"), 148, dialog.checks.microphone),
+            (APP_AUDIO, w!("&Application audio (selected window only)"), 161, dialog.checks.application),
+            (SYSTEM_AUDIO, w!("&System audio (everything playing)"), 174, dialog.checks.system),
+            (CAMERA, w!("&Camera overlay"), 187, dialog.checks.camera),
         ] {
-            control(w!("BUTTON"), label, id, WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), [8, y, 284, 12])?;
+            let checkbox = control(w!("BUTTON"), label, id, WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), [8, y, 284, 12])?;
+            if checked {
+                SendMessageW(checkbox, BM_SETCHECK, Some(WPARAM(BST_CHECKED.0 as usize)), None);
+            }
         }
-        // Available for every choice and checked by default on each new setup.
+        // Available for every choice; defaults to checked when no prior choice was saved.
         let live = control(w!("BUTTON"), w!("&Live transcription (local Whisper)"), LIVE,
             WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), [8, 200, 284, 12])?;
-        SendMessageW(live, BM_SETCHECK, Some(WPARAM(BST_CHECKED.0 as usize)), None);
+        if dialog.checks.live_transcription {
+            SendMessageW(live, BM_SETCHECK, Some(WPARAM(BST_CHECKED.0 as usize)), None);
+        }
         control(w!("BUTTON"), w!("S&tart"), IDOK.0, WS_TABSTOP, [180, 222, 52, 16])?;
         control(w!("BUTTON"), w!("Cancel"), IDCANCEL.0, WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32), [240, 222, 52, 16])?;
         SendMessageW(hwnd, DM_SETDEFID, Some(WPARAM(IDCANCEL.0 as usize)), None);
@@ -276,7 +271,9 @@ mod tests {
             // SAFETY: this test runs a UI timer on this test thread only.
             let timer = unsafe { SetTimer(None, 0, 100, Some(start)) };
             assert_ne!(timer, 0);
-            let result = ask(HWND::default(), "test", &sources, Some(index), Instant::now() + Duration::from_secs(2));
+            let result = ask(
+                HWND::default(), "test", &sources, Some(index), SetupChecks::default(), Instant::now() + Duration::from_secs(2),
+            );
             let _ = unsafe { KillTimer(None, timer) };
             let selected = result.unwrap();
             assert_eq!(selected.index, index);
@@ -291,7 +288,7 @@ mod tests {
         let source = Source::audio_only(AudioOnlyMode::MicrophoneAndSystem);
         let timeout = Duration::from_secs(2);
         let started = Instant::now();
-        let result = ask(HWND::default(), "test", &[source], Some(0), started + timeout);
+        let result = ask(HWND::default(), "test", &[source], Some(0), SetupChecks::default(), started + timeout);
         assert_eq!(result.err(), Some(Decision::TimedOut));
         let elapsed = started.elapsed();
         assert!(elapsed >= timeout && elapsed < Duration::from_secs(10), "{elapsed:?}");

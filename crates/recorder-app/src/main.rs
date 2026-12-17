@@ -38,6 +38,8 @@ fn main() {
     win::log(&format!("library: {}", root.display()));
     let mut backend = LibraryBackend::new(library, WindowsMedia, Arc::new(WhisperTranscriber::from_env()));
     let processing = backend.subscribe_to_processing();
+    // Replaces whatever status a previous run left for Pi (see `recorder_app::status`).
+    backend.publish_idle_status();
     if let Err(error) = win::run(Box::new(backend), control, processing) {
         win::log(&format!("shell failed: {error}"));
         std::process::exit(1);

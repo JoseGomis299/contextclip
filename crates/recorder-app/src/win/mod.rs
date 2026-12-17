@@ -46,13 +46,16 @@ use crate::camera::{CameraFrame, CameraHit, CameraLayerPool, CameraOverlayState,
 use crate::canvas::{CanvasKey, PaletteItem, canvas_key, close_hit, palette_hit};
 use crate::config::{Action, Config};
 use crate::control::{Decision, OneAtATime, RecordingMode, recording_prompt};
-use crate::controller::{Controller, Outcome, Phase, Refusal, Request};
+use crate::controller::{Controller, Outcome, Phase, Request};
 use crate::desktop;
 use crate::input_hud::{InputHudState, KeyToken, MouseButton, render_input_hud};
 use crate::mapping::SourceMapping;
 use crate::picker::{PickerEvent, PickerSession, PickerStep};
+use crate::remote_setup::{
+    AfterStop, ConfirmedStart, SetupStore, mode_source, run_setup, start_confirmed, time_left,
+};
 use crate::session::ProcessingUpdate;
-use crate::sources::{AudioOnlyMode, ScreenRect, Source, SourceKind};
+use crate::sources::{AudioOnlyMode, ScreenRect, Source};
 use crate::toolbar::{ToolbarItem, ToolbarSnapshot, ToolbarState, render_toolbar};
 use crate::pixels::{compose_picker_window, window_layer_is_video_layer};
 use annotation::{Canvas, HoverTip};
@@ -200,8 +203,9 @@ struct App {
     /// Last PiP camera rectangle remembered within this session.
     last_camera_rect: Option<ScreenRect>,
     /// Local choices to restore after a one-shot remote recording stops.
-    restore_source_after_stop: Option<Source>,
-    restore_camera_after_stop: Option<bool>,
+    after_stop: AfterStop,
+    /// Remembers the last capture setup confirmed with Start across restarts.
+    setup_store: SetupStore,
     /// Recording requests from the control pipe (MCP server).
     remote: Option<mpsc::Receiver<RemoteStart>>,
     processing: mpsc::Receiver<ProcessingUpdate>,
@@ -300,8 +304,8 @@ pub fn run(
         cameras: Vec::new(),
         selected_camera: None,
         last_camera_rect: None,
-        restore_source_after_stop: None,
-        restore_camera_after_stop: None,
+        after_stop: AfterStop::default(),
+        setup_store: SetupStore::from_appdata(std::env::var_os("LOCALAPPDATA")),
         remote,
         processing,
         processing_overlay: ProcessingOverlay::default(),
@@ -371,6 +375,8 @@ fn selectable_sources(mut sources: Vec<Source>) -> Vec<Source> {
 #[cfg(test)]
 #[test]
 fn capture_choices_include_all_fixed_audio_modes_without_desktop_targets() {
+    use crate::remote_setup::same_target;
+
     let choices = selectable_sources(Vec::new());
     let labels: Vec<_> = choices.iter().map(Source::label).collect();
     assert_eq!(labels, ["Audio only (microphone)", "Audio only (microphone + system)", "Audio only (system)"]);
@@ -382,6 +388,8 @@ fn capture_choices_include_all_fixed_audio_modes_without_desktop_targets() {
 #[cfg(test)]
 #[test]
 fn capture_choices_preserve_tray_source_order() {
+    use crate::sources::SourceKind;
+
     let monitor = Source {
         handle: 1,
         name: "Display".into(),
@@ -408,15 +416,6 @@ fn source_mapping(controller: &Controller<Box<dyn RecorderBackend>>, screen: Siz
     };
     let shown = Size::new(bounds.width.max(1), bounds.height.max(1)).expect("non-zero");
     SourceMapping::new(bounds, frame.unwrap_or(shown))
-}
-
-fn same_target(a: &Source, b: &Source) -> bool {
-    a.handle == b.handle && match (&a.kind, &b.kind) {
-        (SourceKind::Monitor { .. }, SourceKind::Monitor { .. }) => true,
-        (SourceKind::Window { process_id: a, .. }, SourceKind::Window { process_id: b, .. }) => a == b,
-        (SourceKind::AudioOnly { mode: a }, SourceKind::AudioOnly { mode: b }) => a == b,
-        _ => false,
-    }
 }
 
 impl App {
@@ -489,47 +488,25 @@ impl App {
     /// Shows the local confirmation and starts recording the selected source
     /// only if the user accepts before the request's deadline.
     fn remote_start(&mut self, job: &RemoteStart) -> Decision {
-        let Some(remaining) = job.deadline.checked_duration_since(Instant::now()) else {
-            return Decision::TimedOut;
+        let remaining = match time_left(job.deadline, Instant::now(), self.controller.state().phase) {
+            Ok(remaining) => remaining,
+            Err(decision) => return decision,
         };
-        if self.controller.state().phase != Phase::Idle {
-            return Decision::Failed(Refusal::AlreadyRecording.to_string());
-        }
-        let (source, setup, live) = match self.confirm_remote(job, remaining) {
+        let confirmed = match self.confirm_remote(job, remaining) {
             Ok(confirmed) => confirmed,
             Err(decision) => return decision,
         };
-        let previous_source = self.controller.backend().selected_source().cloned();
-        let switched_for_remote = source.is_some();
-        if let Some(source) = source
-            && let Err(error) = self.controller.backend_mut().select_source_for_setup(source, live)
-        {
-            self.warn(&format!("Recording requested by an AI assistant did not start: {error}"));
-            return Decision::Failed(error.to_string());
-        }
-        if let Some(options) = setup {
-            self.controller.backend_mut().set_audio_settings(options.audio);
-        }
-        let result = self.controller.start_remote(&job.request.description, |_| true);
-        if let Some(options) = setup {
-            // The backend takes its audio plan at start; later sessions use the configured defaults.
-            self.controller.backend_mut().set_audio_settings(self.config.audio());
-            if result.is_ok() {
-                let previous_camera = self.controller.state().camera;
-                self.restore_camera_after_stop = Some(previous_camera);
-                if previous_camera != options.camera
-                    && let Err(refusal) = self.controller.handle(Request::ToggleCamera)
-                {
-                    self.warn(&format!("Camera overlay not changed: {refusal}"));
-                }
-            }
-        }
-        if switched_for_remote {
-            if result.is_ok() {
-                self.restore_source_after_stop = previous_source;
-            } else if let Some(prev) = previous_source {
-                let _ = self.controller.backend_mut().select_source(prev);
-            }
+        let mut warnings = Vec::new();
+        let decision = start_confirmed(
+            &mut self.controller,
+            confirmed,
+            &job.request.description,
+            self.config.audio(),
+            &mut self.after_stop,
+            &mut |message| warnings.push(message),
+        );
+        for message in warnings {
+            self.warn(&message);
         }
         let state = self.controller.state();
         if (!state.trail || state.audio_only) && self.trail.take().is_some() {
@@ -540,53 +517,35 @@ impl App {
         self.sync_input_hud();
         self.sync_camera();
         self.tray.update(self.controller.state().phase, &self.controller.tooltip());
-        match result {
-            Ok(_) => Decision::Approved,
-            Err(Refusal::Declined) => Decision::Declined,
-            Err(refusal) => {
-                self.warn(&format!("Recording requested by an AI assistant did not start: {refusal}"));
-                Decision::Failed(refusal.to_string())
-            }
-        }
+        decision
     }
 
     fn confirm_remote(
         &mut self, job: &RemoteStart, remaining: Duration,
-    ) -> std::result::Result<(Option<Source>, Option<setup::Options>, bool), Decision> {
+    ) -> std::result::Result<ConfirmedStart, Decision> {
         let selected = self.controller.backend().selected_source();
-        let audio_source = match job.request.mode {
-            RecordingMode::Setup => {
-                let desktop = desktop_sources();
-                let first_video = (!desktop.is_empty()).then_some(0);
-                let sources = selectable_sources(desktop);
-                let initial = selected.and_then(|selected| sources.iter().position(|source| same_target(source, selected)))
-                    .or(first_video);
-                let choice = setup::ask(self.hwnd, &job.request.client, &sources, initial, job.deadline)?;
-                let chosen = &sources[choice.index];
-                let current = if chosen.is_audio_only() {
-                    Some(chosen.clone())
-                } else {
-                    // A desktop source could disappear or have its handle reused while the dialog is open.
-                    desktop_sources().into_iter().find(|source| same_target(source, chosen))
-                };
-                if Instant::now() >= job.deadline {
-                    return Err(Decision::TimedOut);
-                }
-                let source = current.ok_or_else(|| Decision::Failed("the chosen display or window is no longer available".into()))?;
-                return Ok((Some(source), choice.video, choice.live_transcription));
-            }
-            RecordingMode::Selected => None,
-            RecordingMode::AudioMic => Some(Source::audio_only(AudioOnlyMode::Microphone)),
-            RecordingMode::AudioMicAndSystem => Some(Source::audio_only(AudioOnlyMode::MicrophoneAndSystem)),
-            RecordingMode::AudioSystem => Some(Source::audio_only(AudioOnlyMode::System)),
-        };
+        if job.request.mode == RecordingMode::Setup {
+            let sources = selectable_sources(desktop_sources());
+            let hwnd = self.hwnd;
+            return run_setup(
+                &self.setup_store,
+                &sources,
+                selected,
+                job.deadline,
+                |initial, checks| setup::ask(hwnd, &job.request.client, &sources, initial, checks, job.deadline),
+                desktop_sources,
+                Instant::now,
+                &mut |line| log(&line),
+            );
+        }
+        let audio_source = mode_source(job.request.mode);
         let Some(source) = audio_source.as_ref().or(selected) else {
             self.warn("An AI assistant asked to start recording, but no source is selected. Choose one under Source in the tray menu, then ask again.");
             return Err(Decision::Failed("no recording source is selected in the app".into()));
         };
         let prompt = recording_prompt(&job.request, Some(&source.label()), source.is_audio_only());
         match confirm_recording_request(&prompt, remaining) {
-            Answer::Yes => Ok((audio_source, None, false)),
+            Answer::Yes => Ok(ConfirmedStart { source: audio_source, setup: None, live_transcription: false }),
             Answer::No => Err(Decision::Declined),
             Answer::TimedOut => Err(Decision::TimedOut),
         }
@@ -631,14 +590,7 @@ impl App {
         }
         if state.phase == Phase::Idle {
             self.picker = None;
-            if let Some(prev) = self.restore_source_after_stop.take() {
-                let _ = self.controller.backend_mut().select_source(prev);
-            }
-            if let Some(camera) = self.restore_camera_after_stop.take()
-                && camera != state.camera
-            {
-                let _ = self.controller.handle(Request::ToggleCamera);
-            }
+            self.after_stop.restore(&mut self.controller);
         }
         self.sync_toolbar();
         self.sync_input_hud();
@@ -710,7 +662,7 @@ impl App {
     fn choose_source(&mut self, index: usize) {
         let Some(source) = self.sources.get(index).cloned() else { return };
         let label = source.label();
-        self.restore_source_after_stop = None;
+        self.after_stop.keep_current_source();
         match self.controller.backend_mut().select_source(source) {
             Ok(()) => log(&format!("source: {label}")),
             Err(error) => self.warn(&format!("cannot record {label}: {error}")),

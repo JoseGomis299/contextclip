@@ -36,6 +36,8 @@ struct Script {
     runtime_notice: Option<String>,
     /// A summary the session reports only when the recording ends.
     closing_notice: Option<String>,
+    /// Overrides the live preview's caption while it runs (shared with the test).
+    caption: Rc<RefCell<Option<String>>>,
 }
 
 struct FakeMedia {
@@ -113,7 +115,8 @@ impl MediaSession for FakeSession {
         self.script.runtime_notice.take().into_iter().collect()
     }
     fn live_caption(&mut self) -> Option<String> {
-        self.live_transcription.then(|| "local provisional text".into())
+        let caption = self.script.caption.borrow().clone();
+        self.live_transcription.then(|| caption.unwrap_or_else(|| "local provisional text".into()))
     }
     fn closing_notices(&mut self) -> Vec<String> {
         self.script.closing_notice.take().into_iter().collect()
@@ -204,6 +207,7 @@ struct Rig {
     requests: Rc<RefCell<Vec<Vec<CaptureSource>>>>,
     transcriber: Arc<FakeTranscriber>,
     backend: LibraryBackend<FakeMedia>,
+    script_caption: Rc<RefCell<Option<String>>>,
 }
 
 fn rig(script: Script, outcome: TranscriptOutcome) -> Rig {
@@ -211,11 +215,12 @@ fn rig(script: Script, outcome: TranscriptOutcome) -> Rig {
     let library = Library::open(dir.path()).unwrap();
     let calls = Calls::default();
     let requests = Rc::default();
+    let script_caption = Rc::clone(&script.caption);
     let media = FakeMedia { calls: calls.clone(), script, requests: Rc::clone(&requests) };
     let transcriber = Arc::new(FakeTranscriber { outcome, seen: Mutex::default(), gate: Mutex::default() });
     let mut backend = LibraryBackend::new(library.clone(), media, transcriber.clone());
     backend.select_source(window()).unwrap();
-    Rig { _dir: dir, library, calls, requests, transcriber, backend }
+    Rig { _dir: dir, library, calls, requests, transcriber, backend, script_caption }
 }
 
 fn recorded_mic() -> Script {
@@ -650,6 +655,117 @@ fn start_failure_after_package_creation_cleans_up_orphan_directory() {
     assert!(rig.backend.start().is_err());
     let entries: Vec<_> = std::fs::read_dir(rig.library.root()).unwrap().collect();
     assert!(entries.is_empty(), "orphan recording folder must be cleaned up on start failure");
+}
+
+/// `<library>/.status/current.json` without its timestamp, which must be a
+/// positive integer; also checks that nothing else is left in `.status`.
+fn status(library: &Library) -> serde_json::Value {
+    let dir = library.root().join(".status");
+    let names: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert_eq!(names, ["current.json"], "only the published status file remains");
+    let mut value: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("current.json")).unwrap()).unwrap();
+    let object = value.as_object_mut().unwrap();
+    let updated = object.remove("updated_unix_ms").expect("updated_unix_ms");
+    assert!(updated.as_u64().is_some_and(|ms| ms > 1_600_000_000_000), "{updated}");
+    value
+}
+
+fn expected_status(id: Option<&str>, state: &str, step: Option<&str>, live_text: Option<&str>) -> serde_json::Value {
+    serde_json::json!({ "version": 1, "recording_id": id, "state": state, "step": step, "live_text": live_text })
+}
+
+#[test]
+fn status_file_follows_a_recording_from_idle_through_live_text_to_done() {
+    let mut rig = rig(recorded_mic(), TranscriptOutcome::Completed(transcript()));
+    let caption = Rc::clone(&rig.script_caption);
+    let (release, gate) = mpsc::channel();
+    *rig.transcriber.gate.lock().unwrap() = Some(gate);
+    assert!(!rig.library.root().join(".status").exists(), "nothing is written before the shell asks");
+    rig.backend.publish_idle_status();
+    assert_eq!(status(&rig.library), expected_status(None, "idle", None, None));
+
+    rig.backend.select_source_for_setup(window(), true).unwrap();
+    rig.backend.start().unwrap();
+    let started = status(&rig.library);
+    let id = started["recording_id"].as_str().unwrap().to_owned();
+    assert!(id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()), "{id}");
+    assert_eq!(started, expected_status(Some(&id), "recording", None, None));
+
+    *caption.borrow_mut() = Some("Live: hola".into());
+    assert_eq!(rig.backend.live_caption().as_deref(), Some("Live: hola"));
+    assert_eq!(status(&rig.library), expected_status(Some(&id), "recording", None, Some("hola")));
+    // A newer caption within the throttle window waits for a later poll.
+    *caption.borrow_mut() = Some("Live: hola mundo".into());
+    rig.backend.live_caption();
+    assert_eq!(status(&rig.library), expected_status(Some(&id), "recording", None, Some("hola")));
+    std::thread::sleep(Duration::from_millis(550));
+    rig.backend.live_caption();
+    assert_eq!(status(&rig.library), expected_status(Some(&id), "recording", None, Some("hola mundo")));
+
+    rig.backend.stop().unwrap();
+    assert_eq!(rig.library.latest().unwrap().unwrap().id.to_string(), id);
+    assert_eq!(status(&rig.library), expected_status(Some(&id), "processing", Some("recording_saved"), None));
+    release.send(()).unwrap();
+    rig.backend.wait_for_transcriptions();
+    assert_eq!(status(&rig.library), expected_status(Some(&id), "done", Some("transcript_ready"), None));
+    assert!(rig.backend.take_notices().is_empty());
+}
+
+#[test]
+fn status_file_reports_each_terminal_outcome() {
+    for (script, outcome, state, step) in [
+        (recorded_mic(), TranscriptOutcome::Failed("exit 3".into()), "failed", "transcription_failed"),
+        (recorded_mic(), TranscriptOutcome::Unavailable("no whisper".into()), "failed", "whisper_unavailable"),
+        (Script::default(), TranscriptOutcome::Completed(transcript()), "done", "no_audio"),
+        (Script { fail_stop: true, ..recorded_mic() }, TranscriptOutcome::Completed(transcript()), "failed", "finalize_failed"),
+        (recorded_mic(), TranscriptOutcome::Completed(Transcript { language: None, segments: vec![] }), "done", "no_transcript_text"),
+    ] {
+        let mut rig = rig(script, outcome);
+        rig.backend.start().unwrap();
+        let id = status(&rig.library)["recording_id"].as_str().unwrap().to_owned();
+        rig.backend.stop().unwrap();
+        rig.backend.wait_for_transcriptions();
+        assert_eq!(status(&rig.library), expected_status(Some(&id), state, Some(step), None), "{step}");
+    }
+}
+
+#[test]
+fn an_older_recordings_processing_never_overwrites_a_newer_recordings_status() {
+    let mut rig = rig(recorded_mic(), TranscriptOutcome::Completed(transcript()));
+    let (release, gate) = mpsc::channel();
+    *rig.transcriber.gate.lock().unwrap() = Some(gate);
+    rig.backend.start().unwrap();
+    rig.backend.stop().unwrap();
+    rig.backend.start().unwrap();
+    let newer = status(&rig.library);
+    assert_eq!(newer["state"], "recording");
+    release.send(()).unwrap();
+    // Joins the older recording's transcription only (the newer one is still recording).
+    rig.backend.wait_for_transcriptions();
+    assert_eq!(status(&rig.library), newer);
+    rig.backend.stop().unwrap();
+    rig.backend.wait_for_transcriptions();
+    assert_eq!(status(&rig.library), expected_status(newer["recording_id"].as_str(), "done", Some("transcript_ready"), None));
+}
+
+#[test]
+fn a_status_write_failure_is_reported_once_and_never_affects_recording() {
+    let mut rig = rig(recorded_mic(), TranscriptOutcome::Completed(transcript()));
+    // A plain file where the status folder belongs makes every write fail.
+    std::fs::write(rig.library.root().join(".status"), b"not a folder").unwrap();
+    rig.backend.publish_idle_status();
+    rig.backend.select_source_for_setup(window(), true).unwrap();
+    rig.backend.start().unwrap();
+    assert_eq!(rig.backend.live_caption().as_deref(), Some("local provisional text"));
+    rig.backend.stop().unwrap();
+    rig.backend.wait_for_transcriptions();
+    let latest = rig.library.latest().unwrap().unwrap();
+    assert_eq!(latest.state, RecordingState::Finalized);
+    assert_eq!(rig.library.transcript(latest.id).unwrap(), Some(transcript()));
+    let notices = rig.backend.take_notices();
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(notices[0].starts_with("Recording status for Pi not saved: "), "{notices:?}");
+    assert_eq!(std::fs::read(rig.library.root().join(".status")).unwrap(), b"not a folder");
 }
 
 #[test]

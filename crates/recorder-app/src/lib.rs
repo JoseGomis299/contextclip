@@ -19,8 +19,10 @@ pub mod mapping;
 pub mod media;
 pub mod picker;
 pub mod pixels;
+pub mod remote_setup;
 pub mod session;
 pub mod sources;
+pub mod status;
 pub mod toolbar;
 pub mod transcription;
 #[cfg(windows)]

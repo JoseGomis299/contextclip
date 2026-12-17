@@ -28,6 +28,7 @@ const MAX_RECORDED_EVENTS: usize = 50_000;
 use crate::backend::{BackendError, Frame, RecorderBackend};
 use crate::pixels::crop_bgra;
 use crate::sources::{AudioSettings, Source, audio_plan};
+use crate::status::{STEP_FINALIZE_FAILED, STEP_FINALIZING, StatusState, StatusWriter};
 
 /// The library folder: `library` (`VIDEO_PROMPTING_LIBRARY`) when set, else
 /// `<home>\Videos\VideoPrompting` (`%USERPROFILE%`), as the MCP server does.
@@ -177,12 +178,13 @@ pub struct LibraryBackend<M: Media> {
     transcriptions: Vec<JoinHandle<()>>,
     /// Live preview for the next start only (set by the local capture setup).
     live_once: bool,
+    /// `<library>/.status/current.json` for local readers (see `crate::status`).
+    status: Arc<StatusWriter>,
 }
 
 impl<M: Media> LibraryBackend<M> {
     pub fn new(library: Library, media: M, transcriber: Arc<dyn Transcriber>) -> Self {
         Self {
-            library,
             media,
             transcriber,
             settings: AudioSettings::default(),
@@ -192,11 +194,26 @@ impl<M: Media> LibraryBackend<M> {
             processing: None,
             transcriptions: Vec::new(),
             live_once: false,
+            status: Arc::new(StatusWriter::new(library.root())),
+            library,
         }
     }
 
     pub fn library(&self) -> &Library {
         &self.library
+    }
+
+    /// Publishes `idle` in the status file, replacing whatever a previous run
+    /// of the app left there. Call once at start-up.
+    pub fn publish_idle_status(&mut self) {
+        let failure = self.status.idle();
+        self.report_status_failure(failure);
+    }
+
+    fn report_status_failure(&self, failure: Option<String>) {
+        if let Some(message) = failure {
+            self.notify(message);
+        }
     }
 
     /// Subscribes the desktop shell before recording starts. Drain with
@@ -225,7 +242,11 @@ impl<M: Media> LibraryBackend<M> {
     fn transcribe_in_background(&mut self, package: RecordingPackage, audio: Vec<AudioSource>) {
         let id = package.id();
         let sender = self.processing.clone();
-        let report = move |stage| {
+        let (status, status_notices) = (Arc::clone(&self.status), Arc::clone(&self.notices));
+        let report = move |stage: ProcessingStage| {
+            if let Some(message) = status.stage(id, &stage) {
+                push(&status_notices, message);
+            }
             if let Some(sender) = &sender {
                 let _ = sender.send(ProcessingUpdate { id, stage });
             }
@@ -339,6 +360,8 @@ impl<M: Media> RecorderBackend for LibraryBackend<M> {
         for notice in started.notices {
             self.notify(notice);
         }
+        let failure = self.status.recording(package.id());
+        self.report_status_failure(failure);
         self.active = Some(Active { package, session: started.session, events: Vec::new() });
         Ok(())
     }
@@ -347,6 +370,8 @@ impl<M: Media> RecorderBackend for LibraryBackend<M> {
     /// finalize is reported as a notice, and the shell returns to idle.
     fn stop(&mut self) -> Result<(), BackendError> {
         let Active { package, mut session, events } = self.active.take().ok_or_else(|| err("not recording"))?;
+        let failure = self.status.step(package.id(), StatusState::Processing, STEP_FINALIZING);
+        self.report_status_failure(failure);
         for notice in session.take_notices().into_iter().chain(session.closing_notices()) {
             self.notify(notice);
         }
@@ -361,7 +386,11 @@ impl<M: Media> RecorderBackend for LibraryBackend<M> {
             .and_then(|report| self.library.finalize(package.id(), report).map_err(|error| error.to_string()));
         match finalized {
             Ok(metadata) => self.transcribe_in_background(package, metadata.audio),
-            Err(error) => self.notify(format!("Recording could not be finalized: {error}")),
+            Err(error) => {
+                self.notify(format!("Recording could not be finalized: {error}"));
+                let failure = self.status.step(package.id(), StatusState::Failed, STEP_FINALIZE_FAILED);
+                self.report_status_failure(failure);
+            }
         }
         Ok(())
     }
@@ -421,7 +450,11 @@ impl<M: Media> RecorderBackend for LibraryBackend<M> {
     }
 
     fn live_caption(&mut self) -> Option<String> {
-        self.active.as_mut()?.session.live_caption()
+        let active = self.active.as_mut()?;
+        let caption = active.session.live_caption();
+        let failure = self.status.live(active.package.id(), caption.as_deref());
+        self.report_status_failure(failure);
+        caption
     }
 
     fn selected_source(&self) -> Option<&Source> {
