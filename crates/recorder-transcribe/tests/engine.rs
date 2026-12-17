@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -153,10 +154,14 @@ fn main() {
             }
         }
     }
-    append_line(&dir.join("server-spawns.log"), &args[1..].join(" "));
+    let spawns_log = dir.join("server-spawns.log");
+    append_line(&spawns_log, &args[1..].join(" "));
+    let spawn_num = fs::read_to_string(&spawns_log)
+        .map(|s| s.lines().count())
+        .unwrap_or(1);
 
-    if mode == "exit_on_start" {
-        eprintln!("simulated CUDA init failure");
+    if mode == "exit_on_start" || (mode == "exit_first_spawn" && spawn_num == 1) {
+        eprintln!("simulated CUDA init or bind failure");
         std::process::exit(42);
     }
     if mode == "hang_on_start" {
@@ -177,12 +182,38 @@ fn main() {
     }
 
     let mut req_count: usize = 0;
+    let mut health_count: usize = 0;
     for incoming in listener.incoming() {
         let Ok(mut stream) = incoming else { continue };
         let Some((method, path, headers, body)) = read_http_request(&mut stream) else { continue };
         if method == "GET" && path == "/health" {
-            let resp = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"status\":\"ok\"}";
+            health_count += 1;
+            append_line(&dir.join("server-health.log"), &mode);
+            let resp: &[u8] = match mode.as_str() {
+                "close_delimited_health" | "open_health" => {
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"status\":\"ok\"}"
+                }
+                "bad_health_text" => {
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK"
+                }
+                "bad_health_json" => {
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 20\r\nConnection: close\r\n\r\n{\"status\":\"loading\"}"
+                }
+                _ => {
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"status\":\"ok\"}"
+                }
+            };
             let _ = stream.write_all(resp);
+            let _ = stream.flush();
+            if matches!(mode.as_str(), "open_health" | "framed_open_health") {
+                // Keep the connection open until the client disconnects.
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let _ = stream.read(&mut [0]);
+            }
+            if matches!(mode.as_str(), "bad_health_text" | "bad_health_json") && health_count >= 2 {
+                eprintln!("rejected bad /health probes");
+                std::process::exit(77);
+            }
             continue;
         }
         if method == "POST" && path == inference_path {
@@ -211,12 +242,16 @@ fn main() {
                 let _ = stream.write_all(err);
                 continue;
             }
-            if mode == "hang_on_inference" {
+            if mode == "hang_on_inference" || (mode == "hang_first_inference" && spawn_num == 1) {
+                append_line(&dir.join("server-in-inference.log"), "entered");
                 eprintln!("inference hung");
                 loop {
                     append_line(&dir.join("server-alive.log"), "x");
                     thread::sleep(Duration::from_millis(25));
                 }
+            }
+            if mode == "slow_response" {
+                thread::sleep(Duration::from_millis(250));
             }
             let payload = format!(
                 r#"{{"task":"transcribe","language":"auto","detected_language":"es","duration":1.5,"text":"server req {req_count}","segments":[{{"id":0,"start":0.25,"end":1.25,"text":" server req {req_count} "}}]}}"#
@@ -335,7 +370,7 @@ fn setup_engine_dir(
     let model = dir.path().join("ggml-tiny-q5_1.bin");
     std::fs::write(&model, format!("mode={server_mode}\n")).unwrap();
     let mut config = WhisperConfig::new(cli, model);
-    config.timeout = Duration::from_secs(5);
+    config.timeout = Duration::from_secs(15);
     if with_vad {
         let vad = dir.path().join("ggml-silero-v6.2.0.bin");
         std::fs::write(&vad, b"fake silero vad").unwrap();
@@ -490,9 +525,17 @@ fn server_startup_failure_falls_back_to_cli_and_emits_notice_once() {
     }
     assert_eq!(engine.take_notice(), None);
 
+    // First request tried initial spawn + 1 early-exit retry before disabling server.
+    let spawns_after_first =
+        std::fs::read_to_string(dir.path().join("server-spawns.log")).unwrap().lines().count();
+    assert_eq!(spawns_after_first, 2);
+
     // Second request must go straight to CLI without re-spawning the failing server.
     assert!(matches!(engine.transcribe(&request).unwrap(), TranscriptionStatus::Completed(_)));
-    assert_eq!(std::fs::read_to_string(dir.path().join("server-spawns.log")).unwrap().lines().count(), 1);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("server-spawns.log")).unwrap().lines().count(),
+        spawns_after_first
+    );
     assert_eq!(std::fs::read_to_string(dir.path().join("cli-calls.log")).unwrap().lines().count(), 2);
 }
 
@@ -628,6 +671,244 @@ fn live_whisper_start_reuses_persistent_server_across_windows_and_reaps_on_drop(
         std::fs::metadata(&alive).unwrap().len(),
         len_after_drop,
         "LiveWhisper::drop must reap its persistent whisper-server"
+    );
+}
+
+#[test]
+fn non_ok_health_response_is_rejected_and_falls_back_to_cli() {
+    for mode in ["bad_health_text", "bad_health_json"] {
+        let (dir, config, request) = setup_engine_dir(true, mode, false);
+        let engine = WhisperEngine::new(config);
+
+        let status = engine.transcribe(&request).unwrap();
+        assert!(
+            matches!(status, TranscriptionStatus::Completed(ref t) if t.segments[0].text == "cli fallback"),
+            "mode={mode}: expected CLI fallback, got {status:?}"
+        );
+        assert_eq!(engine.backend(), EngineBackend::Cli, "mode={mode}");
+        assert!(
+            matches!(engine.take_notice(), Some(EngineNotice::ServerFallback { .. })),
+            "mode={mode}: expected ServerFallback notice"
+        );
+        let health_probes = std::fs::read_to_string(dir.path().join("server-health.log"))
+            .unwrap_or_default()
+            .lines()
+            .count();
+        assert!(
+            health_probes >= 2,
+            "mode={mode}: expected at least 2 rejected /health probes, got {health_probes}"
+        );
+        assert!(
+            !dir.path().join("server-requests.log").exists(),
+            "mode={mode}: inference must never be sent to server with invalid /health"
+        );
+    }
+}
+
+#[test]
+fn startup_requires_eof_for_close_delimited_health() {
+    for (mode, backend, text) in [
+        ("framed_open_health", EngineBackend::Server, "server req 1"),
+        ("close_delimited_health", EngineBackend::Server, "server req 1"),
+        ("open_health", EngineBackend::Cli, "cli fallback"),
+    ] {
+        let (dir, mut config, request) = setup_engine_dir(true, mode, false);
+        if backend == EngineBackend::Cli {
+            config.timeout = Duration::from_secs(6);
+        }
+        let engine = WhisperEngine::new(config);
+        let actual = engine.warm_up();
+        let notice = engine.take_notice();
+        assert_eq!(actual, backend, "mode={mode}, notice={notice:?}");
+        if backend == EngineBackend::Cli {
+            assert_eq!(
+                notice,
+                Some(EngineNotice::ServerFallback {
+                    reason: "whisper-server did not become ready within 6s".into(),
+                }),
+            );
+        } else {
+            assert_eq!(notice, None);
+        }
+        assert_eq!(engine.take_notice(), None);
+        let result = engine.transcribe(&request).unwrap();
+        assert!(matches!(result, TranscriptionStatus::Completed(t) if t.segments[0].text == text));
+        assert_eq!(engine.backend(), backend);
+        let spawns = std::fs::read_to_string(dir.path().join("server-spawns.log")).unwrap();
+        assert_eq!(spawns.lines().count(), 1);
+        let probes = std::fs::read_to_string(dir.path().join("server-health.log")).unwrap();
+        assert!(probes.lines().any(|probe| probe == mode));
+        assert_eq!(dir.path().join("server-requests.log").exists(), backend == EngineBackend::Server);
+        assert_eq!(dir.path().join("cli-calls.log").exists(), backend == EngineBackend::Cli);
+    }
+}
+
+#[test]
+fn ephemeral_port_collision_retries_once_and_succeeds() {
+    let (dir, config, request) = setup_engine_dir(true, "exit_first_spawn", false);
+    let engine = WhisperEngine::new(config);
+
+    let status = engine.transcribe(&request).unwrap();
+    assert!(
+        matches!(status, TranscriptionStatus::Completed(ref t) if t.segments[0].text == "server req 1"),
+        "expected server recovery on retry, got {status:?}"
+    );
+    assert_eq!(engine.backend(), EngineBackend::Server);
+    assert_eq!(engine.take_notice(), None);
+    assert!(
+        !dir.path().join("cli-calls.log").exists(),
+        "CLI fallback should not run when single retry succeeds"
+    );
+
+    let spawns = std::fs::read_to_string(dir.path().join("server-spawns.log")).unwrap();
+    let lines: Vec<_> = spawns.lines().collect();
+    assert_eq!(lines.len(), 2, "expected 1 initial spawn + 1 retry: {lines:?}");
+    let arg_of = |line: &str, flag: &str| {
+        line.split_whitespace()
+            .skip_while(|&a| a != flag)
+            .nth(1)
+            .unwrap()
+            .to_owned()
+    };
+    assert_ne!(
+        arg_of(lines[0], "--inference-path"),
+        arg_of(lines[1], "--inference-path"),
+        "retry should generate a fresh inference path"
+    );
+}
+
+#[test]
+fn server_responding_after_io_poll_slice_succeeds() {
+    let (dir, config, request) = setup_engine_dir(true, "slow_response", false);
+    let engine = WhisperEngine::new(config);
+
+    let status = engine.transcribe(&request).unwrap();
+    assert!(
+        matches!(status, TranscriptionStatus::Completed(ref t) if t.segments[0].text == "server req 1"),
+        "expected slow (>100ms) server response to succeed, got {status:?}"
+    );
+    assert_eq!(engine.backend(), EngineBackend::Server);
+    assert_eq!(engine.take_notice(), None);
+    assert!(!dir.path().join("cli-calls.log").exists());
+}
+
+#[test]
+fn cancelling_in_flight_server_request_reaps_server_and_allows_subsequent_final() {
+    let (dir, mut config, request) = setup_engine_dir(true, "hang_first_inference", false);
+    config.timeout = Duration::from_secs(10);
+    let engine = Arc::new(WhisperEngine::new(config));
+    assert_eq!(engine.warm_up(), EngineBackend::Server);
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let worker_engine = Arc::clone(&engine);
+    let worker_cancel = Arc::clone(&cancel);
+    let worker = thread::spawn(move || {
+        let pcm = vec![0.25f32; 16_000];
+        worker_engine.transcribe_pcm(
+            &pcm,
+            1,
+            16_000,
+            AudioSource::Microphone,
+            Duration::ZERO,
+            EngineProfile::Preview,
+            Some(&worker_cancel),
+        )
+    });
+
+    let in_inf = dir.path().join("server-in-inference.log");
+    wait_for("first server did not enter inference", || {
+        std::fs::metadata(&in_inf).ok().filter(|m| m.len() > 0)
+    });
+
+    let t_cancel = Instant::now();
+    cancel.store(true, Ordering::Release);
+    let cancelled = worker.join().unwrap().unwrap();
+    assert_eq!(cancelled, None, "cancelled in-flight request must return Ok(None)");
+    assert!(
+        t_cancel.elapsed() < Duration::from_secs(2),
+        "cancel took too long: {:?}",
+        t_cancel.elapsed()
+    );
+
+    // Busy server must be killed and reaped promptly.
+    let alive = dir.path().join("server-alive.log");
+    let len_after = std::fs::metadata(&alive).map(|m| m.len()).unwrap_or(0);
+    thread::sleep(Duration::from_millis(200));
+    let len_later = std::fs::metadata(&alive).map(|m| m.len()).unwrap_or(0);
+    assert_eq!(len_after, len_later, "cancelled server process kept running");
+
+    assert_eq!(engine.take_notice(), None, "cancellation is not a server failure");
+    assert_eq!(engine.backend(), EngineBackend::Server);
+
+    // Subsequent Final request spawns a fresh server and succeeds cleanly.
+    let final_status = engine.transcribe(&request).unwrap();
+    assert!(
+        matches!(final_status, TranscriptionStatus::Completed(ref t) if t.segments[0].text == "server req 1"),
+        "expected subsequent Final request to succeed on fresh server, got {final_status:?}"
+    );
+    assert_eq!(engine.backend(), EngineBackend::Server);
+    assert!(!dir.path().join("cli-calls.log").exists());
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("server-spawns.log"))
+            .unwrap()
+            .lines()
+            .count(),
+        2,
+        "expected original server + replacement server after cancel"
+    );
+}
+
+#[test]
+fn take_notice_and_backend_do_not_block_during_in_flight_inference() {
+    let (dir, config, _request) = setup_engine_dir(true, "hang_first_inference", false);
+    let engine = Arc::new(WhisperEngine::new(config));
+    assert_eq!(engine.warm_up(), EngineBackend::Server);
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let worker_engine = Arc::clone(&engine);
+    let worker_cancel = Arc::clone(&cancel);
+    let worker = thread::spawn(move || {
+        let pcm = vec![0.25f32; 16_000];
+        worker_engine.transcribe_pcm(
+            &pcm,
+            1,
+            16_000,
+            AudioSource::Microphone,
+            Duration::ZERO,
+            EngineProfile::Preview,
+            Some(&worker_cancel),
+        )
+    });
+
+    let in_inf = dir.path().join("server-in-inference.log");
+    wait_for("server did not enter inference", || {
+        std::fs::metadata(&in_inf).ok().filter(|m| m.len() > 0)
+    });
+
+    // Safety watchdog so a blocking regression fails quickly instead of stalling for 15s.
+    let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+    let watchdog_cancel = Arc::clone(&cancel);
+    let watchdog = thread::spawn(move || {
+        if stop_rx.recv_timeout(Duration::from_millis(600)).is_err() {
+            watchdog_cancel.store(true, Ordering::Release);
+        }
+    });
+
+    let t0 = Instant::now();
+    let backend = engine.backend();
+    let notice = engine.take_notice();
+    let elapsed = t0.elapsed();
+
+    drop(stop_tx);
+    cancel.store(true, Ordering::Release);
+    let _ = watchdog.join();
+    assert_eq!(worker.join().unwrap().unwrap(), None);
+
+    assert_eq!(backend, EngineBackend::Server);
+    assert_eq!(notice, None);
+    assert!(
+        elapsed < Duration::from_millis(100),
+        "backend()/take_notice() blocked behind in-flight inference for {elapsed:?}"
     );
 }
 

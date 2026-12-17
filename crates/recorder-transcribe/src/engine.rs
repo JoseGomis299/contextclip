@@ -58,22 +58,9 @@ impl fmt::Display for EngineNotice {
     }
 }
 
-struct EngineState {
-    server: Option<WhisperServer>,
-    server_disabled: bool,
-    notice_emitted: bool,
-    pending_notice: Option<EngineNotice>,
-}
-
-impl EngineState {
-    fn disable_server(&mut self, notice: EngineNotice) {
-        self.server = None;
-        self.server_disabled = true;
-        if !self.notice_emitted {
-            self.notice_emitted = true;
-            self.pending_notice = Some(notice);
-        }
-    }
+struct NoticeState {
+    emitted: bool,
+    pending: Option<EngineNotice>,
 }
 
 /// Keeps a private local `whisper-server` alive across multiple transcription
@@ -88,7 +75,15 @@ pub struct WhisperEngine {
     config: WhisperConfig,
     server_threads: usize,
     below_normal: bool,
-    state: Mutex<EngineState>,
+    /// Guards the persistent server process and serializes inference requests.
+    state: Mutex<Option<WhisperServer>>,
+    /// Mirrors whether `state` currently holds a live `WhisperServer`.
+    server_running: AtomicBool,
+    /// Set permanently once the server is missing or fails so `backend()` never
+    /// blocks on `state`.
+    server_disabled: AtomicBool,
+    /// Short-lived lock for the one-time fallback notice; never held across I/O.
+    notice: Mutex<NoticeState>,
 }
 
 impl WhisperEngine {
@@ -109,12 +104,10 @@ impl WhisperEngine {
             config,
             server_threads,
             below_normal,
-            state: Mutex::new(EngineState {
-                server: None,
-                server_disabled: false,
-                notice_emitted: false,
-                pending_notice: None,
-            }),
+            state: Mutex::new(None),
+            server_running: AtomicBool::new(false),
+            server_disabled: AtomicBool::new(false),
+            notice: Mutex::new(NoticeState { emitted: false, pending: None }),
         }
     }
 
@@ -131,12 +124,13 @@ impl WhisperEngine {
     /// Returns the active backend: [`EngineBackend::Server`] when a server is
     /// running or eligible to start (`whisper-server` exists next to
     /// `whisper-cli`), otherwise [`EngineBackend::Cli`].
+    ///
+    /// Never blocks behind server startup or in-flight inference.
     pub fn backend(&self) -> EngineBackend {
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.server.is_some() {
+        if self.server_running.load(Ordering::Acquire) {
             return EngineBackend::Server;
         }
-        if state.server_disabled || !self.config.server_path().is_file() {
+        if self.server_disabled.load(Ordering::Acquire) || !self.config.server_path().is_file() {
             EngineBackend::Cli
         } else {
             EngineBackend::Server
@@ -151,8 +145,8 @@ impl WhisperEngine {
         if self.config.check().is_err() {
             return EngineBackend::Cli;
         }
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if self.ensure_server(&mut state, None) {
+        let mut server_slot = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if self.ensure_server(&mut server_slot, None) {
             EngineBackend::Server
         } else {
             EngineBackend::Cli
@@ -160,14 +154,17 @@ impl WhisperEngine {
     }
 
     /// Takes the pending one-time fallback notice, if any.
+    ///
+    /// Never blocks behind server startup or in-flight inference.
     pub fn take_notice(&self) -> Option<EngineNotice> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).pending_notice.take()
+        self.notice.lock().unwrap_or_else(|e| e.into_inner()).pending.take()
     }
 
     /// Stops and reaps any running `whisper-server` immediately.
     pub fn shutdown(&self) {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.server = None;
+        let mut server_slot = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        *server_slot = None;
+        self.server_running.store(false, Ordering::Release);
     }
 
     /// Transcribes `request.wav` with [`EngineProfile::Final`].
@@ -276,6 +273,21 @@ impl WhisperEngine {
         Ok(transcript)
     }
 
+    fn disable_server(&self, server_slot: &mut Option<WhisperServer>, notice: EngineNotice) {
+        *server_slot = None;
+        {
+            let mut slot = self.notice.lock().unwrap_or_else(|e| e.into_inner());
+            if !slot.emitted {
+                slot.emitted = true;
+                slot.pending = Some(notice);
+            }
+        }
+        // Publish `server_disabled` before clearing `server_running` so any reader
+        // observing `Cli` from `backend()` is guaranteed to see the stored notice.
+        self.server_disabled.store(true, Ordering::Release);
+        self.server_running.store(false, Ordering::Release);
+    }
+
     /// Attempts to serve `wav` via the persistent `whisper-server`.
     ///
     /// Returns:
@@ -291,49 +303,58 @@ impl WhisperEngine {
         step: &mut impl FnMut(TranscriptionStep),
         cancel: Option<&AtomicBool>,
     ) -> Option<Option<Transcript>> {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if !self.ensure_server(&mut state, cancel) {
+        if self.server_disabled.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut server_slot = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.ensure_server(&mut server_slot, cancel) {
             return if is_cancelled(cancel) { Some(None) } else { None };
         }
-        let server = state.server.as_mut()?;
+        let server = server_slot.as_mut()?;
         match server.transcribe_wav(wav, &self.config, source, media_origin, profile, step, cancel)
         {
             Ok(Some(transcript)) => Some(Some(transcript)),
             Ok(None) => {
                 // Cancel interrupted an in-flight inference; reap the busy server so
                 // neither Drop nor a subsequent Final request blocks behind it.
-                state.server = None;
+                *server_slot = None;
+                self.server_running.store(false, Ordering::Release);
                 Some(None)
             }
             Err(reason) => {
-                state.disable_server(EngineNotice::ServerFallback { reason });
+                self.disable_server(&mut server_slot, EngineNotice::ServerFallback { reason });
                 None
             }
         }
     }
 
-    /// Ensures `state.server` is running unless disabled or cancelled.
-    /// Returns `true` if `state.server` is `Some` and ready.
-    fn ensure_server(&self, state: &mut EngineState, cancel: Option<&AtomicBool>) -> bool {
-        if state.server.is_some() {
+    /// Ensures `server_slot` is running unless disabled or cancelled.
+    /// Returns `true` if `server_slot` is `Some` and ready.
+    fn ensure_server(
+        &self,
+        server_slot: &mut Option<WhisperServer>,
+        cancel: Option<&AtomicBool>,
+    ) -> bool {
+        if server_slot.is_some() {
             return true;
         }
-        if state.server_disabled || is_cancelled(cancel) {
+        if self.server_disabled.load(Ordering::Acquire) || is_cancelled(cancel) {
             return false;
         }
         let server_path = self.config.server_path();
         if !server_path.is_file() {
-            state.disable_server(EngineNotice::ServerNotFound { path: server_path });
+            self.disable_server(server_slot, EngineNotice::ServerNotFound { path: server_path });
             return false;
         }
         match WhisperServer::spawn(&self.config, self.server_threads, self.below_normal, cancel) {
             Ok(Some(server)) => {
-                state.server = Some(server);
+                *server_slot = Some(server);
+                self.server_running.store(true, Ordering::Release);
                 true
             }
             Ok(None) => false,
             Err(reason) => {
-                state.disable_server(EngineNotice::ServerFallback { reason });
+                self.disable_server(server_slot, EngineNotice::ServerFallback { reason });
                 false
             }
         }

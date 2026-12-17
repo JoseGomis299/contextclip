@@ -25,11 +25,20 @@ use crate::runner::{POLL_INTERVAL, TranscriptionStep, kill_and_reap, stderr_tail
 use crate::{AudioSource, EngineProfile, Transcript, WhisperConfig, parse_server_json};
 
 const MAX_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_SPAWN_ATTEMPTS: usize = 2;
 const IO_POLL_SLICE: Duration = Duration::from_millis(50);
 const HEALTH_CONNECT_TIMEOUT: Duration = Duration::from_millis(50);
-const HEALTH_READ_TIMEOUT: Duration = Duration::from_millis(200);
+const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_millis(200);
+const MAX_HEALTH_RESPONSE_BYTES: usize = 4096;
 const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 const ERROR_BODY_SNIPPET: usize = 512;
+
+enum ReadyOutcome {
+    Ready,
+    Cancelled,
+    ExitedEarly(String),
+    Failed(String),
+}
 
 pub(crate) struct WhisperServer {
     child: Child,
@@ -42,7 +51,12 @@ pub(crate) struct WhisperServer {
 
 impl WhisperServer {
     /// Spawns `whisper-server` on `127.0.0.1` with an OS-chosen port and random
-    /// inference path, waiting for `GET /health` to return HTTP 200.
+    /// inference path, waiting for `GET /health` to return HTTP 200 with
+    /// `{"status":"ok"}`.
+    ///
+    /// If the first process exits before becoming ready (e.g., an ephemeral
+    /// port claim race after releasing the probe listener), retries once on a
+    /// fresh loopback port within the same overall startup deadline.
     ///
     /// Returns `Ok(None)` if `cancel` is triggered before readiness.
     pub(crate) fn spawn(
@@ -58,98 +72,117 @@ impl WhisperServer {
         if !server_exe.is_file() {
             return Err(format!("whisper-server not found at {}", server_exe.display()));
         }
-        let scratch = tempfile::Builder::new()
-            .prefix("recorder-whisper-server-")
-            .tempdir()
-            .map_err(|e| format!("cannot create server scratch directory: {e}"))?;
-        let stderr_path = scratch.path().join("stderr.log");
-        let port = pick_ephemeral_port().map_err(|e| format!("cannot pick loopback port: {e}"))?;
-        let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
-        let inference_path = format!("/vp-{}", random_hex_128());
-
-        let stderr_file = File::create(&stderr_path)
-            .map_err(|e| format!("cannot create server stderr log: {e}"))?;
-        let mut command = Command::new(&server_exe);
-        command
-            .arg("-m")
-            .arg(&config.model)
-            .arg("--host")
-            .arg("127.0.0.1")
-            .arg("--port")
-            .arg(port.to_string())
-            .arg("--inference-path")
-            .arg(&inference_path)
-            .arg("-l")
-            .arg(&config.language)
-            .arg("-t")
-            .arg(threads.max(1).to_string())
-            .args(["-bs", "5", "-bo", "5", "-nlp"])
-            .current_dir(scratch.path())
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(stderr_file);
-        if let Some(vad) = config.vad_model_file() {
-            command.arg("--vad").arg("-vm").arg(vad);
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
-            let priority = if below_normal { BELOW_NORMAL_PRIORITY_CLASS } else { 0 };
-            command.creation_flags(CREATE_NO_WINDOW | priority);
-        }
-        #[cfg(not(windows))]
-        let _ = below_normal;
-
-        let child = command
-            .spawn()
-            .map_err(|e| format!("cannot start {}: {e}", server_exe.display()))?;
-
-        let mut server = Self {
-            child,
-            addr,
-            inference_path,
-            stderr_path,
-            _scratch: scratch,
-        };
         let startup_limit = config.timeout.min(MAX_STARTUP_TIMEOUT);
-        if !server.wait_until_ready(startup_limit, cancel)? {
-            return Ok(None);
+        let deadline = Instant::now() + startup_limit;
+
+        for attempt in 0..MAX_SPAWN_ATTEMPTS {
+            if is_cancelled(cancel) {
+                return Ok(None);
+            }
+            let scratch = tempfile::Builder::new()
+                .prefix("recorder-whisper-server-")
+                .tempdir()
+                .map_err(|e| format!("cannot create server scratch directory: {e}"))?;
+            let stderr_path = scratch.path().join("stderr.log");
+            let port =
+                pick_ephemeral_port().map_err(|e| format!("cannot pick loopback port: {e}"))?;
+            let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
+            let inference_path = format!("/vp-{}", random_hex_128());
+
+            let stderr_file = File::create(&stderr_path)
+                .map_err(|e| format!("cannot create server stderr log: {e}"))?;
+            let mut command = Command::new(&server_exe);
+            command
+                .arg("-m")
+                .arg(&config.model)
+                .arg("--host")
+                .arg("127.0.0.1")
+                .arg("--port")
+                .arg(port.to_string())
+                .arg("--inference-path")
+                .arg(&inference_path)
+                .arg("-l")
+                .arg(&config.language)
+                .arg("-t")
+                .arg(threads.max(1).to_string())
+                .args(["-bs", "5", "-bo", "5", "-nlp"])
+                .current_dir(scratch.path())
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(stderr_file);
+            if let Some(vad) = config.vad_model_file() {
+                command.arg("--vad").arg("-vm").arg(vad);
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+                let priority = if below_normal { BELOW_NORMAL_PRIORITY_CLASS } else { 0 };
+                command.creation_flags(CREATE_NO_WINDOW | priority);
+            }
+            #[cfg(not(windows))]
+            let _ = below_normal;
+
+            let child = command
+                .spawn()
+                .map_err(|e| format!("cannot start {}: {e}", server_exe.display()))?;
+
+            let mut server = Self {
+                child,
+                addr,
+                inference_path,
+                stderr_path,
+                _scratch: scratch,
+            };
+            match server.wait_until_ready(deadline, startup_limit, cancel) {
+                ReadyOutcome::Ready => return Ok(Some(server)),
+                ReadyOutcome::Cancelled => return Ok(None),
+                ReadyOutcome::ExitedEarly(err) => {
+                    if attempt + 1 < MAX_SPAWN_ATTEMPTS && Instant::now() < deadline {
+                        continue;
+                    }
+                    return Err(err);
+                }
+                ReadyOutcome::Failed(err) => return Err(err),
+            }
         }
-        Ok(Some(server))
+        unreachable!("MAX_SPAWN_ATTEMPTS is at least 1")
     }
 
     fn wait_until_ready(
         &mut self,
-        timeout: Duration,
+        deadline: Instant,
+        startup_limit: Duration,
         cancel: Option<&AtomicBool>,
-    ) -> Result<bool, String> {
-        let deadline = Instant::now() + timeout;
+    ) -> ReadyOutcome {
         loop {
             if is_cancelled(cancel) {
-                return Ok(false);
+                return ReadyOutcome::Cancelled;
             }
             match self.child.try_wait() {
                 Ok(Some(status)) => {
                     let tail = stderr_tail(&self.stderr_path);
-                    return Err(format!(
+                    return ReadyOutcome::ExitedEarly(format!(
                         "whisper-server exited before becoming ready (code {:?}){}",
                         status.code(),
                         format_stderr(&tail)
                     ));
                 }
                 Ok(None) => (),
-                Err(error) => return Err(format!("cannot check whisper-server status: {error}")),
+                Err(error) => {
+                    return ReadyOutcome::Failed(format!(
+                        "cannot check whisper-server status: {error}"
+                    ));
+                }
             }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if probe_health(self.addr, remaining.min(HEALTH_CONNECT_TIMEOUT)) {
-                return Ok(true);
+            if probe_health(self.addr, deadline) {
+                return ReadyOutcome::Ready;
             }
             if Instant::now() >= deadline {
                 let tail = stderr_tail(&self.stderr_path);
-                return Err(format!(
-                    "whisper-server did not become ready within {timeout:?}{}",
+                return ReadyOutcome::Failed(format!(
+                    "whisper-server did not become ready within {startup_limit:?}{}",
                     format_stderr(&tail)
                 ));
             }
@@ -191,6 +224,7 @@ impl WhisperServer {
             std::fs::read(wav_path).map_err(|e| format!("cannot read normalized WAV: {e}"))?;
         let boundary = format!("----vp-boundary-{}", random_hex_128());
         let body = build_multipart_body(&boundary, &wav_bytes, config, profile);
+        drop(wav_bytes);
 
         step(TranscriptionStep::RunningWhisper);
         let deadline = Instant::now() + config.timeout;
@@ -209,6 +243,7 @@ impl WhisperServer {
                 return Err(format!("{error}{}", format_stderr(&tail)));
             }
         };
+        drop(body);
 
         if response.status != 200 {
             let snippet = String::from_utf8_lossy(
@@ -250,7 +285,8 @@ fn pick_ephemeral_port() -> io::Result<u16> {
     Ok(listener.local_addr()?.port())
 }
 
-/// Generates 128 bits of hex entropy using fresh OS-seeded `RandomState` keys.
+/// Generates 128 bits of hex entropy from `RandomState` (OS-CSPRNG-seeded per
+/// thread and stepped on each call).
 fn random_hex_128() -> String {
     let mut h1 = RandomState::new().build_hasher();
     h1.write_u64(0x9e37_79b9_7f4a_7c15);
@@ -259,26 +295,69 @@ fn random_hex_128() -> String {
     format!("{:016x}{:016x}", h1.finish(), h2.finish())
 }
 
-fn probe_health(addr: SocketAddrV4, timeout: Duration) -> bool {
-    let connect_timeout = timeout.clamp(Duration::from_millis(10), HEALTH_CONNECT_TIMEOUT);
-    let io_timeout = timeout.clamp(Duration::from_millis(10), HEALTH_READ_TIMEOUT);
+fn probe_health(addr: SocketAddrV4, startup_deadline: Instant) -> bool {
+    let now = Instant::now();
+    let deadline = startup_deadline.min(now + HEALTH_PROBE_TIMEOUT);
+    let connect_timeout = deadline.saturating_duration_since(now).min(HEALTH_CONNECT_TIMEOUT);
+    if connect_timeout.is_zero() {
+        return false;
+    }
     let Ok(mut stream) = TcpStream::connect_timeout(&addr.into(), connect_timeout) else {
         return false;
     };
-    let _ = stream.set_read_timeout(Some(io_timeout));
-    let _ = stream.set_write_timeout(Some(io_timeout));
     let req = format!(
         "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
         addr.port()
     );
-    if stream.write_all(req.as_bytes()).is_err() {
-        return false;
+    let mut pending = req.as_bytes();
+    while !pending.is_empty() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() || stream.set_write_timeout(Some(remaining)).is_err() {
+            return false;
+        }
+        match stream.write(pending) {
+            Ok(0) => return false,
+            Ok(n) => pending = &pending[n..],
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        }
     }
-    let mut buf = [0u8; 256];
-    let Ok(n) = stream.read(&mut buf) else {
+
+    let mut raw = Vec::with_capacity(256);
+    let mut progress = ResponseProgress::default();
+    let mut buf = [0u8; 512];
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() || stream.set_read_timeout(Some(remaining)).is_err() {
+            return false;
+        }
+        match stream.read(&mut buf) {
+            // Only actual EOF completes a close-delimited response.
+            Ok(0) => break,
+            Ok(n) => {
+                if raw.len().saturating_add(n) > MAX_HEALTH_RESPONSE_BYTES {
+                    return false;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if progress.advance(&raw) {
+                    break;
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        }
+    }
+    is_healthy_response(&raw) && Instant::now() < deadline
+}
+
+fn is_healthy_response(raw: &[u8]) -> bool {
+    let Ok(response) = parse_http_response(raw) else {
         return false;
     };
-    parse_status_code(&buf[..n]) == Some(200)
+    response.status == 200
+        && matches!(serde_json::from_slice::<serde_json::Value>(&response.body),
+            Ok(serde_json::Value::Object(fields)) if fields.len() == 1
+                && fields.get("status").and_then(serde_json::Value::as_str) == Some("ok"))
 }
 
 fn build_multipart_body(
@@ -403,6 +482,7 @@ fn read_response_bounded(
     cancel: Option<&AtomicBool>,
 ) -> Result<Option<Vec<u8>>, String> {
     let mut buf = Vec::new();
+    let mut progress = ResponseProgress::default();
     let mut chunk = [0u8; 8192];
     loop {
         if is_cancelled(cancel) {
@@ -418,7 +498,7 @@ fn read_response_bounded(
                     return Err("whisper-server response exceeded size limit".to_owned());
                 }
                 buf.extend_from_slice(&chunk[..n]);
-                if response_is_complete(&buf) {
+                if progress.advance(&buf) {
                     break;
                 }
             }
@@ -434,19 +514,106 @@ fn read_response_bounded(
     Ok(Some(buf))
 }
 
-fn response_is_complete(raw: &[u8]) -> bool {
-    let Some(header_end) = find_header_end(raw) else {
-        return false;
-    };
-    let headers = String::from_utf8_lossy(&raw[..header_end]);
-    let body = &raw[header_end..];
-    if is_chunked(&headers) {
-        return decode_chunked(body).is_ok();
+#[derive(Default)]
+enum ResponseFrame {
+    #[default]
+    Headers,
+    ContentLength(usize),
+    ChunkSize(usize),
+    ChunkBody(usize),
+    Trailers(usize),
+    NeedsEof,
+    Complete,
+}
+
+/// Locates the end of a framed response in an append-only buffer. Parsed
+/// offsets and delimiter search progress survive fragmented socket reads.
+#[derive(Default)]
+struct ResponseProgress {
+    frame: ResponseFrame,
+    scan_from: usize,
+}
+
+impl ResponseProgress {
+    fn advance(&mut self, raw: &[u8]) -> bool {
+        loop {
+            self.frame = match self.frame {
+                ResponseFrame::Headers => {
+                    let Some(end) = self.scan_for(raw, b"\r\n\r\n") else {
+                        return false;
+                    };
+                    let headers = String::from_utf8_lossy(&raw[..end]);
+                    if is_chunked(&headers) {
+                        ResponseFrame::ChunkSize(end)
+                    } else if let Some(end) = header_value(&headers, "content-length")
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .and_then(|len| end.checked_add(len))
+                    {
+                        ResponseFrame::ContentLength(end)
+                    } else {
+                        ResponseFrame::NeedsEof
+                    }
+                }
+                ResponseFrame::ContentLength(end) => return raw.len() >= end,
+                ResponseFrame::ChunkSize(start) => {
+                    let Some(end) = self.scan_for(raw, b"\r\n") else {
+                        return false;
+                    };
+                    match parse_chunk_size(&raw[start..end - 2]) {
+                        Ok(0) => ResponseFrame::Trailers(end),
+                        Ok(size) => match end.checked_add(size).and_then(|n| n.checked_add(2)) {
+                            Some(next) => ResponseFrame::ChunkBody(next),
+                            None => ResponseFrame::NeedsEof,
+                        },
+                        // The final parser still reports the framing error at EOF.
+                        Err(_) => ResponseFrame::NeedsEof,
+                    }
+                }
+                ResponseFrame::ChunkBody(end) => {
+                    if raw.len() < end {
+                        return false;
+                    }
+                    if &raw[end - 2..end] != b"\r\n" {
+                        ResponseFrame::NeedsEof
+                    } else {
+                        self.scan_from = end;
+                        ResponseFrame::ChunkSize(end)
+                    }
+                }
+                ResponseFrame::Trailers(start) => {
+                    if raw[start..].starts_with(b"\r\n") || self.scan_for(raw, b"\r\n\r\n").is_some() {
+                        ResponseFrame::Complete
+                    } else {
+                        return false;
+                    }
+                }
+                ResponseFrame::NeedsEof => return false,
+                ResponseFrame::Complete => return true,
+            };
+        }
     }
-    if let Some(len) = header_value(&headers, "content-length").and_then(|v| v.parse::<usize>().ok()) {
-        return body.len() >= len;
+
+    fn scan_for(&mut self, raw: &[u8], delimiter: &[u8]) -> Option<usize> {
+        let mut windows = raw[self.scan_from..].windows(delimiter.len());
+        let count = windows.len();
+        if let Some(relative) = windows.position(|window| {
+            #[cfg(test)]
+            SCAN_WINDOWS.set(SCAN_WINDOWS.get() + 1);
+            window == delimiter
+        }) {
+            self.scan_from += relative + delimiter.len();
+            Some(self.scan_from)
+        } else {
+            // Advance past every tested start while retaining the partial suffix.
+            self.scan_from += count;
+            None
+        }
     }
-    false
+}
+
+#[cfg(test)]
+thread_local! {
+    static SCAN_WINDOWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn find_header_end(raw: &[u8]) -> Option<usize> {
@@ -500,6 +667,13 @@ fn parse_http_response(raw: &[u8]) -> Result<HttpResponse, String> {
     Ok(HttpResponse { status, body })
 }
 
+fn parse_chunk_size(line: &[u8]) -> Result<usize, String> {
+    let size_line = std::str::from_utf8(line)
+        .map_err(|_| "invalid UTF-8 in chunk size".to_owned())?;
+    let size_hex = size_line.split(';').next().unwrap_or("").trim();
+    usize::from_str_radix(size_hex, 16).map_err(|_| format!("invalid chunk size {size_hex:?}"))
+}
+
 fn decode_chunked(input: &[u8]) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     let mut pos = 0;
@@ -507,11 +681,7 @@ fn decode_chunked(input: &[u8]) -> Result<Vec<u8>, String> {
         let Some(rel) = input[pos..].windows(2).position(|w| w == b"\r\n") else {
             return Err("truncated chunked HTTP response".to_owned());
         };
-        let size_line = std::str::from_utf8(&input[pos..pos + rel])
-            .map_err(|_| "invalid UTF-8 in chunk size".to_owned())?;
-        let size_hex = size_line.split(';').next().unwrap_or("").trim();
-        let size = usize::from_str_radix(size_hex, 16)
-            .map_err(|_| format!("invalid chunk size {size_hex:?}"))?;
+        let size = parse_chunk_size(&input[pos..pos + rel])?;
         pos += rel + 2;
         if size == 0 {
             // Require terminating CRLF (immediately or after trailer lines).
@@ -563,11 +733,11 @@ mod tests {
         assert_eq!(resp.body, b"hello world");
 
         let overflow = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\nhello";
-        assert!(!response_is_complete(overflow));
+        assert!(!ResponseProgress::default().advance(overflow));
         assert!(parse_http_response(overflow).is_err());
 
         let truncated = b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\nshort";
-        assert!(!response_is_complete(truncated));
+        assert!(!ResponseProgress::default().advance(truncated));
         assert!(parse_http_response(truncated).is_err());
     }
 
@@ -587,5 +757,79 @@ mod tests {
         assert!(final_str.contains("name=\"beam_size\"\r\n\r\n5\r\n"));
         assert!(final_str.contains("name=\"best_of\"\r\n\r\n5\r\n"));
         assert!(final_str.contains("name=\"audio_ctx\"\r\n\r\n0\r\n"));
+    }
+
+    #[test]
+    fn is_chunked_complete_validates_chunks_trailers_and_overflow() {
+        let is_chunked_complete = |body: &[u8]| {
+            let mut raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+            raw.extend_from_slice(body);
+            ResponseProgress::default().advance(&raw)
+        };
+        assert!(is_chunked_complete(b"0\r\n\r\n"));
+        assert!(is_chunked_complete(b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"));
+        assert!(is_chunked_complete(b"5;ext=1\r\nhello\r\n0;last=yes\r\n\r\n"));
+        assert!(is_chunked_complete(b"5\r\nhello\r\n0\r\nX-Trailer: ok\r\nX-Two: 2\r\n\r\n"));
+
+        assert!(!is_chunked_complete(b""));
+        assert!(!is_chunked_complete(b"0\r\n"));
+        assert!(!is_chunked_complete(b"5\r\nhello\r\n"));
+        assert!(!is_chunked_complete(b"5\r\nhel"));
+        assert!(!is_chunked_complete(b"5\r\nhelloXX0\r\n\r\n"));
+        assert!(!is_chunked_complete(b"5\r\nhello\r\n0\r\nX-Trailer: incomplete\r\n"));
+        assert!(!is_chunked_complete(b"zzzz\r\nhello\r\n0\r\n\r\n"));
+        assert!(!is_chunked_complete(b"ffffffffffffffff\r\nhello"));
+        let near_max = format!("{:x}\r\nhello", usize::MAX - 1);
+        assert!(!is_chunked_complete(near_max.as_bytes()));
+    }
+
+    #[test]
+    fn fragmented_http_response_scans_each_delimiter_window_at_most_once() {
+        let mut raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        let extension = "x".repeat(128);
+        write!(raw, "1;name={extension}\r\na\r\n").unwrap();
+        for _ in 0..128 {
+            raw.extend_from_slice(b"1\r\na\r\n");
+        }
+        write!(raw, "0\r\nX-Trailer: {extension}\r\n\r\n").unwrap();
+
+        SCAN_WINDOWS.set(0);
+        let mut progress = ResponseProgress::default();
+        for end in 1..=raw.len() {
+            assert_eq!(progress.advance(&raw[..end]), end == raw.len(), "prefix {end}");
+        }
+        let windows = SCAN_WINDOWS.get();
+        assert!(windows <= raw.len(), "scanned {windows} windows for {} bytes", raw.len());
+        assert_eq!(parse_http_response(&raw).unwrap().body, vec![b'a'; 129]);
+    }
+
+    #[test]
+    fn health_response_requires_http_200_and_json_status_ok() {
+        assert!(is_healthy_response(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\n\r\n{\"status\":\"ok\"}"
+        ));
+        assert!(is_healthy_response(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nf\r\n{\"status\":\"ok\"}\r\n0\r\n\r\n"
+        ));
+        assert!(is_healthy_response(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"status\": \"ok\"}"
+        ));
+        assert!(!is_healthy_response(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"status\": \"ok\", \"extra\": 1}"
+        ));
+
+        assert!(!is_healthy_response(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK"));
+        assert!(!is_healthy_response(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 20\r\n\r\n{\"status\":\"loading\"}"
+        ));
+        assert!(!is_healthy_response(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}"
+        ));
+        assert!(!is_healthy_response(
+            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 15\r\n\r\n{\"status\":\"ok\"}"
+        ));
+        assert!(!is_healthy_response(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 15\r\n\r\n{\"status\":\"o"
+        ));
     }
 }
