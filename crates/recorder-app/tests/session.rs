@@ -2,7 +2,7 @@
 //! backend, with fake media and transcription behind its two seams and a
 //! real library in a temp folder.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -33,6 +33,7 @@ struct Script {
     notices: Vec<String>,
     fail_start: bool,
     fail_stop: bool,
+    reject_next_screenshot: Cell<bool>,
     narration: bool,
     loopback_wav: Option<recorder_audio::AudioSource>,
     /// Raised by the running session, e.g. a device unplugged mid-recording.
@@ -88,6 +89,10 @@ impl Media for FakeMedia {
     }
 
     fn encode_png(&self, width: u32, height: u32, bgra: &[u8]) -> Result<Vec<u8>, String> {
+        self.calls.borrow_mut().push(format!("encode:{width}x{height}"));
+        if self.script.reject_next_screenshot.replace(false) {
+            return Ok(b"not a PNG".to_vec());
+        }
         let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
         png.extend(format!("{width}x{height}:").bytes());
         png.extend_from_slice(bgra);
@@ -607,6 +612,51 @@ fn screenshot_saves_the_cropped_region_at_the_invocation_media_time() {
     let mut expected = b"\x89PNG\r\n\x1a\n2x2:".to_vec();
     expected.extend([1, 0, 9, 255, 2, 0, 9, 255, 1, 1, 9, 255, 2, 1, 9, 255]);
     assert_eq!(png, expected);
+}
+
+#[test]
+fn screenshot_preview_exposes_the_single_saved_crop() {
+    let mut rig = rig(recorded_mic(), TranscriptOutcome::Unavailable("no whisper".into()));
+    rig.backend.handle(Request::ToggleRecording).unwrap();
+    let Ok(Outcome::PickRegion(frame)) = rig.backend.handle(Request::Screenshot) else { panic!("no frame") };
+    let region = PixelRect { x: 1, y: 0, width: 3, height: 2 };
+    let (size, pixels) = rig.backend.save_screenshot_with_pixels(RegionCapture { frame, region }).unwrap();
+    assert_eq!(size, Size::new(3, 2).unwrap());
+    assert_eq!(pixels, [1, 0, 9, 255, 2, 0, 9, 255, 3, 0, 9, 255, 1, 1, 9, 255, 2, 1, 9, 255, 3, 1, 9, 255]);
+    rig.backend.handle(Request::ToggleRecording).unwrap();
+
+    let id = rig.library.latest().unwrap().unwrap().id;
+    let details = rig.library.get(id).unwrap();
+    let [shot] = details.screenshots.as_slice() else { panic!("expected one saved screenshot") };
+    assert_eq!(shot.number, 1);
+    assert_eq!(shot.media_time_ms, 15_000);
+    assert_eq!((shot.region.x, shot.region.y, shot.region.width, shot.region.height), (1, 0, 3, 2));
+    let mut expected = b"\x89PNG\r\n\x1a\n3x2:".to_vec();
+    expected.extend(pixels);
+    assert_eq!(std::fs::read(&shot.image).unwrap(), expected);
+    assert_eq!(*rig.calls.borrow(), ["start Bug report - Firefox", "encode:3x2", "stop"]);
+}
+
+#[test]
+fn screenshot_preview_is_not_returned_when_storage_rejects_the_image() {
+    let mut rig = rig(
+        Script { reject_next_screenshot: Cell::new(true), ..recorded_mic() },
+        TranscriptOutcome::Unavailable("no whisper".into()),
+    );
+    rig.backend.handle(Request::ToggleRecording).unwrap();
+    let Ok(Outcome::PickRegion(frame)) = rig.backend.handle(Request::Screenshot) else { panic!("no frame") };
+    let region = PixelRect { x: 0, y: 0, width: 2, height: 2 };
+    assert_eq!(
+        rig.backend.save_screenshot_with_pixels(RegionCapture { frame: frame.clone(), region }),
+        Err(Refusal::Failed("screenshot not saved: invalid input: screenshot is not a PNG image".into())),
+    );
+    rig.backend.save_screenshot_with_pixels(RegionCapture { frame, region }).unwrap();
+    rig.backend.handle(Request::ToggleRecording).unwrap();
+    let id = rig.library.latest().unwrap().unwrap().id;
+    let details = rig.library.get(id).unwrap();
+    let [shot] = details.screenshots.as_slice() else { panic!("expected only the successful screenshot") };
+    assert_eq!(shot.number, 1);
+    assert_eq!(*rig.calls.borrow(), ["start Bug report - Firefox", "encode:2x2", "encode:2x2", "stop"]);
 }
 
 #[test]

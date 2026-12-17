@@ -19,7 +19,7 @@ use windows::core::{Error, Result, w};
 
 use recorder_interaction::{PixelRect, RgbaLayer, Size};
 
-use super::{CAMERA_CLASS, OVERLAY_CLASS, TOOLBAR_CLASS, instance};
+use super::{CAMERA_CLASS, OVERLAY_CLASS, TOOLBAR_CLASS, instance, screenshot_notice::CLASS};
 use crate::pixels::premultiply_into;
 use crate::sources::ScreenRect;
 
@@ -32,6 +32,8 @@ pub enum Kind {
     Interactive,
     /// Takes mouse clicks and drags without ever stealing keyboard focus.
     Toolbar,
+    /// Takes pointer input without taking focus, even when clicked to dismiss.
+    ScreenshotNotice,
     /// Interactive floating camera PiP / fullscreen window (supports drag, resize, double-click, Esc).
     Camera,
 }
@@ -55,13 +57,14 @@ impl Overlay {
         let mut style: WINDOW_EX_STYLE = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
         match kind {
             Kind::ClickThrough => style |= WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
-            Kind::Toolbar => style |= WS_EX_NOACTIVATE,
+            Kind::Toolbar | Kind::ScreenshotNotice => style |= WS_EX_NOACTIVATE,
             Kind::Interactive | Kind::Camera => {}
         }
         let (width, height) = (size.width() as i32, size.height() as i32);
         let class = match kind {
             Kind::Toolbar => TOOLBAR_CLASS,
             Kind::Camera => CAMERA_CLASS,
+            Kind::ScreenshotNotice => CLASS,
             Kind::ClickThrough | Kind::Interactive => OVERLAY_CLASS,
         };
         // SAFETY: the class was registered by `run` before any overlay exists;
@@ -230,6 +233,10 @@ impl Dib {
             }
             Ok(Self { size, dc, bitmap, previous, bits })
         }
+    }
+
+    pub(super) fn dc(&self) -> HDC {
+        self.dc
     }
 
     pub(super) fn pixels_mut(&mut self) -> &mut [u8] {

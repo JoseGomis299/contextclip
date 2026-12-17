@@ -9,6 +9,7 @@ pub mod control;
 mod hooks;
 mod layered;
 mod processing;
+mod screenshot_notice;
 mod setup;
 mod tray;
 
@@ -63,6 +64,7 @@ use control::{AppDecider, Answer, ControlPipe, RemoteJob, RemoteRequest, RemoteS
 use hooks::{InputHooks, RawInput};
 use layered::{Dib, Kind, Overlay};
 use processing::ProcessingOverlay;
+use screenshot_notice::ScreenshotNotice;
 use tray::Tray;
 
 const SHELL_CLASS: PCWSTR = w!("VideoPromptingShell");
@@ -183,6 +185,7 @@ struct App {
     camera: Option<CameraWindow>,
     canvas: Option<Canvas>,
     picker: Option<Picker>,
+    screenshot_notice: Option<ScreenshotNotice>,
     /// The source submenu's entries, in menu order.
     sources: Vec<Source>,
     /// The camera device submenu's entries, in menu order.
@@ -223,6 +226,10 @@ pub fn run(
         class.lpszClassName = CAMERA_CLASS;
         class.style = CS_DBLCLKS;
         class.hCursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
+        RegisterClassW(&class);
+        class.lpszClassName = screenshot_notice::CLASS;
+        class.lpfnWndProc = Some(screenshot_notice::wndproc);
+        class.style = Default::default();
         RegisterClassW(&class);
         CreateWindowExW(WS_EX_TOOLWINDOW, SHELL_CLASS, w!("Video Prompting"), WS_POPUP, 0, 0, 0, 0, None, None, Some(instance()), None)?
     };
@@ -287,6 +294,7 @@ pub fn run(
         camera: None,
         canvas: None,
         picker: None,
+        screenshot_notice: None,
         sources: Vec::new(),
         cameras: Vec::new(),
         selected_camera: None,
@@ -438,6 +446,10 @@ impl App {
             return self.canvas_input(hwnd, msg, wparam, lparam).then_some(LRESULT(0));
         } else if self.picker.as_ref().is_some_and(|picker| picker.overlay.hwnd() == hwnd) {
             return self.picker_input(hwnd, msg, wparam, lparam).then_some(LRESULT(0));
+        } else if let Some(notice) = self.screenshot_notice.as_ref()
+            && notice.hwnd() == hwnd && msg == WM_LBUTTONUP && notice.dismisses(point(lparam))
+        {
+            self.screenshot_notice = None;
         } else {
             return None;
         }
@@ -451,6 +463,9 @@ impl App {
 
     fn poll_notices(&mut self) {
         let now = Instant::now();
+        if self.screenshot_notice.as_ref().is_some_and(|notice| notice.expired(now)) {
+            self.screenshot_notice = None;
+        }
         for update in self.processing.try_iter() {
             self.processing_overlay.update(update, now);
         }
@@ -1532,8 +1547,19 @@ impl App {
             PickerStep::Confirmed(capture) => {
                 self.overlays.picker_open = false;
                 drop(overlay);
-                match self.session.save_screenshot(capture) {
-                    Ok(()) => log("screenshot saved"),
+                match self.session.save_screenshot_with_pixels(capture) {
+                    Ok((size, pixels)) => {
+                        log("screenshot saved");
+                        let source = self.mapping().bounds();
+                        let area = self.work_area_for(source.x + source.width as i32 / 2, source.y + source.height as i32 / 2);
+                        self.screenshot_notice = match ScreenshotNotice::show(area, size, &pixels) {
+                            Ok(notice) => notice,
+                            Err(error) => {
+                                log(&format!("cannot show saved screenshot notice: {error}"));
+                                None
+                            }
+                        };
+                    }
                     Err(refusal) => self.warn(&format!("screenshot not saved: {refusal}")),
                 }
             }
