@@ -122,6 +122,9 @@ impl Media for WindowsMedia {
 
         if let Some(target) = target {
             let mut options = RecordingOptions::new(package.video());
+            options.max_width = request.video.max_width;
+            options.max_height = request.video.max_height;
+            options.video_bitrate = request.video.bitrate_bps();
             let mut tracks = Vec::new();
             for planned in &plan {
                 let format = AudioFormat { sample_rate: TRACK_FORMAT.sample_rate, channels: TRACK_FORMAT.channels };
@@ -306,12 +309,9 @@ impl MediaSession for LiveSession {
         }
     }
 
-    fn set_overlay(&mut self, overlay: Option<RgbaLayer>) {
+    fn set_overlay(&mut self, overlay: Option<Arc<RgbaLayer>>) {
         let Some(recorder) = &self.recorder else { return };
-        let layer = overlay.map(|layer| {
-            let size = FrameSize::new(layer.size().width(), layer.size().height());
-            recorder_capture::RgbaLayer::new(size, layer.into_pixels())
-        });
+        let layer = overlay.map(shared_capture_layer);
         let result = match layer.transpose() {
             Ok(layer) => recorder.set_overlay(layer),
             Err(error) => Err(error.into()),
@@ -640,5 +640,35 @@ fn write_wav_slot(
     match writer.as_mut() {
         Some(w) => w.write_chunk(chunk).map_err(|error| error.to_string()),
         None => Ok(()),
+    }
+}
+
+/// Shares an immutable `recorder_interaction::RgbaLayer` with `recorder_capture`
+/// without copying its pixel buffer.
+struct SharedOverlayPixels(Arc<RgbaLayer>);
+
+impl AsRef<[u8]> for SharedOverlayPixels {
+    fn as_ref(&self) -> &[u8] {
+        self.0.pixels()
+    }
+}
+
+fn shared_capture_layer(layer: Arc<RgbaLayer>) -> Result<recorder_capture::RgbaLayer, recorder_capture::FrameError> {
+    let size = FrameSize::new(layer.size().width(), layer.size().height());
+    recorder_capture::RgbaLayer::from_shared(size, Arc::new(SharedOverlayPixels(layer)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_capture_layer_reuses_exact_interaction_pixel_pointer() {
+        let size = Size::new(4, 2).unwrap();
+        let layer = Arc::new(RgbaLayer::from_pixels(size, [1, 2, 3, 255].repeat(8)).unwrap());
+        let expected_ptr = layer.pixels().as_ptr();
+        let capture = shared_capture_layer(Arc::clone(&layer)).unwrap();
+        assert_eq!(capture.size(), FrameSize::new(4, 2));
+        assert_eq!(capture.pixels().as_ptr(), expected_ptr);
     }
 }

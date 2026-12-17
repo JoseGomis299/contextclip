@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use recorder_app::backend::{BackendError, Frame, RecorderBackend};
+use recorder_app::config::VideoSettings;
 use recorder_app::session::{
     LibraryBackend, library_root, Media, MediaSession, ProcessingStage, StartRequest, Started, TranscriptOutcome,
     Transcriber, TranscriptionStep,
@@ -47,6 +48,8 @@ struct FakeMedia {
     calls: Calls,
     script: Script,
     requests: Rc<RefCell<Vec<Vec<CaptureSource>>>>,
+    video_requests: Rc<RefCell<Vec<VideoSettings>>>,
+    overlay_ptrs: Rc<RefCell<Vec<Option<usize>>>>,
 }
 
 struct FakeSession {
@@ -55,6 +58,7 @@ struct FakeSession {
     audio_only: bool,
     script: Script,
     live_transcription: bool,
+    overlay_ptrs: Rc<RefCell<Vec<Option<usize>>>>,
 }
 
 impl Media for FakeMedia {
@@ -66,6 +70,7 @@ impl Media for FakeMedia {
         create: &mut dyn FnMut(&[AudioSource]) -> Result<RecordingPackage, String>,
     ) -> Result<Started<FakeSession>, String> {
         self.requests.borrow_mut().push(request.audio.clone());
+        self.video_requests.borrow_mut().push(request.video);
         self.calls.borrow_mut().push(format!("start {}", request.source.name));
         if request.live_transcription {
             self.calls.borrow_mut().push("preview requested".into());
@@ -76,7 +81,7 @@ impl Media for FakeMedia {
         let package = create(&self.script.recorded)?;
         let session = FakeSession {
             calls: self.calls.clone(), package, audio_only: request.source.is_audio_only(), script: self.script.clone(),
-            live_transcription: request.live_transcription,
+            live_transcription: request.live_transcription, overlay_ptrs: Rc::clone(&self.overlay_ptrs),
         };
         Ok(Started { session, notices: self.script.notices.clone() })
     }
@@ -105,7 +110,8 @@ impl MediaSession for FakeSession {
     fn unfreeze(&mut self) {
         self.calls.borrow_mut().push("unfreeze".into());
     }
-    fn set_overlay(&mut self, overlay: Option<RgbaLayer>) {
+    fn set_overlay(&mut self, overlay: Option<Arc<RgbaLayer>>) {
+        self.overlay_ptrs.borrow_mut().push(overlay.as_ref().map(|layer| layer.pixels().as_ptr() as usize));
         self.calls.borrow_mut().push(format!("overlay {}", overlay.is_some()));
     }
     fn latest_frame(&mut self) -> Option<Frame> {
@@ -211,6 +217,8 @@ struct Rig {
     library: Library,
     calls: Calls,
     requests: Rc<RefCell<Vec<Vec<CaptureSource>>>>,
+    video_requests: Rc<RefCell<Vec<VideoSettings>>>,
+    overlay_ptrs: Rc<RefCell<Vec<Option<usize>>>>,
     transcriber: Arc<FakeTranscriber>,
     backend: LibraryBackend<FakeMedia>,
     script_caption: Rc<RefCell<Option<String>>>,
@@ -221,12 +229,20 @@ fn rig(script: Script, outcome: TranscriptOutcome) -> Rig {
     let library = Library::open(dir.path()).unwrap();
     let calls = Calls::default();
     let requests = Rc::default();
+    let video_requests = Rc::default();
+    let overlay_ptrs = Rc::default();
     let script_caption = Rc::clone(&script.caption);
-    let media = FakeMedia { calls: calls.clone(), script, requests: Rc::clone(&requests) };
+    let media = FakeMedia {
+        calls: calls.clone(),
+        script,
+        requests: Rc::clone(&requests),
+        video_requests: Rc::clone(&video_requests),
+        overlay_ptrs: Rc::clone(&overlay_ptrs),
+    };
     let transcriber = Arc::new(FakeTranscriber { outcome, seen: Mutex::default(), gate: Mutex::default() });
     let mut backend = LibraryBackend::new(library.clone(), media, transcriber.clone());
     backend.select_source(window()).unwrap();
-    Rig { _dir: dir, library, calls, requests, transcriber, backend, script_caption }
+    Rig { _dir: dir, library, calls, requests, video_requests, overlay_ptrs, transcriber, backend, script_caption }
 }
 
 fn recorded_mic() -> Script {
@@ -326,7 +342,13 @@ fn audio_settings_change_the_plan() {
 fn start_needs_a_source_and_the_source_is_fixed_while_recording() {
     let dir = tempfile::tempdir().unwrap();
     let library = Library::open(dir.path()).unwrap();
-    let media = FakeMedia { calls: Calls::default(), script: recorded_mic(), requests: Rc::default() };
+    let media = FakeMedia {
+        calls: Calls::default(),
+        script: recorded_mic(),
+        requests: Rc::default(),
+        video_requests: Rc::default(),
+        overlay_ptrs: Rc::default(),
+    };
     let transcriber = Arc::new(FakeTranscriber {
         outcome: TranscriptOutcome::Failed("x".into()),
         seen: Mutex::default(),
@@ -389,11 +411,14 @@ fn pause_freeze_and_overlay_calls_reach_the_session_and_stop_works_while_paused(
     let mut rig = rig(recorded_mic(), TranscriptOutcome::Unavailable("no whisper".into()));
     rig.backend.start().unwrap();
     rig.backend.freeze().unwrap();
-    rig.backend.set_overlay(Some(RgbaLayer::new(Size::new(4, 2).unwrap())));
+    let layer = Arc::new(RgbaLayer::new(Size::new(4, 2).unwrap()));
+    let expected_ptr = layer.pixels().as_ptr() as usize;
+    rig.backend.set_overlay(Some(Arc::clone(&layer)));
     rig.backend.unfreeze().unwrap();
     rig.backend.set_overlay(None);
     rig.backend.pause().unwrap();
     rig.backend.stop().unwrap();
+    assert_eq!(*rig.overlay_ptrs.borrow(), [Some(expected_ptr), None]);
     assert_eq!(
         *rig.calls.borrow(),
         ["start Bug report - Firefox", "freeze", "overlay true", "unfreeze", "overlay false", "pause", "stop"]
@@ -542,6 +567,8 @@ fn stopping_system_audio_launches_local_whisper_and_publishes_system_segments() 
         FakeMedia {
             calls: Calls::default(),
             requests: Rc::default(),
+            video_requests: Rc::default(),
+            overlay_ptrs: Rc::default(),
             script: Script {
                 recorded: vec![AudioSource::System],
                 loopback_wav: Some(recorder_audio::AudioSource::System),
@@ -1115,7 +1142,7 @@ impl MediaSession for LivePreviewSession {
     fn resume(&mut self) -> Result<(), String> { Ok(()) }
     fn freeze(&mut self) -> Result<(), String> { Ok(()) }
     fn unfreeze(&mut self) {}
-    fn set_overlay(&mut self, _overlay: Option<RgbaLayer>) {}
+    fn set_overlay(&mut self, _overlay: Option<Arc<RgbaLayer>>) {}
     fn latest_frame(&mut self) -> Option<Frame> { None }
     fn frame_size(&self) -> Size { Size::new(4, 2).unwrap() }
     fn live_caption(&mut self) -> Option<String> {
@@ -1570,4 +1597,21 @@ fn stopping_second_recording_does_not_block_ui_behind_overlapping_final_pass() {
     assert_eq!(transcriber.active_leases(), 0);
     assert!(!transcriber.has_active_engine());
     assert_server_halted(dir.path());
+}
+
+#[test]
+fn video_settings_are_forwarded_into_media_start_requests() {
+    let Rig { _dir, video_requests, backend, .. } =
+        rig(Script::default(), TranscriptOutcome::Unavailable("no whisper".into()));
+    let mut backend: Box<dyn RecorderBackend> = Box::new(backend);
+
+    backend.start().unwrap();
+    backend.stop().unwrap();
+
+    let custom = VideoSettings { max_width: Some(1920), max_height: Some(1080), bitrate_kbps: Some(4500) };
+    backend.set_video_settings(custom);
+    backend.start().unwrap();
+    backend.stop().unwrap();
+
+    assert_eq!(*video_requests.borrow(), [VideoSettings::default(), custom]);
 }

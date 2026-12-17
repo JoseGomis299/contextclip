@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use recorder_app::backend::{BackendError, Frame, LoggingBackend, RecorderBackend};
@@ -12,7 +13,7 @@ struct Fake {
     calls: Vec<String>,
     fail: bool,
     overlays: Vec<Option<usize>>,
-    last_overlay: Option<RgbaLayer>,
+    last_overlay: Option<Arc<RgbaLayer>>,
 }
 
 impl Fake {
@@ -44,7 +45,7 @@ impl RecorderBackend for Fake {
     fn unfreeze(&mut self) -> Result<(), BackendError> {
         self.call("unfreeze")
     }
-    fn set_overlay(&mut self, overlay: Option<RgbaLayer>) {
+    fn set_overlay(&mut self, overlay: Option<Arc<RgbaLayer>>) {
         self.overlays.push(overlay.as_ref().map(|layer| layer.pixels().len()));
         self.last_overlay = overlay;
     }
@@ -214,12 +215,12 @@ fn stacked_layers_reach_the_backend_composited_bottom_to_top() {
     let mut app = controller();
     app.handle(Request::ToggleRecording).unwrap();
     app.update_camera(Some(camera.clone()));
-    assert_eq!(app.backend().last_overlay, Some(camera.clone()), "a single layer goes through unchanged");
+    assert_eq!(app.backend().last_overlay.as_deref(), Some(&camera), "a single layer goes through unchanged");
     app.update_trail(Some(trail.clone()));
     app.update_input_hud(Some(hud.clone()));
     app.update_marks(Some(marks.clone()));
     let expected = blend_over(&blend_over(&blend_over(&camera, &trail), &hud), &marks);
-    assert_eq!(app.backend().last_overlay, Some(expected));
+    assert_eq!(app.backend().last_overlay.as_deref(), Some(&expected));
 }
 
 #[test]
@@ -229,6 +230,45 @@ fn replacing_the_camera_layer_hands_back_the_previous_one_for_reuse() {
     assert_eq!(app.update_camera(Some(first.clone())), None);
     assert_eq!(app.update_camera(Some(RgbaLayer::new(size()))), Some(first));
     assert_eq!(app.update_camera(None), Some(RgbaLayer::new(size())));
+}
+
+#[test]
+fn single_active_layer_shares_exact_pixel_buffer_without_cloning() {
+    let mut app = controller();
+    app.handle(Request::ToggleRecording).unwrap();
+
+    let cam = RgbaLayer::from_pixels(size(), [10, 20, 30, 255].repeat(8)).unwrap();
+    let cam_ptr = cam.pixels().as_ptr();
+    assert_eq!(app.update_camera(Some(cam)), None);
+    let sent_ptr = app.backend().last_overlay.as_ref().expect("overlay pushed").pixels().as_ptr();
+    assert_eq!(sent_ptr, cam_ptr, "single active camera layer must be shared without copying pixels");
+
+    // Adding a second same-size layer composites into a new buffer.
+    let trail = RgbaLayer::from_pixels(size(), [200, 0, 0, 128].repeat(8)).unwrap();
+    let trail_ptr = trail.pixels().as_ptr();
+    app.update_trail(Some(trail));
+    let blended_ptr = app.backend().last_overlay.as_ref().expect("blended overlay").pixels().as_ptr();
+    assert_ne!(blended_ptr, cam_ptr);
+    assert_ne!(blended_ptr, trail_ptr);
+
+    // Clearing the trail returns to single-layer zero-copy sharing of the original camera buffer.
+    app.update_trail(None);
+    let restored_ptr = app.backend().last_overlay.as_ref().expect("restored camera").pixels().as_ptr();
+    assert_eq!(restored_ptr, cam_ptr, "returning to one layer must share its original pixel buffer");
+
+    // Replacing the camera layer swaps the backend first, so the previous unshared buffer can still be recycled.
+    let next_cam = RgbaLayer::from_pixels(size(), [40, 50, 60, 255].repeat(8)).unwrap();
+    let next_ptr = next_cam.pixels().as_ptr();
+    let recycled = app.update_camera(Some(next_cam)).expect("unshared previous camera layer is recycled");
+    assert_eq!(recycled.pixels().as_ptr(), cam_ptr);
+    assert_eq!(app.backend().last_overlay.as_ref().expect("new camera").pixels().as_ptr(), next_ptr);
+
+    // If an encoder snapshot still holds a strong ref to the old layer, update_camera
+    // declines recycling instead of aliasing live memory.
+    let in_flight = Arc::clone(app.backend().last_overlay.as_ref().expect("active camera"));
+    let third_cam = RgbaLayer::from_pixels(size(), [70, 80, 90, 255].repeat(8)).unwrap();
+    assert_eq!(app.update_camera(Some(third_cam)), None, "shared layer must not be recycled while held");
+    drop(in_flight);
 }
 
 #[test]
@@ -315,7 +355,7 @@ fn audio_only_mode_refuses_visual_actions_and_updates_tooltip() {
         fn screenshot(&mut self, _: RegionCapture<Vec<u8>>) -> Result<(), BackendError> { Ok(()) }
         fn freeze(&mut self) -> Result<(), BackendError> { Ok(()) }
         fn unfreeze(&mut self) -> Result<(), BackendError> { Ok(()) }
-        fn set_overlay(&mut self, _: Option<RgbaLayer>) {}
+        fn set_overlay(&mut self, _: Option<Arc<RgbaLayer>>) {}
         fn latest_composed_frame(&mut self) -> Option<Frame> { None }
         fn selected_source(&self) -> Option<&Source> { Some(&self.0) }
     }

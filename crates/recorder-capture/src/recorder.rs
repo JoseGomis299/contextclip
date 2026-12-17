@@ -3,8 +3,8 @@
 
 use crate::{
     compose::{
-        blend_prepared, check_overlay, compose_rows, copy_pitched_rows, encoded_size, make_opaque, ComposedFrame,
-        FrameError, FrameSize, PreparedOverlay, RgbaLayer,
+        blend_prepared, check_overlay, compose_rows, copy_pitched_rows, encoded_size, fit_even_size, make_opaque,
+        BgraScaler, ComposedFrame, FrameError, FrameSize, PreparedOverlay, RgbaLayer,
     },
     d3d_device,
     media::{default_bitrate, pcm16, Admission, AudioError, AudioFormat, FramePacer, Timeline},
@@ -159,18 +159,56 @@ fn on_mta<T: Send + 'static>(job: impl FnOnce() -> Result<T, RecorderError> + Se
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct TrackId(usize);
 
+pub const MIN_VIDEO_BITRATE_BPS: u32 = 100_000;
+pub const MAX_VIDEO_BITRATE_BPS: u32 = 200_000_000;
+pub const MAX_VIDEO_DIMENSION: u32 = 16_384;
+
 #[derive(Clone, Debug)]
 pub struct RecordingOptions {
     pub output: PathBuf,
     pub frame_rate: u32,
-    /// Bits per second; `None` picks a size-based default.
+    /// Bits per second; `None` picks a size-based default for the encoded size.
     pub video_bitrate: Option<u32>,
+    /// Optional upper bound on encoded width in pixels; `None` keeps native width.
+    pub max_width: Option<u32>,
+    /// Optional upper bound on encoded height in pixels; `None` keeps native height.
+    pub max_height: Option<u32>,
     audio_tracks: Vec<AudioFormat>,
 }
 
 impl RecordingOptions {
     pub fn new(output: impl Into<PathBuf>) -> Self {
-        Self { output: output.into(), frame_rate: 30, video_bitrate: None, audio_tracks: Vec::new() }
+        Self {
+            output: output.into(),
+            frame_rate: 30,
+            video_bitrate: None,
+            max_width: None,
+            max_height: None,
+            audio_tracks: Vec::new(),
+        }
+    }
+
+    /// Validates frame rate, bitrate, and resolution cap bounds before starting capture.
+    pub fn validate(&self) -> Result<(), RecorderError> {
+        if !(1..=120).contains(&self.frame_rate) {
+            return Err(RecorderError::Unsupported("frame rate must be 1-120 fps"));
+        }
+        if let Some(bitrate) = self.video_bitrate {
+            if !(MIN_VIDEO_BITRATE_BPS..=MAX_VIDEO_BITRATE_BPS).contains(&bitrate) {
+                return Err(RecorderError::Unsupported("video bitrate must be 100 kbps-200 Mbps"));
+            }
+        }
+        if let Some(width) = self.max_width {
+            if !(2..=MAX_VIDEO_DIMENSION).contains(&width) {
+                return Err(RecorderError::Unsupported("max video width must be 2-16384 pixels"));
+            }
+        }
+        if let Some(height) = self.max_height {
+            if !(2..=MAX_VIDEO_DIMENSION).contains(&height) {
+                return Err(RecorderError::Unsupported("max video height must be 2-16384 pixels"));
+            }
+        }
+        Ok(())
     }
 
     /// Declares an AAC track before `Recorder::start`: the MP4 sink writer
@@ -223,6 +261,7 @@ impl Frames {
 
 struct Shared {
     size: FrameSize,
+    encoded: FrameSize,
     /// Pause/resume/stop and audio admission are serialized by this lock.
     clock: Mutex<Timeline>,
     frames: Mutex<Frames>,
@@ -273,9 +312,7 @@ pub struct Recorder {
 impl Recorder {
     /// Starts capturing and encoding; media time zero is the first source frame.
     pub fn start(target: CaptureTarget, options: RecordingOptions) -> Result<Self, RecorderError> {
-        if !(1..=120).contains(&options.frame_rate) {
-            return Err(RecorderError::Unsupported("frame rate must be 1-120 fps"));
-        }
+        options.validate()?;
         keep_mta_alive()?;
         let (commands, inbox) = command_channel();
         let (ready_tx, ready_rx) = mpsc::channel();
@@ -293,6 +330,11 @@ impl Recorder {
 
     pub fn source_size(&self) -> FrameSize {
         self.shared.size
+    }
+
+    /// Encoded MP4 video frame size (even, capped by `RecordingOptions` if set).
+    pub fn encoded_size(&self) -> FrameSize {
+        self.shared.encoded
     }
 
     pub fn encoder(&self) -> &EncoderInfo {
@@ -408,11 +450,12 @@ fn run(target: CaptureTarget, options: RecordingOptions, inbox: mpsc::Receiver<C
         let mf = MediaFoundation::startup()?;
         let item = target.item.Size()?;
         let size = FrameSize::new(item.Width.max(0) as u32, item.Height.max(0) as u32);
-        let encoded = encoded_size(size)?;
+        let encoded = fit_even_size(size, options.max_width, options.max_height)?;
         let bitrate = options.video_bitrate.unwrap_or_else(|| default_bitrate(encoded.width, encoded.height, options.frame_rate));
         let writer = Writer::create(&options.output, encoded, options.frame_rate, bitrate, &options.audio_tracks)?;
         let shared = Arc::new(Shared {
             size,
+            encoded,
             clock: Mutex::new(Timeline::start(Instant::now())),
             frames: Mutex::default(),
             written: AtomicU64::new(0),
@@ -456,6 +499,9 @@ fn encode(
     let mut pacer = FramePacer::new(fps);
     let source_row = shared.size.width as usize * 4;
     let encoded_row = encoded.width as usize * 4;
+    let source_even = encoded_size(shared.size).expect("source size validated at start");
+    let scaler = (encoded != source_even).then(|| BgraScaler::new(shared.size, encoded));
+    let mut scratch = Vec::new();
     loop {
         let (state, position) = shared.snapshot();
         let wait = if state == RecordingState::Recording { pacer.until_next(position) } else { PAUSED_POLL };
@@ -478,7 +524,11 @@ fn encode(
         let Some(due) = pacer.poll(position) else { continue };
         let Some((base, overlay)) = shared.frames().snapshot() else { continue };
         writer.write_video(due.pts, pacer.frame_duration(), |sample| {
-            compose_rows(sample, &base, overlay.as_deref(), source_row, encoded_row);
+            if let Some(scaler) = &scaler {
+                scaler.compose_into(sample, &base, overlay.as_deref(), &mut scratch);
+            } else {
+                compose_rows(sample, &base, overlay.as_deref(), source_row, encoded_row);
+            }
         })?;
         shared.written.fetch_add(1, Ordering::Relaxed);
         shared.dropped.fetch_add(due.skipped, Ordering::Relaxed);
@@ -633,6 +683,7 @@ mod tests {
         let (commands, inbox) = command_channel();
         let shared = Arc::new(Shared {
             size: FrameSize::new(2, 2),
+            encoded: FrameSize::new(2, 2),
             clock: Mutex::new(Timeline::start(at)),
             frames: Mutex::default(),
             written: AtomicU64::new(0),
@@ -803,5 +854,46 @@ mod tests {
         frames.publish_live(vec![3; 16]);
         assert!(frames.spare.is_some(), "unshared previous live buffer should be recycled into spare");
         assert_eq!(frames.take_spare(16).len(), 16);
+    }
+
+    #[test]
+    fn recording_options_validates_frame_rate_bitrate_and_resolution_caps() {
+        let valid = RecordingOptions::new("out.mp4");
+        assert!(valid.validate().is_ok());
+
+        let mut custom = RecordingOptions::new("out.mp4");
+        custom.video_bitrate = Some(4_000_000);
+        custom.max_width = Some(1920);
+        custom.max_height = Some(1080);
+        assert!(custom.validate().is_ok());
+
+        let mut bad_fps = RecordingOptions::new("out.mp4");
+        bad_fps.frame_rate = 0;
+        assert!(bad_fps.validate().is_err());
+
+        for bad_bitrate in [0, 99_999, 200_000_001] {
+            let mut opts = RecordingOptions::new("out.mp4");
+            opts.video_bitrate = Some(bad_bitrate);
+            assert!(opts.validate().is_err(), "bitrate {bad_bitrate} must be rejected");
+        }
+        for bad_dim in [0, 1, 16_385] {
+            let mut opts = RecordingOptions::new("out.mp4");
+            opts.max_width = Some(bad_dim);
+            assert!(opts.validate().is_err(), "max_width {bad_dim} must be rejected");
+            let mut opts = RecordingOptions::new("out.mp4");
+            opts.max_height = Some(bad_dim);
+            assert!(opts.validate().is_err(), "max_height {bad_dim} must be rejected");
+        }
+    }
+
+    #[test]
+    fn set_overlay_shares_pixel_buffer_without_copying() {
+        let (recorder, _inbox) = recorder_with_inbox(Instant::now());
+        let shared = Arc::new(vec![0u8; 2 * 2 * 4]);
+        let ptr = shared.as_ptr();
+        let layer = RgbaLayer::from_shared(FrameSize::new(2, 2), Arc::clone(&shared)).unwrap();
+        recorder.set_overlay(Some(layer)).unwrap();
+        let stored = recorder.shared.frames().overlay.clone().expect("overlay stored");
+        assert_eq!(stored.layer().pixels().as_ptr(), ptr);
     }
 }

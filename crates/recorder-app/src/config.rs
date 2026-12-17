@@ -1,5 +1,5 @@
-//! Shortcut and audio configuration: a small TOML subset with the documented
-//! defaults.
+//! Shortcut, audio, and video configuration: a small TOML subset with the
+//! documented defaults.
 //!
 //! ```toml
 //! [shortcuts]
@@ -9,11 +9,16 @@
 //! microphone = true           # default true
 //! application_audio = true    # window targets: that app's audio; default true
 //! system_audio = false        # monitor targets: everything playing; default false
+//!
+//! [video]
+//! max_width = 1920            # optional cap in pixels (default: native capture width)
+//! max_height = 1080           # optional cap in pixels (default: native capture height)
+//! bitrate_kbps = 6000         # optional target bitrate in kbps (default: size-based)
 //! ```
 //!
-//! Only `[shortcuts]` with `action = "Chord"` lines and `[audio]` with
-//! `setting = true|false` lines are accepted; anything left out keeps its
-//! default.
+//! Only `[shortcuts]` with `action = "Chord"` lines, `[audio]` with
+//! `setting = true|false` lines, and `[video]` with `setting = integer` lines
+//! are accepted; anything left out keeps its default.
 
 use std::fmt;
 use std::path::Path;
@@ -22,12 +27,36 @@ use crate::hotkey::{Chord, ChordError};
 use crate::sources::AudioSettings;
 
 const AUDIO_KEYS: [&str; 3] = ["microphone", "application_audio", "system_audio"];
+const VIDEO_KEYS: [&str; 3] = ["max_width", "max_height", "bitrate_kbps"];
+
+pub const MIN_VIDEO_DIMENSION: u32 = 2;
+pub const MAX_VIDEO_DIMENSION: u32 = 16_384;
+pub const MIN_VIDEO_BITRATE_KBPS: u32 = 100;
+pub const MAX_VIDEO_BITRATE_KBPS: u32 = 200_000;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VideoSettings {
+    /// Optional upper bound on encoded video width in pixels; `None` keeps native width.
+    pub max_width: Option<u32>,
+    /// Optional upper bound on encoded video height in pixels; `None` keeps native height.
+    pub max_height: Option<u32>,
+    /// Optional target video bitrate in kilobits per second; `None` uses the size-based default.
+    pub bitrate_kbps: Option<u32>,
+}
+
+impl VideoSettings {
+    /// Target bitrate in bits per second, when configured.
+    pub fn bitrate_bps(self) -> Option<u32> {
+        self.bitrate_kbps.and_then(|kbps| kbps.checked_mul(1_000))
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Section {
     None,
     Shortcuts,
     Audio,
+    Video,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,6 +119,7 @@ impl Action {
 pub struct Config {
     shortcuts: [Chord; 8],
     audio: AudioSettings,
+    video: VideoSettings,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -104,6 +134,9 @@ pub enum ConfigError {
     UnknownAudioSetting { line: usize, name: String },
     AudioSyntax { line: usize },
     InvalidSwitch { line: usize, name: &'static str },
+    UnknownVideoSetting { line: usize, name: String },
+    VideoSyntax { line: usize },
+    InvalidVideoValue { line: usize, name: &'static str, min: u32, max: u32 },
     RepeatedSetting { line: usize, name: &'static str },
     Conflict { chord: String, first: Action, second: Action },
 }
@@ -114,10 +147,10 @@ impl fmt::Display for ConfigError {
             Self::Io { path, message } => write!(f, "cannot read config {path}: {message}"),
             Self::Syntax { line } => write!(f, "config line {line}: expected action = \"Modifier+Key\""),
             Self::OutsideSection { line } => {
-                write!(f, "config line {line}: settings must be inside a [shortcuts] or [audio] section")
+                write!(f, "config line {line}: settings must be inside a [shortcuts], [audio] or [video] section")
             }
             Self::UnknownSection { line, name } => {
-                write!(f, "config line {line}: unknown section [{name}] (expected [shortcuts] or [audio])")
+                write!(f, "config line {line}: unknown section [{name}] (expected [shortcuts], [audio] or [video])")
             }
             Self::UnknownAudioSetting { line, name } => write!(
                 f,
@@ -125,6 +158,14 @@ impl fmt::Display for ConfigError {
             ),
             Self::AudioSyntax { line } => write!(f, "config line {line}: expected setting = true or false"),
             Self::InvalidSwitch { line, name } => write!(f, "config line {line}: {name} expects true or false"),
+            Self::UnknownVideoSetting { line, name } => write!(
+                f,
+                "config line {line}: unknown video setting `{name}` (expected max_width, max_height or bitrate_kbps)"
+            ),
+            Self::VideoSyntax { line } => write!(f, "config line {line}: expected setting = integer"),
+            Self::InvalidVideoValue { line, name, min, max } => {
+                write!(f, "config line {line}: {name} expects an integer from {min} to {max}")
+            }
             Self::RepeatedSetting { line, name } => write!(f, "config line {line}: {name} is set twice"),
             Self::UnknownAction { line, name } => write!(
                 f,
@@ -148,6 +189,7 @@ impl Default for Config {
         Self {
             shortcuts: Action::ALL.map(|action| action.default_chord().parse().expect("valid default")),
             audio: AudioSettings::default(),
+            video: VideoSettings::default(),
         }
     }
 }
@@ -159,6 +201,10 @@ impl Config {
 
     pub fn audio(&self) -> AudioSettings {
         self.audio
+    }
+
+    pub fn video(&self) -> VideoSettings {
+        self.video
     }
 
     /// Reads the file at `path`; a missing file means the defaults.
@@ -174,6 +220,7 @@ impl Config {
         let mut config = Self::default();
         let mut set = [false; 8];
         let mut audio_set = [false; 3];
+        let mut video_set = [false; 3];
         let mut section = Section::None;
         for (index, raw) in text.lines().enumerate() {
             let line = index + 1;
@@ -185,6 +232,7 @@ impl Config {
                 section = match name.trim() {
                     "shortcuts" => Section::Shortcuts,
                     "audio" => Section::Audio,
+                    "video" => Section::Video,
                     other => return Err(ConfigError::UnknownSection { line, name: other.into() }),
                 };
                 continue;
@@ -193,6 +241,10 @@ impl Config {
                 Section::None => return Err(ConfigError::OutsideSection { line }),
                 Section::Audio => {
                     config.parse_audio(line, content, &mut audio_set)?;
+                    continue;
+                }
+                Section::Video => {
+                    config.parse_video(line, content, &mut video_set)?;
                     continue;
                 }
                 Section::Shortcuts => {}
@@ -240,6 +292,35 @@ impl Config {
             _ => &mut self.audio.system,
         };
         *switch = on;
+        Ok(())
+    }
+
+    fn parse_video(&mut self, line: usize, content: &str, set: &mut [bool; 3]) -> Result<(), ConfigError> {
+        let (name, value) = content.split_once('=').ok_or(ConfigError::VideoSyntax { line })?;
+        let name = name.trim();
+        let index = VIDEO_KEYS
+            .iter()
+            .position(|key| *key == name)
+            .ok_or_else(|| ConfigError::UnknownVideoSetting { line, name: name.into() })?;
+        let name = VIDEO_KEYS[index];
+        let (min, max) = match index {
+            0 | 1 => (MIN_VIDEO_DIMENSION, MAX_VIDEO_DIMENSION),
+            _ => (MIN_VIDEO_BITRATE_KBPS, MAX_VIDEO_BITRATE_KBPS),
+        };
+        let raw = value.trim();
+        let parsed = (!raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| raw.parse::<u32>().ok())
+            .flatten()
+            .filter(|v| (min..=max).contains(v))
+            .ok_or(ConfigError::InvalidVideoValue { line, name, min, max })?;
+        if std::mem::replace(&mut set[index], true) {
+            return Err(ConfigError::RepeatedSetting { line, name });
+        }
+        match index {
+            0 => self.video.max_width = Some(parsed),
+            1 => self.video.max_height = Some(parsed),
+            _ => self.video.bitrate_kbps = Some(parsed),
+        }
         Ok(())
     }
 

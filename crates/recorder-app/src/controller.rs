@@ -2,6 +2,7 @@
 //! a call, so a failed call leaves everything as it was.
 
 use std::fmt;
+use std::sync::Arc;
 use std::time::Duration;
 
 use recorder_interaction::{ComposedFrame, RegionCapture, RgbaLayer, Size};
@@ -94,10 +95,10 @@ pub struct Controller<B> {
     backend: B,
     screen: Size,
     state: ShellState,
-    camera: Option<RgbaLayer>,
-    marks: Option<RgbaLayer>,
-    trail: Option<RgbaLayer>,
-    input_hud: Option<RgbaLayer>,
+    camera: Option<Arc<RgbaLayer>>,
+    marks: Option<Arc<RgbaLayer>>,
+    trail: Option<Arc<RgbaLayer>>,
+    input_hud: Option<Arc<RgbaLayer>>,
     /// The backend shows exactly the current layers, so clearing an absent one is a no-op.
     synced: bool,
 }
@@ -230,31 +231,32 @@ impl<B: RecorderBackend> Controller<B> {
     }
 
     /// Replaces the webcam Picture-in-Picture / fullscreen layer sent to the
-    /// video, handing back the replaced layer so its buffer can be reused.
+    /// video, handing back the replaced layer when no longer shared so its
+    /// buffer can be reused.
     pub fn update_camera(&mut self, camera: Option<RgbaLayer>) -> Option<RgbaLayer> {
-        let previous = std::mem::replace(&mut self.camera, camera);
+        let previous = std::mem::replace(&mut self.camera, camera.map(Arc::new));
         self.layer_changed(previous.is_some() || self.camera.is_some());
-        previous
+        previous.and_then(|layer| Arc::try_unwrap(layer).ok())
     }
 
     /// Replaces the canvas layer sent to the video.
     pub fn update_marks(&mut self, marks: Option<RgbaLayer>) {
         let changed = self.marks.is_some() || marks.is_some();
-        self.marks = marks;
+        self.marks = marks.map(Arc::new);
         self.layer_changed(changed);
     }
 
     /// Replaces the cursor trail layer sent to the video.
     pub fn update_trail(&mut self, trail: Option<RgbaLayer>) {
         let changed = self.trail.is_some() || trail.is_some();
-        self.trail = trail;
+        self.trail = trail.map(Arc::new);
         self.layer_changed(changed);
     }
 
     /// Replaces the click-ripple & keystroke HUD layer sent to the video.
     pub fn update_input_hud(&mut self, input_hud: Option<RgbaLayer>) {
         let changed = self.input_hud.is_some() || input_hud.is_some();
-        self.input_hud = input_hud;
+        self.input_hud = input_hud.map(Arc::new);
         self.layer_changed(changed);
     }
 
@@ -302,7 +304,7 @@ impl<B: RecorderBackend> Controller<B> {
     }
 
     /// Layers bottom to top.
-    fn layers(&self) -> impl Iterator<Item = &RgbaLayer> {
+    fn layers(&self) -> impl Iterator<Item = &Arc<RgbaLayer>> {
         [&self.camera, &self.trail, &self.input_hud, &self.marks].into_iter().flatten()
     }
 
@@ -319,9 +321,18 @@ impl<B: RecorderBackend> Controller<B> {
             self.synced = false;
             return;
         }
-        let layers: Vec<&RgbaLayer> = self.layers().collect();
-        // The backend owns what it is given, so one layer alone is copied once.
-        let combined = blend_stack(&layers);
+        let layers: Vec<&Arc<RgbaLayer>> = self.layers().collect();
+        // A size mismatch keeps only the top same-size run; sharing a single
+        // contributing layer avoids cloning its pixel buffer.
+        let start = (1..layers.len()).rev().find(|&i| layers[i].size() != layers[i - 1].size()).unwrap_or(0);
+        let combined = match layers.get(start..).unwrap_or(&[]) {
+            [] => None,
+            [only] => Some(Arc::clone(only)),
+            many => {
+                let refs: Vec<&RgbaLayer> = many.iter().map(|layer| layer.as_ref()).collect();
+                blend_stack(&refs).map(Arc::new)
+            }
+        };
         self.backend.set_overlay(combined);
         self.synced = true;
     }

@@ -5,10 +5,12 @@
 //! remains as a no-frames stand-in.
 
 use std::fmt;
+use std::sync::Arc;
 
 use recorder_interaction::{ComposedFrame, RegionCapture, RgbaLayer, Size};
 use recorder_library::InputEventKind;
 
+use crate::config::VideoSettings;
 use crate::sources::{AudioSettings, Source};
 
 /// A composed frame whose image is BGRA8, row-major, `width * 4` bytes per
@@ -40,7 +42,8 @@ pub trait RecorderBackend {
     fn freeze(&mut self) -> Result<(), BackendError>;
     fn unfreeze(&mut self) -> Result<(), BackendError>;
     /// The annotation and trail layer to composite into the video, if any.
-    fn set_overlay(&mut self, overlay: Option<RgbaLayer>);
+    /// Shared via `Arc` so single-layer updates avoid copying pixel buffers.
+    fn set_overlay(&mut self, overlay: Option<Arc<RgbaLayer>>);
     fn latest_composed_frame(&mut self) -> Option<Frame>;
 
     /// Chooses what the next recording captures.
@@ -59,6 +62,7 @@ pub trait RecorderBackend {
         self.selected_source().is_some_and(Source::is_audio_only)
     }
     fn set_audio_settings(&mut self, _settings: AudioSettings) {}
+    fn set_video_settings(&mut self, _settings: VideoSettings) {}
     /// Size of the recorded frames while recording; overlays use it.
     fn frame_size(&self) -> Option<Size> {
         None
@@ -101,7 +105,7 @@ impl<B: RecorderBackend + ?Sized> RecorderBackend for Box<B> {
     fn unfreeze(&mut self) -> Result<(), BackendError> {
         (**self).unfreeze()
     }
-    fn set_overlay(&mut self, overlay: Option<RgbaLayer>) {
+    fn set_overlay(&mut self, overlay: Option<Arc<RgbaLayer>>) {
         (**self).set_overlay(overlay)
     }
     fn latest_composed_frame(&mut self) -> Option<Frame> {
@@ -121,6 +125,9 @@ impl<B: RecorderBackend + ?Sized> RecorderBackend for Box<B> {
     }
     fn set_audio_settings(&mut self, settings: AudioSettings) {
         (**self).set_audio_settings(settings)
+    }
+    fn set_video_settings(&mut self, settings: VideoSettings) {
+        (**self).set_video_settings(settings)
     }
     fn frame_size(&self) -> Option<Size> {
         (**self).frame_size()
@@ -179,7 +186,7 @@ impl RecorderBackend for LoggingBackend {
     fn unfreeze(&mut self) -> Result<(), BackendError> {
         self.log("unfreeze")
     }
-    fn set_overlay(&mut self, overlay: Option<RgbaLayer>) {
+    fn set_overlay(&mut self, overlay: Option<Arc<RgbaLayer>>) {
         let _ = match overlay {
             Some(layer) => self.log(format_args!("set_overlay({}x{})", layer.size().width(), layer.size().height())),
             None => self.log("set_overlay(none)"),

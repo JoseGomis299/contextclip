@@ -19,7 +19,11 @@ Set `RECORDER_CAPTURE_KEEP=1` to keep the hardware test's MP4 (path printed).
 
 - `pick_target()` opens the system picker; cancel returns `None`, nothing is
   captured. `CaptureTarget::primary_monitor()` is the non-interactive target.
-- `RecordingOptions::new(path)`: `frame_rate` (default 30), `video_bitrate`.
+- `RecordingOptions::new(path)`: `frame_rate` (default 30), `video_bitrate`
+  (`100 kbps`–`200 Mbps`; `None` picks a size-based default for the encoded
+  size), and optional resolution caps `max_width` / `max_height`
+  (`2`–`16384` px; never upscales, preserves aspect ratio, rounded down to
+  even dimensions).
   `options.add_audio_track(AudioFormat) -> TrackId` declares AAC tracks
   **before** `start`: the MP4 Sink Writer cannot add streams after writing
   begins. Accepted input: 44.1/48 kHz, 1-2 channels, interleaved `f32`.
@@ -30,6 +34,8 @@ Set `RECORDER_CAPTURE_KEEP=1` to keep the hardware test's MP4 (path printed).
 - `freeze/unfreeze` holds the base frame; the overlay keeps being composited.
 - `set_overlay(Option<RgbaLayer>)`: straight-alpha RGBA, exactly
   `source_size()`; other sizes are rejected and the overlay is unchanged.
+  `RgbaLayer::from_shared` wraps an `Arc<B>` (`B: AsRef<[u8]> + Send + Sync`)
+  without copying pixel bytes.
 - `latest_composed_frame()`: owned opaque BGRA copy at source size plus
   `media_time` at the call.
 - `write_audio(track, samples, media_time) -> bool`: `false` (discarded)
@@ -59,7 +65,10 @@ hardware URL alone proves nothing). The name comes from the instance or the
 registered H.264 MFT with the same hardware URL.
 
 Odd source dimensions drop the last column/row (H.264 needs even sizes);
-frames whose content size changes after start are skipped, never padded.
+when `max_width` / `max_height` caps a larger source, overlays are blended in
+capture space and the composited frame is bilinearly downscaled to even,
+aspect-ratio-preserving dimensions (`Recorder::encoded_size()`). Frames whose
+content size changes after start are skipped, never padded.
 
 Memory safety: the staging readback reads only the `width * 4` pixel bytes of
 each mapped row (never row padding) and a guard unmaps on every path,

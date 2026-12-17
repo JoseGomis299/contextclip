@@ -4,6 +4,7 @@
 use std::cell::Cell;
 use std::ffi::OsString;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use recorder_app::backend::{BackendError, Frame, RecorderBackend};
@@ -93,7 +94,7 @@ impl RecorderBackend for FakeBackend {
     fn unfreeze(&mut self) -> Result<(), BackendError> {
         Ok(())
     }
-    fn set_overlay(&mut self, _overlay: Option<RgbaLayer>) {}
+    fn set_overlay(&mut self, _overlay: Option<Arc<RgbaLayer>>) {}
     fn latest_composed_frame(&mut self) -> Option<Frame> {
         None
     }

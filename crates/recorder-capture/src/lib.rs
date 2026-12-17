@@ -8,9 +8,12 @@ mod recorder;
 mod targets;
 mod writer;
 
-pub use compose::{blend_over_bgra, ComposedFrame, FrameError, FrameSize, RgbaLayer};
+pub use compose::{blend_over_bgra, fit_even_size, ComposedFrame, FrameError, FrameSize, RgbaLayer};
 pub use media::{AudioError, AudioFormat};
-pub use recorder::{pick_target, CaptureTarget, Recorder, RecorderError, RecordingOptions, RecordingReport, TrackId};
+pub use recorder::{
+    pick_target, CaptureTarget, Recorder, RecorderError, RecordingOptions, RecordingReport, TrackId,
+    MAX_VIDEO_BITRATE_BPS, MAX_VIDEO_DIMENSION, MIN_VIDEO_BITRATE_BPS,
+};
 pub use recorder_session::RecordingState;
 pub use targets::{monitors, top_level_windows, window_bounds, MonitorInfo, ScreenBounds, WindowInfo};
 pub use writer::{EncoderInfo, EncoderKind};

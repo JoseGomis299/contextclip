@@ -249,7 +249,7 @@ pub fn run(
     let config = match config_path().map(|path| Config::load(&path)).unwrap_or_else(|| Ok(Config::default())) {
         Ok(config) => config,
         Err(error) => {
-            warnings.push(format!("{error}; using default shortcuts"));
+            warnings.push(format!("{error}; using default settings"));
             Config::default()
         }
     };
@@ -264,6 +264,7 @@ pub fn run(
 
     let mut controller = Controller::new(backend, screen);
     controller.backend_mut().set_audio_settings(config.audio());
+    controller.backend_mut().set_video_settings(config.video());
     match desktop::primary_monitor() {
         Some(primary) => {
             if let Err(error) = controller.backend_mut().select_source(primary) {

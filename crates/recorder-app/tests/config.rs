@@ -1,4 +1,4 @@
-use recorder_app::config::{Action, Config, ConfigError};
+use recorder_app::config::{Action, Config, ConfigError, VideoSettings};
 use recorder_app::hotkey::{Chord, ChordError};
 use recorder_app::sources::AudioSettings;
 
@@ -64,11 +64,11 @@ fn config_errors_name_the_line_and_problem() {
 
     assert_eq!(
         Config::parse("start_stop = \"Ctrl+Alt+R\"\n").unwrap_err().to_string(),
-        "config line 1: settings must be inside a [shortcuts] or [audio] section"
+        "config line 1: settings must be inside a [shortcuts], [audio] or [video] section"
     );
     assert_eq!(
         Config::parse("[colours]\n").unwrap_err().to_string(),
-        "config line 1: unknown section [colours] (expected [shortcuts] or [audio])"
+        "config line 1: unknown section [colours] (expected [shortcuts], [audio] or [video])"
     );
     assert_eq!(
         Config::parse("[shortcuts]\nstart_stop = Ctrl+Alt+R\n").unwrap_err().to_string(),
@@ -125,4 +125,71 @@ fn missing_config_file_means_defaults() {
     let dir = std::env::temp_dir().join(format!("recorder-app-config-{}", std::process::id()));
     let missing = dir.join("absent.toml");
     assert_eq!(Config::load(&missing).unwrap(), Config::default());
+}
+
+#[test]
+fn video_defaults_are_uncapped_and_backward_compatible_with_legacy_configs() {
+    assert_eq!(Config::default().video(), VideoSettings { max_width: None, max_height: None, bitrate_kbps: None });
+    assert_eq!(Config::default().video().bitrate_bps(), None);
+    let legacy = "[shortcuts]\nscreenshot = \"Alt+F8\"\n\n[audio]\nmicrophone = false\n";
+    let parsed = Config::parse(legacy).unwrap();
+    assert_eq!(parsed.video(), VideoSettings::default());
+}
+
+#[test]
+fn video_section_parses_resolution_caps_and_bitrate_independently() {
+    let text = "[video]\nmax_width = 1920 # 1080p cap\nmax_height = 1080\nbitrate_kbps = 6000\n";
+    let config = Config::parse(text).unwrap();
+    assert_eq!(
+        config.video(),
+        VideoSettings { max_width: Some(1920), max_height: Some(1080), bitrate_kbps: Some(6000) }
+    );
+    assert_eq!(config.video().bitrate_bps(), Some(6_000_000));
+
+    let height_only = Config::parse("[video]\nmax_height = 720\n").unwrap();
+    assert_eq!(height_only.video(), VideoSettings { max_width: None, max_height: Some(720), bitrate_kbps: None });
+}
+
+#[test]
+fn video_errors_reject_invalid_bounds_syntax_unknown_keys_and_duplicates() {
+    assert_eq!(
+        Config::parse("[video]\nmax_width = 0\n").unwrap_err().to_string(),
+        "config line 2: max_width expects an integer from 2 to 16384"
+    );
+    assert_eq!(
+        Config::parse("[video]\nmax_width = 1\n").unwrap_err().to_string(),
+        "config line 2: max_width expects an integer from 2 to 16384"
+    );
+    assert_eq!(
+        Config::parse("[video]\nmax_height = 99999\n").unwrap_err().to_string(),
+        "config line 2: max_height expects an integer from 2 to 16384"
+    );
+    assert_eq!(
+        Config::parse("[video]\nbitrate_kbps = 0\n").unwrap_err().to_string(),
+        "config line 2: bitrate_kbps expects an integer from 100 to 200000"
+    );
+    assert_eq!(
+        Config::parse("[video]\nbitrate_kbps = 50\n").unwrap_err().to_string(),
+        "config line 2: bitrate_kbps expects an integer from 100 to 200000"
+    );
+    assert_eq!(
+        Config::parse("[video]\nbitrate_kbps = 250000\n").unwrap_err().to_string(),
+        "config line 2: bitrate_kbps expects an integer from 100 to 200000"
+    );
+    assert_eq!(
+        Config::parse("[video]\nmax_width = \"1920\"\n").unwrap_err().to_string(),
+        "config line 2: max_width expects an integer from 2 to 16384"
+    );
+    assert_eq!(
+        Config::parse("[video]\ncodec = \"h265\"\n").unwrap_err().to_string(),
+        "config line 2: unknown video setting `codec` (expected max_width, max_height or bitrate_kbps)"
+    );
+    assert_eq!(
+        Config::parse("[video]\nmax_width = 1280\nmax_width = 1920\n").unwrap_err().to_string(),
+        "config line 3: max_width is set twice"
+    );
+    assert_eq!(
+        Config::parse("[video]\nmax_width\n").unwrap_err().to_string(),
+        "config line 2: expected setting = integer"
+    );
 }

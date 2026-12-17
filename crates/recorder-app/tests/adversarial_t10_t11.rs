@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use recorder_app::backend::{BackendError, Frame, RecorderBackend};
@@ -14,7 +15,7 @@ use recorder_interaction::{ComposedFrame, FramePoint, RegionCapture, RgbaLayer, 
 
 #[derive(Default)]
 struct SpyBackend {
-    overlays: Vec<Option<RgbaLayer>>,
+    overlays: Vec<Option<Arc<RgbaLayer>>>,
 }
 
 impl RecorderBackend for SpyBackend {
@@ -25,7 +26,7 @@ impl RecorderBackend for SpyBackend {
     fn screenshot(&mut self, _: RegionCapture<Vec<u8>>) -> Result<(), BackendError> { Ok(()) }
     fn freeze(&mut self) -> Result<(), BackendError> { Ok(()) }
     fn unfreeze(&mut self) -> Result<(), BackendError> { Ok(()) }
-    fn set_overlay(&mut self, overlay: Option<RgbaLayer>) { self.overlays.push(overlay); }
+    fn set_overlay(&mut self, overlay: Option<Arc<RgbaLayer>>) { self.overlays.push(overlay); }
     fn latest_composed_frame(&mut self) -> Option<Frame> {
         Some(ComposedFrame {
             id: 1,

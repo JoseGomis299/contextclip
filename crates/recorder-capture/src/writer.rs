@@ -559,4 +559,74 @@ mod tests {
         assert!(result.is_err());
         assert!(lock2d_succeeds(&buffer));
     }
+
+    #[test]
+    fn downscaled_clip_encodes_with_capped_frame_size_and_custom_bitrate() {
+        use crate::compose::{BgraScaler, PreparedOverlay, RgbaLayer, fit_even_size};
+        use crate::media::FramePacer;
+
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let path = std::env::temp_dir().join(format!("recorder-capture-scaled-{}.mp4", std::process::id()));
+        let _cleanup = Cleanup(path.clone());
+        let source = FrameSize::new(640, 360);
+        let encoded = fit_even_size(source, Some(320), Some(240)).unwrap();
+        assert_eq!(encoded, FrameSize::new(320, 180));
+
+        let fps = 30u32;
+        let custom_bitrate = 500_000u32;
+        let _apartment = Apartment::new(RO_INIT_MULTITHREADED).unwrap();
+        let _mf = MediaFoundation::startup().unwrap();
+        let writer = Writer::create(&path, encoded, fps, custom_bitrate, &[]).unwrap();
+        let scaler = BgraScaler::new(source, encoded);
+        let mut scratch = Vec::new();
+        let base = vec![40u8, 80, 120, 255].repeat((source.width * source.height) as usize);
+        let mut overlay_px = vec![0u8; source.byte_len()];
+        for y in 0..180usize {
+            for x in 0..320usize {
+                let i = (y * source.width as usize + x) * 4;
+                overlay_px[i..i + 4].copy_from_slice(&[255, 255, 0, 255]);
+            }
+        }
+        let prepared = PreparedOverlay::new(RgbaLayer::new(source, overlay_px).unwrap());
+        let mut pacer = FramePacer::new(fps);
+        for frame in 0..30u32 {
+            let due = pacer.poll(Duration::from_millis(u64::from(frame) * 1000 / 30 + 1)).unwrap();
+            writer
+                .write_video(due.pts, pacer.frame_duration(), |sample| {
+                    scaler.compose_into(sample, &base, Some(&prepared), &mut scratch);
+                })
+                .unwrap();
+        }
+        writer.finalize().unwrap();
+
+        // Read back the MP4's native video media type and verify encoded dimensions + decodability.
+        // SAFETY: plain source reader calls on this thread.
+        let (decoded_w, decoded_h, sample_count) = unsafe {
+            let video = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+            let reader = MFCreateSourceReaderFromURL(&HSTRING::from(path.as_os_str()), None).unwrap();
+            let native = reader.GetNativeMediaType(video, 0).unwrap();
+            let packed = native.GetUINT64(&MF_MT_FRAME_SIZE).unwrap();
+            let w = (packed >> 32) as u32;
+            let h = (packed & 0xFFFF_FFFF) as u32;
+            let mut count = 0u32;
+            loop {
+                let (mut flags, mut sample) = (0u32, None);
+                reader.ReadSample(video, 0, None, Some(&mut flags), None, Some(&mut sample)).unwrap();
+                if sample.is_some() {
+                    count += 1;
+                }
+                if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+                    break (w, h, count);
+                }
+            }
+        };
+        let _ = std::fs::remove_file(&path);
+        assert_eq!((decoded_w, decoded_h), (320, 180));
+        assert!(sample_count >= 25, "expected encoded frames, got {sample_count}");
+    }
 }

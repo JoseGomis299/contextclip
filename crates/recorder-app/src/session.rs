@@ -27,6 +27,7 @@ use recorder_transcribe::WhisperEngine;
 const MAX_RECORDED_EVENTS: usize = 50_000;
 
 use crate::backend::{BackendError, Frame, RecorderBackend};
+use crate::config::VideoSettings;
 use crate::pixels::crop_bgra;
 use crate::sources::{AudioSettings, Source, audio_plan};
 use crate::status::{STEP_FINALIZE_FAILED, STEP_FINALIZING, StatusState, StatusWriter};
@@ -52,6 +53,8 @@ pub struct StartRequest<'a> {
     /// Planned audio, in order; the media layer may drop sources it cannot
     /// open (and says so in [`Started::notices`]) but never adds any.
     pub audio: Vec<CaptureSource>,
+    /// Optional MP4 resolution cap and target bitrate from `[video]` config.
+    pub video: VideoSettings,
     pub live_transcription: bool,
     /// Optional shared persistent Whisper engine for live preview so the
     /// post-Stop final pass can reuse the already-warm server without
@@ -101,7 +104,7 @@ pub trait MediaSession {
     /// microphone stays live.
     fn freeze(&mut self) -> Result<(), String>;
     fn unfreeze(&mut self);
-    fn set_overlay(&mut self, overlay: Option<RgbaLayer>);
+    fn set_overlay(&mut self, overlay: Option<Arc<RgbaLayer>>);
     fn latest_frame(&mut self) -> Option<Frame>;
     fn frame_size(&self) -> Size;
     /// Current media timeline position (pauses excluded).
@@ -243,6 +246,7 @@ pub struct LibraryBackend<M: Media> {
     media: M,
     transcriber: Arc<dyn Transcriber>,
     settings: AudioSettings,
+    video: VideoSettings,
     source: Option<Source>,
     active: Option<Active<M::Session>>,
     notices: Arc<Mutex<Vec<String>>>,
@@ -260,6 +264,7 @@ impl<M: Media> LibraryBackend<M> {
             media,
             transcriber,
             settings: AudioSettings::default(),
+            video: VideoSettings::default(),
             source: None,
             active: None,
             notices: Arc::default(),
@@ -531,7 +536,7 @@ impl<M: Media> RecorderBackend for LibraryBackend<M> {
             Ok(created)
         };
         let started = match self.media.start(
-            StartRequest { source: &source, audio, live_transcription, live_engine },
+            StartRequest { source: &source, audio, video: self.video, live_transcription, live_engine },
             &mut create,
         ) {
             Ok(started) => started,
@@ -627,7 +632,7 @@ impl<M: Media> RecorderBackend for LibraryBackend<M> {
         Ok(())
     }
 
-    fn set_overlay(&mut self, overlay: Option<RgbaLayer>) {
+    fn set_overlay(&mut self, overlay: Option<Arc<RgbaLayer>>) {
         if let Some(active) = self.active.as_mut() {
             active.session.set_overlay(overlay);
         }
@@ -666,6 +671,10 @@ impl<M: Media> RecorderBackend for LibraryBackend<M> {
 
     fn set_audio_settings(&mut self, settings: AudioSettings) {
         self.settings = settings;
+    }
+
+    fn set_video_settings(&mut self, settings: VideoSettings) {
+        self.video = settings;
     }
 
     fn frame_size(&self) -> Option<Size> {

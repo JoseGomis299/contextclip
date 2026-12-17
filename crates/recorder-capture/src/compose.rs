@@ -1,6 +1,12 @@
 //! Straight-alpha RGBA overlays composited over BGRA source frames.
 
-use std::{fmt, mem::MaybeUninit, ptr, sync::OnceLock, time::Duration};
+use std::{
+    fmt,
+    mem::MaybeUninit,
+    ptr,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FrameSize {
@@ -45,17 +51,43 @@ impl fmt::Display for FrameError {
 impl std::error::Error for FrameError {}
 
 /// Straight (non-premultiplied) RGBA pixels, row-major, no padding.
-#[derive(Clone, Debug, Eq, PartialEq)]
+/// Backed by a shared reference-counted buffer so cloning or sharing across
+/// threads never copies pixel bytes.
+#[derive(Clone)]
 pub struct RgbaLayer {
     size: FrameSize,
-    pixels: Vec<u8>,
+    pixels: Arc<dyn AsRef<[u8]> + Send + Sync>,
 }
+
+impl fmt::Debug for RgbaLayer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RgbaLayer").field("size", &self.size).field("bytes", &self.pixels().len()).finish()
+    }
+}
+
+impl PartialEq for RgbaLayer {
+    fn eq(&self, other: &Self) -> bool {
+        self.size == other.size && self.pixels() == other.pixels()
+    }
+}
+
+impl Eq for RgbaLayer {}
 
 impl RgbaLayer {
     pub fn new(size: FrameSize, pixels: Vec<u8>) -> Result<Self, FrameError> {
+        Self::from_shared(size, Arc::new(pixels))
+    }
+
+    /// Wraps an immutable, reference-counted pixel buffer (for example
+    /// `Arc<Vec<u8>>` or a shared overlay wrapper) without copying pixel bytes.
+    pub fn from_shared<B>(size: FrameSize, pixels: Arc<B>) -> Result<Self, FrameError>
+    where
+        B: AsRef<[u8]> + Send + Sync + 'static,
+    {
         let expected = size.byte_len();
-        if pixels.len() != expected {
-            return Err(FrameError::BufferLength { expected, actual: pixels.len() });
+        let actual = (*pixels).as_ref().len();
+        if actual != expected {
+            return Err(FrameError::BufferLength { expected, actual });
         }
         Ok(Self { size, pixels })
     }
@@ -65,7 +97,7 @@ impl RgbaLayer {
     }
 
     pub fn pixels(&self) -> &[u8] {
-        &self.pixels
+        (*self.pixels).as_ref()
     }
 }
 
@@ -126,7 +158,7 @@ pub(crate) fn overlay_bounds(layer: &RgbaLayer) -> Option<OverlayBounds> {
         return None;
     }
     let mut bounds: Option<OverlayBounds> = None;
-    for (y, pixels) in layer.pixels.chunks_exact(row).enumerate() {
+    for (y, pixels) in layer.pixels().chunks_exact(row).enumerate() {
         let Some(first) = first_visible(pixels) else { continue };
         let last = last_visible(pixels).expect("a visible pixel");
         bounds = Some(match bounds {
@@ -182,6 +214,11 @@ impl PreparedOverlay {
         Self { layer, bounds: OnceLock::new() }
     }
 
+    #[cfg(test)]
+    pub(crate) fn layer(&self) -> &RgbaLayer {
+        &self.layer
+    }
+
     /// `None` for a fully clear overlay, which changes no frame.
     fn bounds(&self) -> Option<OverlayBounds> {
         *self.bounds.get_or_init(|| overlay_bounds(&self.layer))
@@ -195,7 +232,8 @@ impl PreparedOverlay {
         let (x0, x1) = (b.x0 * 4, (b.x1 * 4).min(dst.len()));
         if x0 < x1 {
             let start = y * self.layer.size.width as usize * 4;
-            blend_pixels(&mut dst[x0..x1], &self.layer.pixels[start + x0..start + x1]);
+            let pixels = self.layer.pixels();
+            blend_pixels(&mut dst[x0..x1], &pixels[start + x0..start + x1]);
         }
     }
 }
@@ -268,6 +306,157 @@ pub(crate) fn encoded_size(source: FrameSize) -> Result<FrameSize, FrameError> {
         return Err(FrameError::TooSmall(source));
     }
     Ok(even)
+}
+
+/// Computes even, aspect-ratio-preserving output dimensions for `source` capped
+/// by optional `max_width` / `max_height`. Never upscales; when `source` already
+/// fits within the cap, returns `encoded_size(source)` unchanged.
+pub fn fit_even_size(
+    source: FrameSize,
+    max_width: Option<u32>,
+    max_height: Option<u32>,
+) -> Result<FrameSize, FrameError> {
+    let base = encoded_size(source)?;
+    let cap_w = match max_width {
+        Some(w) => {
+            let even = w & !1;
+            if even < 2 {
+                return Err(FrameError::TooSmall(FrameSize::new(w, base.height)));
+            }
+            Some(even)
+        }
+        None => None,
+    };
+    let cap_h = match max_height {
+        Some(h) => {
+            let even = h & !1;
+            if even < 2 {
+                return Err(FrameError::TooSmall(FrameSize::new(base.width, h)));
+            }
+            Some(even)
+        }
+        None => None,
+    };
+    let over_w = cap_w.is_some_and(|mw| base.width > mw);
+    let over_h = cap_h.is_some_and(|mh| base.height > mh);
+    if !over_w && !over_h {
+        return Ok(base);
+    }
+    let (sw, sh) = (u64::from(base.width), u64::from(base.height));
+    let (width, height) = match (cap_w, cap_h) {
+        (Some(mw), Some(mh)) => {
+            if u64::from(mw) * sh <= u64::from(mh) * sw {
+                let h = ((sh * u64::from(mw) / sw) as u32 & !1).clamp(2, mh);
+                (mw, h)
+            } else {
+                let w = ((sw * u64::from(mh) / sh) as u32 & !1).clamp(2, mw);
+                (w, mh)
+            }
+        }
+        (Some(mw), None) => {
+            let h = ((sh * u64::from(mw) / sw) as u32 & !1).max(2);
+            (mw, h)
+        }
+        (None, Some(mh)) => {
+            let w = ((sw * u64::from(mh) / sh) as u32 & !1).max(2);
+            (w, mh)
+        }
+        (None, None) => unreachable!("over_w or over_h requires a cap"),
+    };
+    Ok(FrameSize::new(width, height))
+}
+
+/// Precomputed fixed-point pixel-center bilinear BGRA downscaler.
+pub(crate) struct BgraScaler {
+    src: FrameSize,
+    dst: FrameSize,
+    x_map: Vec<(usize, usize, u32)>,
+    y_map: Vec<(usize, usize, u32)>,
+}
+
+fn axis_map(src: u32, dst: u32, stride_bytes: usize) -> Vec<(usize, usize, u32)> {
+    assert!(src > 0 && dst > 0, "scaler dimensions must be positive");
+    let max_fixed = u64::from(src - 1) * 256;
+    let src64 = u64::from(src);
+    let dst64 = u64::from(dst);
+    (0..dst)
+        .map(|i| {
+            let center = ((2 * u64::from(i) + 1) * src64 * 256) / (2 * dst64);
+            let pos = center.saturating_sub(128).min(max_fixed);
+            let idx0 = (pos >> 8) as usize;
+            let idx1 = (idx0 + 1).min(src as usize - 1);
+            let frac = (pos & 0xFF) as u32;
+            (idx0 * stride_bytes, idx1 * stride_bytes, frac)
+        })
+        .collect()
+}
+
+impl BgraScaler {
+    pub(crate) fn new(src: FrameSize, dst: FrameSize) -> Self {
+        Self {
+            src,
+            dst,
+            x_map: axis_map(src.width, dst.width, 4),
+            y_map: axis_map(src.height, dst.height, 1),
+        }
+    }
+
+    /// Blends `overlay` (when visible) in capture space using `scratch` (reused
+    /// across frames) and downscales straight into the uninitialized `dst`
+    /// sample buffer so overlays stay pixel-aligned with the scaled video.
+    pub(crate) fn compose_into<'a>(
+        &self,
+        dst: &'a mut [MaybeUninit<u8>],
+        base: &[u8],
+        overlay: Option<&PreparedOverlay>,
+        scratch: &mut Vec<u8>,
+    ) -> &'a mut [u8] {
+        let source = if let Some(ov) = overlay.filter(|o| o.bounds().is_some()) {
+            if scratch.len() != base.len() {
+                scratch.resize(base.len(), 0);
+            }
+            scratch.copy_from_slice(base);
+            blend_prepared(scratch, Some(ov));
+            scratch.as_slice()
+        } else {
+            base
+        };
+        self.scale_into(dst, source)
+    }
+
+    /// Bilinearly scales `src` (tightly packed BGRA of `self.src`) into every
+    /// byte of `dst` (tightly packed BGRA of `self.dst`), writing opaque alpha.
+    pub(crate) fn scale_into<'a>(&self, dst: &'a mut [MaybeUninit<u8>], src: &[u8]) -> &'a mut [u8] {
+        assert_eq!(src.len(), self.src.byte_len(), "source buffer length mismatch");
+        assert_eq!(dst.len(), self.dst.byte_len(), "destination buffer length mismatch");
+        let src_row = self.src.width as usize * 4;
+        let dst_row = self.dst.width as usize * 4;
+        for (&(y0, y1, fy), out_row) in self.y_map.iter().zip(dst.chunks_exact_mut(dst_row)) {
+            let row0 = &src[y0 * src_row..(y0 + 1) * src_row];
+            let row1 = &src[y1 * src_row..(y1 + 1) * src_row];
+            let wy0 = 256 - fy;
+            let wy1 = fy;
+            for (&(ox0, ox1, fx), px) in self.x_map.iter().zip(out_row.chunks_exact_mut(4)) {
+                let wx0 = 256 - fx;
+                let wx1 = fx;
+                let w00 = wx0 * wy0;
+                let w10 = wx1 * wy0;
+                let w01 = wx0 * wy1;
+                let w11 = wx1 * wy1;
+                for c in 0..3 {
+                    let v = u32::from(row0[ox0 + c]) * w00
+                        + u32::from(row0[ox1 + c]) * w10
+                        + u32::from(row1[ox0 + c]) * w01
+                        + u32::from(row1[ox1 + c]) * w11;
+                    px[c].write(((v + 32_768) >> 16) as u8);
+                }
+                px[3].write(255);
+            }
+        }
+        // SAFETY: `dst.len() == self.dst.byte_len() == self.y_map.len() * dst_row`
+        // and `dst_row == self.x_map.len() * 4`, so every byte of `dst` was initialized.
+        unsafe { &mut *(dst as *mut [MaybeUninit<u8>] as *mut [u8]) }
+    }
 }
 
 #[cfg(test)]
@@ -468,5 +657,123 @@ mod tests {
         assert_eq!(encoded_size(FrameSize::new(1921, 1081)), Ok(FrameSize::new(1920, 1080)));
         assert_eq!(encoded_size(FrameSize::new(1920, 1080)), Ok(FrameSize::new(1920, 1080)));
         assert_eq!(encoded_size(FrameSize::new(1, 400)), Err(FrameError::TooSmall(FrameSize::new(1, 400))));
+    }
+
+    #[test]
+    fn shared_rgba_layer_keeps_exact_backing_pointer_and_blends_with_cached_bounds() {
+        let size = FrameSize::new(4, 2);
+        let mut raw = vec![0u8; size.byte_len()];
+        // Paint pixel (2, 1) opaque red (RGBA).
+        let idx = (4 + 2) * 4;
+        raw[idx..idx + 4].copy_from_slice(&[255, 0, 0, 255]);
+        let shared = Arc::new(raw);
+        let expected_ptr = shared.as_ptr();
+
+        let layer = RgbaLayer::from_shared(size, Arc::clone(&shared)).unwrap();
+        assert_eq!(layer.pixels().as_ptr(), expected_ptr, "from_shared must not copy pixel buffer");
+        let cloned = layer.clone();
+        assert_eq!(cloned.pixels().as_ptr(), expected_ptr, "cloning RgbaLayer must share pixels");
+
+        let prepared = PreparedOverlay::new(layer);
+        assert_eq!(prepared.bounds(), Some(OverlayBounds { x0: 2, x1: 3, y0: 1, y1: 2 }));
+        let mut base = vec![10, 20, 30, 255].repeat(8);
+        blend_prepared(&mut base, Some(&prepared));
+        assert_eq!(&base[idx..idx + 4], &[0, 0, 255, 255]);
+        assert_eq!(&base[0..4], &[10, 20, 30, 255]);
+
+        let err = RgbaLayer::from_shared(size, Arc::new(vec![0u8; 4])).unwrap_err();
+        assert_eq!(err, FrameError::BufferLength { expected: size.byte_len(), actual: 4 });
+    }
+
+    #[test]
+    fn fit_even_size_preserves_aspect_ratio_rounds_down_to_even_and_never_upscales() {
+        assert_eq!(fit_even_size(FrameSize::new(1921, 1081), None, None), Ok(FrameSize::new(1920, 1080)));
+        assert_eq!(fit_even_size(FrameSize::new(1280, 720), Some(1920), Some(1080)), Ok(FrameSize::new(1280, 720)));
+        assert_eq!(fit_even_size(FrameSize::new(3840, 2160), Some(1920), Some(1080)), Ok(FrameSize::new(1920, 1080)));
+        assert_eq!(fit_even_size(FrameSize::new(2560, 1440), Some(1920), Some(1080)), Ok(FrameSize::new(1920, 1080)));
+        assert_eq!(fit_even_size(FrameSize::new(2560, 1600), Some(1920), Some(1080)), Ok(FrameSize::new(1728, 1080)));
+        assert_eq!(fit_even_size(FrameSize::new(3440, 1440), Some(1920), Some(1080)), Ok(FrameSize::new(1920, 802)));
+        assert_eq!(fit_even_size(FrameSize::new(1080, 1920), Some(1920), Some(1080)), Ok(FrameSize::new(606, 1080)));
+        assert_eq!(fit_even_size(FrameSize::new(2560, 1440), Some(1280), None), Ok(FrameSize::new(1280, 720)));
+        assert_eq!(fit_even_size(FrameSize::new(1920, 1080), None, Some(720)), Ok(FrameSize::new(1280, 720)));
+        assert_eq!(fit_even_size(FrameSize::new(1920, 1080), Some(1281), Some(721)), Ok(FrameSize::new(1280, 720)));
+        assert_eq!(fit_even_size(FrameSize::new(4000, 10), Some(200), Some(200)), Ok(FrameSize::new(200, 2)));
+        assert!(matches!(fit_even_size(FrameSize::new(1920, 1080), Some(0), None), Err(FrameError::TooSmall(_))));
+        assert!(matches!(fit_even_size(FrameSize::new(1920, 1080), Some(1), None), Err(FrameError::TooSmall(_))));
+        assert!(matches!(fit_even_size(FrameSize::new(1920, 1080), None, Some(1)), Err(FrameError::TooSmall(_))));
+    }
+
+    #[test]
+    fn bgra_downscaler_preserves_solid_colors_quadrants_and_overlay_alignment() {
+        // 4x4 four-quadrant image (each 2x2 quadrant solid) -> 2x2 exact colors.
+        let src_size = FrameSize::new(4, 4);
+        let dst_size = FrameSize::new(2, 2);
+        let mut src = vec![0u8; src_size.byte_len()];
+        let quadrants = [
+            (0..2, 0..2, [10u8, 20, 30, 255]),
+            (2..4, 0..2, [40, 50, 60, 255]),
+            (0..2, 2..4, [70, 80, 90, 255]),
+            (2..4, 2..4, [200, 210, 220, 255]),
+        ];
+        for (xs, ys, color) in quadrants {
+            for y in ys {
+                for x in xs.clone() {
+                    let i = (y * 4 + x) * 4;
+                    src[i..i + 4].copy_from_slice(&color);
+                }
+            }
+        }
+        let scaler = BgraScaler::new(src_size, dst_size);
+        let mut out = vec![MaybeUninit::<u8>::uninit(); dst_size.byte_len()];
+        let mut scratch = Vec::new();
+        let scaled = scaler.compose_into(&mut out, &src, None, &mut scratch);
+        assert_eq!(
+            scaled,
+            &[10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 200, 210, 220, 255][..]
+        );
+        assert!(scratch.is_empty(), "downscaling without an overlay must not allocate scratch");
+
+        // A completely transparent overlay also skips scratch allocation.
+        let clear = PreparedOverlay::new(RgbaLayer::new(src_size, vec![0u8; src_size.byte_len()]).unwrap());
+        let scaled_clear = scaler.compose_into(&mut out, &src, Some(&clear), &mut scratch);
+        assert_eq!(
+            scaled_clear,
+            &[10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 200, 210, 220, 255][..]
+        );
+        assert!(scratch.is_empty(), "a clear overlay must not allocate scratch");
+
+        // Odd source dimensions (7x5 -> 4x2) downscale cleanly without panic.
+        let odd_src = FrameSize::new(7, 5);
+        let odd_dst = fit_even_size(odd_src, Some(4), Some(4)).unwrap();
+        assert_eq!(odd_dst, FrameSize::new(4, 2));
+        let odd_base = [11u8, 22, 33, 255].repeat((odd_src.width * odd_src.height) as usize);
+        let odd_scaler = BgraScaler::new(odd_src, odd_dst);
+        let mut odd_out = vec![MaybeUninit::<u8>::uninit(); odd_dst.byte_len()];
+        let mut odd_scratch = Vec::new();
+        let odd_scaled = odd_scaler.compose_into(&mut odd_out, &odd_base, None, &mut odd_scratch);
+        assert_eq!(odd_scaled, &[11u8, 22, 33, 255].repeat(8)[..]);
+
+        // 8x4 base (dark grey) with opaque red RGBA overlay on right half (x in 4..8) -> 4x2.
+        let src_size = FrameSize::new(8, 4);
+        let dst_size = FrameSize::new(4, 2);
+        let base = [20u8, 20, 20, 255].repeat(32);
+        let mut overlay_px = vec![0u8; src_size.byte_len()];
+        for y in 0..4usize {
+            for x in 4..8usize {
+                let i = (y * 8 + x) * 4;
+                overlay_px[i..i + 4].copy_from_slice(&[255, 0, 0, 255]); // RGBA red
+            }
+        }
+        let prepared = PreparedOverlay::new(RgbaLayer::new(src_size, overlay_px).unwrap());
+        let scaler = BgraScaler::new(src_size, dst_size);
+        let mut out = vec![MaybeUninit::<u8>::uninit(); dst_size.byte_len()];
+        let scaled = scaler.compose_into(&mut out, &base, Some(&prepared), &mut scratch);
+        for y in 0..2usize {
+            for x in 0..4usize {
+                let i = (y * 4 + x) * 4;
+                let expected = if x < 2 { [20, 20, 20, 255] } else { [0, 0, 255, 255] }; // BGRA red
+                assert_eq!(&scaled[i..i + 4], &expected, "pixel ({x},{y}) misaligned after downscale");
+            }
+        }
     }
 }
