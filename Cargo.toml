@@ -1,0 +1,6 @@
+[workspace]
+members = [
+    "crates/recorder-interaction",
+    "crates/recorder-session",
+]
+resolver = "3"
