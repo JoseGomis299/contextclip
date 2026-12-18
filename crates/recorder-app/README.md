@@ -67,6 +67,35 @@ Windows tray shell (`video-prompting.exe`) wired to the real pipeline:
   is off or there is no audio, visual processing does not wait. `keyframes/`
   and `overview/` become ready together once both have been written and indexed.
 
+## Private dictation child (Windows)
+
+A local client can spawn `video-prompting.exe --narrate-stdio` with piped
+stdin and stdout. It bypasses the tray and recording library: no hotkeys,
+recording packages, or saved transcripts. It uses the same local Whisper
+configuration as the tray. The existing Whisper engine uses private temporary
+files for inference and cleans them up when a request ends.
+
+Send compact UTF-8 JSON objects, one per newline (up to 1024 bytes excluding
+the newline). Drain stdout continuously. The child emits `{"type":"ready"}`
+without opening the microphone. Send `{"action":"start"}` to start or
+resume; `{"type":"listening"}` acknowledges capture. The default microphone
+is the only input. `{"type":"text","text":"…"}` carries a settled, nonempty
+chunk, never a partial rewrite. Send `{"action":"pause"}` to release the
+microphone and decode the remaining accepted audio. `{"type":"paused"}` arrives
+after those text records; wait for it before resuming. `{"action":"close"}` or
+stdin EOF stops capture and cancels pending inference. It ends the session
+with `{"type":"closed"}` then EOF if stdout is writable.
+
+Malformed requests and redundant transitions are ignored. Failures use
+`{"type":"error","message":"…"}` without paths or audio/text content.
+If Whisper is unavailable or the microphone cannot open, the client can
+retry `start`; a capture, inference, or queue failure during a turn ends
+the session. The audio queue is bounded; overload is reported rather than
+silently dropping packets and continuing. A quiet interval (~300 ms at a
+fixed amplitude threshold) can end a phrase; continuous speech is split
+after at most four seconds of audio. This is not a word-boundary guarantee.
+Pause drains frames already accepted from WASAPI, not unread device buffers.
+
 ## AI control channel (MCP)
 
 The app serves `\\.\pipe\video-prompting-control` for `video-prompting-mcp`

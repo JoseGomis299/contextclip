@@ -14,6 +14,11 @@ fn main() {
     use recorder_app::win::control::{BindError, ControlPipe};
     use recorder_library::Library;
 
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == "--narrate-stdio") {
+        recorder_app::dictation::run_stdio();
+        return;
+    }
+
     // Single instance: whoever owns the control pipe is the app. A second
     // launch (e.g. by the MCP server racing a starting app) exits quietly.
     let control = match ControlPipe::bind(PIPE_NAME) {
