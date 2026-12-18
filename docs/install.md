@@ -26,6 +26,8 @@ powershell -ExecutionPolicy Bypass -File scripts\install.ps1
 
 Add `-Whisper` for local transcription, `-Update` to install the latest release instead of building, or `-WhatIf` to see the plan without changing anything. Restart your AI clients afterwards.
 
+To install without the Pi / Gentle Shell extension, add `-OmitExtensions`. For example, `-Clients pi -OmitExtensions` still registers the MCP server with Pi / Gentle Shell and installs the skill. By default the installer copies the extension even with `-Clients none`, but only adds it to settings when Pi / Gentle Shell is selected.
+
 ## Update
 
 Rerun the same one-command installer. Every clone-less run downloads the latest GitHub release, verifies the SHA-256, and updates only the files and client registrations that changed. Inside a clone, pass `-Update` to force the same release path and skip `cargo build`:
@@ -41,7 +43,7 @@ powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -Update
 1. **Binaries.**
    - **From a clone** (`scripts\install.ps1` next to `Cargo.toml`): runs `cargo build --workspace --release` and uses `target\release`. `-NoBuild` reuses an existing build, and `-Update` skips the build and uses the release assets instead.
    - **Otherwise**: downloads `video-prompting-windows-x64.zip` and `video-prompting-windows-x64.zip.sha256` from the GitHub release (`-Version latest` by default). It verifies the SHA-256 before extracting and refuses to install on a mismatch.
-2. **Install.** Copies `video-prompting.exe` and `video-prompting-mcp.exe` to `%LOCALAPPDATA%\video-prompting\bin`. The Pi extension (without tests) goes to `...\extensions\pi-video-prompting` and the `interpret-recordings` skill to `...\skills\interpret-recordings`; release installs also copy `release.json` to the install root. Identical files are not copied again. If a binary is in use, close Video Prompting from the tray and rerun.
+2. **Install.** Copies `video-prompting.exe` and `video-prompting-mcp.exe` to `%LOCALAPPDATA%\video-prompting\bin`. By default the Pi extension (without tests) goes to `...\extensions\pi-video-prompting` and the `interpret-recordings` skill to `...\skills\interpret-recordings`; release installs also copy `release.json` to the install root. Identical files are not copied again. If a binary is in use, close Video Prompting from the tray and rerun.
 3. **Whisper (optional, `-Whisper`).** Runs the existing [`scripts/install-whisper.ps1`](../scripts/install-whisper.ps1) with `-Model <-WhisperModel>` and `-Backend <-WhisperBackend>` (defaults `tiny`, `auto`). See the README's Whisper section.
 4. **Clients.** Registers the stdio MCP server `video-prompting` → `%LOCALAPPDATA%\video-prompting\bin\video-prompting-mcp.exe` with every detected client, and installs the skill where the client supports skills. The MCP server finds `video-prompting.exe` next to itself, so no environment variables are written.
 
@@ -52,6 +54,7 @@ The installer prints a summary table (client, item, status, detail). Status is o
 | Option | Meaning |
 |---|---|
 | `-Clients auto\|all\|none\|<list>` | `auto` (default) = every detected client; list from `pi`, `opencode`, `codex`, `antigravity`, `claude` (aliases `gentle-shell`, `agy`, `claude-code`), e.g. `-Clients claude,codex`. |
+| `-OmitExtensions` | On install or update, skip copying the Pi / Gentle Shell extension and adding it to `settings.json`. Existing extension files and entries stay in place; binaries, selected clients, MCP registrations and skill installation are unaffected. Cannot be combined with `-Uninstall`. |
 | `-Source auto\|build\|release` | `auto`: build from a clone, otherwise download. |
 | `-Update` | Force the release path (latest by default) even inside a clone; equivalent to `-Source release` and incompatible with `-Source build`. |
 | `-Version <tag>` / `-Repository owner/name` | Release to download (default `latest` from `JoseGomis299/video-prompting`). |
@@ -84,12 +87,12 @@ Detection: a client counts as installed when its CLI is on `PATH` or its config 
 | **Codex** | `codex mcp add video-prompting -- <mcp.exe>` (checked with `codex mcp get video-prompting --json`). Without the CLI: `[mcp_servers.video-prompting]` `command = "<mcp.exe>"` in `%CODEX_HOME%\config.toml` or `~/.codex/config.toml`. | `~/.agents/skills/interpret-recordings/` | `codex`, `~/.codex` |
 | **OpenCode** | Edits `~/.config/opencode/opencode.json` (or `opencode.jsonc`; `$XDG_CONFIG_HOME` is honoured). If the file already uses the V2 `mcp.servers` map: `mcp.servers.video-prompting = { "type": "local", "command": ["<mcp.exe>"] }`. Otherwise the V1 form `mcp.video-prompting = { "type": "local", "command": ["<mcp.exe>"], "enabled": true }`, which V2 still reads. | `~/.agents/skills/` (OpenCode reads it) | `opencode`, `~/.config/opencode` |
 | **Antigravity** | `agy mcp add video-prompting <mcp.exe>` (add-or-update). It is skipped when `~/.gemini/config/mcp_config.json` already has the same command. Without the CLI the installer edits that file: `mcpServers.video-prompting.command`. | `~/.agents/skills/` (read by the Antigravity App and CLI) | `agy`, `~/.gemini/config`, `~/.gemini/antigravity` |
-| **Pi / Gentle Shell** | For each agent dir that exists (`$PI_CODING_AGENT_DIR`, `~/.pi/agent`, `~/.gentle-shell/agent`), sets `mcpServers.video-prompting.command` in `<agent-dir>/mcp.json`. It also adds `<install>/extensions/pi-video-prompting/index.ts` to `extensions` in `<agent-dir>/settings.json`, unless a `pi-video-prompting` extension is already listed. | `~/.agents/skills/` (Pi reads it) | `pi`, those dirs |
+| **Pi / Gentle Shell** | For each agent dir that exists (`$PI_CODING_AGENT_DIR`, `~/.pi/agent`, `~/.gentle-shell/agent`), sets `mcpServers.video-prompting.command` in `<agent-dir>/mcp.json`. By default it also adds `<install>/extensions/pi-video-prompting/index.ts` to `extensions` in `<agent-dir>/settings.json`, unless a `pi-video-prompting` extension is already listed. `-OmitExtensions` skips the settings edit without affecting `mcp.json`. | `~/.agents/skills/` (Pi reads it) | `pi`, those dirs |
 
 Notes:
 
 - **One shared skill copy.** `~/.agents/skills` is the cross-tool Agent Skills folder that Codex, OpenCode, Antigravity and Pi all read, so the skill is copied there once instead of into each tool's own folder (which would create name collisions in Pi). Claude Code only reads `~/.claude/skills`. OpenCode also reads `~/.claude/skills`, but it resolves duplicate IDs by precedence, so the identical second copy is harmless.
-- **Pi edits files directly.** Pi has `pi mcp add`, but the extension must go into `settings.json` anyway. Gentle Shell keeps a separate agent dir and has no standalone CLI on `PATH`, so both MCP and extension are written as JSON edits. The extension finds the installed app via `VIDEO_PROMPTING_APP`, a clone's `target\release|debug`, the `bin\video-prompting.exe` next to the installed extension (`<InstallDir>\bin`, so a custom `-InstallDir` works), or `%LOCALAPPDATA%\video-prompting\bin\video-prompting.exe`.
+- **Pi edits files directly.** The installer edits `mcp.json` for MCP and `settings.json` for the extension. Gentle Shell keeps a separate agent dir and has no standalone CLI on `PATH`. The extension finds the installed app via `VIDEO_PROMPTING_APP`, a clone's `target\release|debug`, the `bin\video-prompting.exe` next to the installed extension (`<InstallDir>\bin`, so a custom `-InstallDir` works), or `%LOCALAPPDATA%\video-prompting\bin\video-prompting.exe`.
 - **OpenCode is edited directly.** OpenCode V2 has a non-interactive `opencode mcp add --global`, but it has no read-only `get` to check for an existing entry, and V1's `mcp add` is interactive. A documented config edit is therefore the only idempotent option that covers both versions.
 
 ## Release asset (packaging only)

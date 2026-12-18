@@ -14,8 +14,8 @@
            -Update forces this release path (latest by default) even inside a clone, so a
            rerun updates the installed copy in place.
       2. Installs video-prompting.exe and video-prompting-mcp.exe in
-         %LOCALAPPDATA%\video-prompting\bin, plus the Pi extension and the
-         interpret-recordings skill next to them. Release installs also store
+         %LOCALAPPDATA%\video-prompting\bin, plus the interpret-recordings skill and,
+         unless -OmitExtensions is set, the Pi extension. Release installs also store
          release.json in the install root for version reporting.
       3. Optionally (-Whisper) runs scripts\install-whisper.ps1 for local transcription.
       4. Detects installed clients and registers the MCP server (and the skill / Pi extension):
@@ -31,6 +31,11 @@
 .PARAMETER Clients
     'auto' (default: every detected client), 'all', 'none', or a list of
     pi, opencode, codex, antigravity, claude (aliases: gentle-shell, agy, claude-code).
+
+.PARAMETER OmitExtensions
+    Skip copying the Pi / Gentle Shell extension and adding its settings entry during install
+    or update. Existing extensions are left in place. Does not change -Clients, MCP server
+    registration, or skill installation. Cannot be combined with -Uninstall.
 
 .PARAMETER Source
     'auto' (default: build when run from a clone, else download a release), 'build', or 'release'.
@@ -72,6 +77,8 @@
 [CmdletBinding(SupportsShouldProcess = $true, PositionalBinding = $false)]
 param(
     [string[]]$Clients = @('auto'),
+
+    [switch]$OmitExtensions,
 
     [ValidateSet('auto', 'build', 'release')]
     [string]$Source = 'auto',
@@ -651,7 +658,7 @@ function Sync-ManagedDirectory {
 }
 
 function Install-Payload {
-    param($Payload, [string]$Root)
+    param($Payload, [string]$Root, [switch]$OmitExtensions)
     $bin = Join-Path $Root 'bin'
     foreach ($exe in $script:ExeNames) {
         $src = Join-Path $Payload.BinDir $exe
@@ -682,7 +689,9 @@ function Install-Payload {
             }
         }
     }
-    Sync-ManagedDirectory -Client 'install' -Item 'Pi extension' -Source $Payload.ExtensionDir -Target (Join-Path $Root "extensions\$($script:ExtensionName)") -ExcludePattern '*.test.ts'
+    if (-not $OmitExtensions) {
+        Sync-ManagedDirectory -Client 'install' -Item 'Pi extension' -Source $Payload.ExtensionDir -Target (Join-Path $Root "extensions\$($script:ExtensionName)") -ExcludePattern '*.test.ts'
+    }
     Sync-ManagedDirectory -Client 'install' -Item 'skill' -Source $Payload.SkillDir -Target (Join-Path $Root "skills\$($script:SkillName)")
 }
 
@@ -765,7 +774,7 @@ function Resolve-ClientSelection {
 # ---------------------------------------------------------------- client registration
 
 function Register-PiClient {
-    param([string]$McpExe, [string]$ExtensionIndex, [switch]$Remove)
+    param([string]$McpExe, [string]$ExtensionIndex, [switch]$Remove, [switch]$OmitExtensions)
     $entry = $ExtensionIndex.Replace('\', '/')
     foreach ($dir in @(Get-PiAgentDirs -IncludeDefault)) {
         $label = if ($dir -match '(?i)[\\/]\.gentle-shell[\\/]') { 'gentle-shell' } else { 'pi' }
@@ -773,6 +782,7 @@ function Register-PiClient {
             param($root)
             Set-McpServersEntry -Root $root -McpExe $McpExe -Remove:$Remove
         }
+        if ($OmitExtensions) { continue }
         Update-JsonConfig -Client $label -Item 'Pi extension' -Path (Join-Path $dir 'settings.json') -ManualHint "Add $entry to the extensions array" -NoBackup:$Remove -Mutate {
             param($root)
             $list = Get-JsonMember $root 'extensions'
@@ -1012,7 +1022,7 @@ function Sync-ClientSkill {
 }
 
 function Invoke-ClientRegistration {
-    param([string[]]$Selected, [string]$Root, [string]$SkillSource, [switch]$Remove)
+    param([string[]]$Selected, [string]$Root, [string]$SkillSource, [switch]$Remove, [switch]$OmitExtensions)
     $mcpExe = Join-Path $Root 'bin\video-prompting-mcp.exe'
     $extIndex = Join-Path $Root "extensions\$($script:ExtensionName)\index.ts"
     $backupRoot = Join-Path $Root "backups\$($script:Stamp)"
@@ -1020,7 +1030,7 @@ function Invoke-ClientRegistration {
     foreach ($client in $Selected) {
         try {
             switch ($client) {
-                'pi' { Register-PiClient -McpExe $mcpExe -ExtensionIndex $extIndex -Remove:$Remove }
+                'pi' { Register-PiClient -McpExe $mcpExe -ExtensionIndex $extIndex -Remove:$Remove -OmitExtensions:$OmitExtensions }
                 'opencode' { Register-OpenCodeClient -McpExe $mcpExe -Remove:$Remove }
                 'codex' { Register-CodexClient -McpExe $mcpExe -Remove:$Remove }
                 'antigravity' { Register-AntigravityClient -McpExe $mcpExe -Remove:$Remove }
@@ -1112,6 +1122,7 @@ function Write-Summary {
 }
 
 function Invoke-VideoPromptingInstall {
+    if ($Uninstall -and $OmitExtensions) { throw '-OmitExtensions cannot be combined with -Uninstall.' }
     if ([string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) { throw 'LOCALAPPDATA is not set; run this installer in a normal Windows user session.' }
     $root = if ([string]::IsNullOrWhiteSpace($InstallDir)) { Join-Path $env:LOCALAPPDATA 'video-prompting' } else { $InstallDir }
     $root = Assert-SafeInstallDir $root
@@ -1169,11 +1180,11 @@ function Invoke-VideoPromptingInstall {
                 }
             }
             if ($null -ne $payload -and (-not $WhatIfPreference -or (Test-Path -LiteralPath (Join-Path $payload.BinDir 'video-prompting.exe')))) {
-                Install-Payload -Payload $payload -Root $root
+                Install-Payload -Payload $payload -Root $root -OmitExtensions:$OmitExtensions
             }
             $skillSource = Join-Path $root "skills\$($script:SkillName)"
             if ($WhatIfPreference -and $null -eq (Get-DirectoryFingerprint $skillSource) -and $null -ne $payload) { $skillSource = $payload.SkillDir }
-            Invoke-ClientRegistration -Selected $selected -Root $root -SkillSource $skillSource
+            Invoke-ClientRegistration -Selected $selected -Root $root -SkillSource $skillSource -OmitExtensions:$OmitExtensions
             if ($Whisper) {
                 if ($null -ne $payload) { Invoke-WhisperSetup $payload }
                 else { Add-Result 'whisper' 'install-whisper.ps1' 'would run' "-Model $WhisperModel -Backend $WhisperBackend" }

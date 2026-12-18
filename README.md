@@ -22,7 +22,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command "& ([scriptblock]::Create
 What the installer sets up:
 
 - `video-prompting.exe` and `video-prompting-mcp.exe` in `%LOCALAPPDATA%\video-prompting\bin`.
-- The `interpret-recordings` skill and the Pi extension, plus the `release.json` version marker for release installs.
+- The `interpret-recordings` skill and, by default, the Pi / Gentle Shell extension, plus the `release.json` version marker for release installs.
 - The MCP server registered with every detected client: Pi / Gentle Shell, OpenCode, Codex, Antigravity and Claude Code. Each edited config gets a timestamped backup; unrelated settings stay untouched.
 - Optional Whisper binaries, a model and the Silero VAD model under `%LOCALAPPDATA%\video-prompting\whisper`.
 
@@ -131,7 +131,7 @@ Default shortcuts (configurable in `%APPDATA%\video-prompting\config.toml`):
 
 [extensions/pi-video-prompting/index.ts](extensions/pi-video-prompting/index.ts) is a zero-dependency Pi / Gentle Shell extension. Use `/rec` or `Alt+R` to open capture setup in the Windows app. Choose a target, adjust the icon toggles (hover or focus them to see their state), and confirm **Start Recording** locally; nothing records until then. The transcript is produced after Stop if **Save transcript** is on. Direct arguments are still available. When you stop, the extension stages the recording context, transcript, overview grid, screenshots and `events.json` **without sending**. In fullscreen Pi, click **View** to preview or **✕** to detach; use `/rec show` or **Alt+W** to preview and `/rec clear` or **Alt+X** to detach. Press `Enter` to send the draft with the staged attachment.
 
-`scripts\install.ps1` adds the installed copy for you. If the app is not running, the extension launches it from `VIDEO_PROMPTING_APP`, a clone's `target\release` (or `target\debug`), the `bin` folder next to the installed extension, or `%LOCALAPPDATA%\video-prompting\bin`. See [extensions/pi-video-prompting/README.md](extensions/pi-video-prompting/README.md) for all subcommands (`/rec video|audio|audio+sys|system|attach [id]|show|ready|clear|prune`).
+`scripts\install.ps1` copies the extension by default and adds it to settings when Pi / Gentle Shell is selected. Use `-OmitExtensions` on install or update to skip both steps without removing an existing extension or changing MCP registration or skills. Do not combine it with `-Uninstall`. If the app is not running, the extension launches it from `VIDEO_PROMPTING_APP`, a clone's `target\release` (or `target\debug`), the `bin` folder next to the installed extension, or `%LOCALAPPDATA%\video-prompting\bin`. See [extensions/pi-video-prompting/README.md](extensions/pi-video-prompting/README.md) for all subcommands (`/rec video|audio|audio+sys|system|attach [id]|show|ready|clear|prune`).
 
 ## Whisper setup (local transcription)
 

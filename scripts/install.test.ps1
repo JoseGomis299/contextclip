@@ -225,9 +225,13 @@ function Invoke-World {
         try { $proc.Kill() } catch {}
         throw 'Script timed out after 240 seconds.'
     }
+    $stdout = $out.GetAwaiter().GetResult()
+    $stderr = $err.GetAwaiter().GetResult()
     $result = [pscustomobject]@{
         ExitCode = $proc.ExitCode
-        Combined = $out.GetAwaiter().GetResult() + "`n" + $err.GetAwaiter().GetResult()
+        Stdout   = $stdout
+        Stderr   = $stderr
+        Combined = $stdout + "`n" + $stderr
     }
     $proc.Dispose()
     return $result
@@ -331,6 +335,75 @@ try {
         Assert-True ($second.Combined -match 'unchanged') 'summary reports unchanged'
         Assert-True (-not ($second.Combined -match '\badded\b|\bupdated\b')) "nothing added or updated on rerun:`n$($second.Combined)"
         Assert-True (-not ($second.Combined -match 'SECRET')) 'no secrets printed on rerun'
+    }
+
+    Invoke-TestCase '-No still abbreviates -NoBuild with no Cargo invocation' {
+        $w = New-World -Repo -Built
+        $root = Join-Path $w.Local 'video-prompting'
+        $r = Invoke-World $w (Join-Path $w.Repo 'scripts\install.ps1') @('-No', '-Clients', 'none')
+        Assert-Exit0 $r 'legacy -No'
+        Assert-Equal $r.Stderr '' 'legacy -No stderr'
+        Assert-Equal @(Get-LogLines $w 'cargo').Count 0 'Cargo was not invoked'
+        $row = '{0,-14} {1,-20} {2,-15} {3}'
+        $expected = @(
+            'Video Prompting installer'
+            "  Install dir : $root"
+            '  Clients     : (none)'
+            "  Source      : build ($($w.Repo))"
+            ''
+            'Summary'
+            ($row -f 'Client', 'Item', 'Status', 'Detail')
+            ($row -f 'install', 'video-prompting.exe', 'added', (Join-Path $root 'bin\video-prompting.exe'))
+            ($row -f 'install', 'video-prompting-mcp.exe', 'added', (Join-Path $root 'bin\video-prompting-mcp.exe'))
+            ($row -f 'install', 'Pi extension', 'added', (Join-Path $root 'extensions\pi-video-prompting'))
+            ($row -f 'install', 'skill', 'added', (Join-Path $root 'skills\interpret-recordings'))
+            'Done. Restart your AI clients to load the video-prompting MCP server.'
+            ''
+        ) -join "`n"
+        Assert-Equal ($r.Stdout -replace "`r`n", "`n") $expected 'legacy -No stdout'
+        Assert-Equal (Read-Text (Join-Path $root 'bin\video-prompting.exe')) 'prebuilt app' 'reused prebuilt binary'
+    }
+
+    Invoke-TestCase '-OmitExtensions skips only the Pi extension, including in the WhatIf plan' {
+        $w = New-World -Cli @('claude', 'codex') -Repo -Built
+        Add-ClientSeeds $w
+        $installer = Join-Path $w.Repo 'scripts\install.ps1'
+        $root = Join-Path $w.Local 'video-prompting'
+        $mcp = Join-Path $root 'bin\video-prompting-mcp.exe'
+        $pi = Join-Path $w.Home '.pi\agent'
+        $gentle = Join-Path $w.Home '.gentle-shell\agent'
+        $piSettings = Read-Text (Join-Path $pi 'settings.json')
+        $argsForInstall = @('-NoBuild', '-Clients', 'pi,claude', '-OmitExtensions')
+
+        $before = Get-TreeSnapshot $w.Root
+        $plan = Invoke-World $w $installer ($argsForInstall + '-WhatIf')
+        Assert-Exit0 $plan 'extension opt-out preview'
+        Assert-Equal $plan.Stderr '' 'preview stderr'
+        Assert-Equal (Get-TreeSnapshot $w.Root) $before 'preview writes no files, backups or CLI logs'
+        Assert-True ($plan.Combined -match '(?m)^WhatIf: nothing was changed\.\r?$') 'preview reports no changes'
+        Assert-True ($plan.Combined -match 'claude\s+MCP server\s+would register') 'preview includes MCP registration'
+        Assert-True ($plan.Combined -notmatch 'Pi extension|settings\.json') 'preview excludes extension operations'
+
+        $r = Invoke-World $w $installer $argsForInstall
+        Assert-Exit0 $r 'install without extensions'
+        Assert-Equal $r.Stderr '' 'install stderr'
+        Assert-True ($r.Combined -match '(?m)^Done\. Restart your AI clients to load the video-prompting MCP server\.\r?$') 'success message'
+        Assert-True ($r.Combined -notmatch 'Pi extension|settings\.json') 'summary excludes extension operations'
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $root 'extensions'))) 'no extension directory copied'
+        Assert-Equal (Read-Text (Join-Path $pi 'settings.json')) $piSettings 'existing Pi settings untouched'
+        Assert-Equal @(Get-Backups $pi | Where-Object { $_.Name -like 'settings.json.*' }).Count 0 'no settings backup'
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $gentle 'settings.json'))) 'no Gentle Shell settings file created'
+        foreach ($agent in @($pi, $gentle)) {
+            Assert-Equal (Read-Json (Join-Path $agent 'mcp.json')).mcpServers.'video-prompting'.command $mcp "$agent MCP registration"
+        }
+        Assert-True ((Get-LogLines $w 'claude') -contains "mcp add --scope user video-prompting -- $mcp") 'Claude MCP registration'
+        Assert-Equal @(Get-LogLines $w 'codex').Count 0 'unselected Codex not invoked'
+        Assert-Equal (Read-Text (Join-Path $root 'bin\video-prompting.exe')) 'prebuilt app' 'app binary copied'
+        Assert-Equal (Read-Text $mcp) 'prebuilt mcp' 'MCP binary copied'
+        $skill = 'skills\interpret-recordings\SKILL.md'
+        foreach ($base in @($root, (Join-Path $w.Home '.agents'), (Join-Path $w.Home '.claude'))) {
+            Assert-Equal (Get-Sha (Join-Path $base $skill)) (Get-Sha (Join-Path $w.Repo $skill)) "$base skill copied"
+        }
     }
 
     Invoke-TestCase '-WhatIf leaves files, configs and CLIs untouched' {
@@ -461,7 +534,7 @@ try {
         Assert-Exit0 $p 'package for update'
 
         $installer = Join-Path $w.Repo 'scripts\install.ps1'
-        Assert-Exit0 (Invoke-World $w $installer @('-NoBuild', '-Clients', 'none')) 'seed clone install'
+        Assert-Exit0 (Invoke-World $w $installer @('-NoBuild', '-Clients', 'pi')) 'seed clone install with default extension'
         $vpRoot = Join-Path $w.Local 'video-prompting'
         Write-Text (Join-Path $vpRoot 'bin\video-prompting.exe') 'old exe'
         Write-Text (Join-Path $vpRoot 'release.json') '{"name":"video-prompting","version":"0.0.1","asset":"video-prompting-windows-x64.zip"}'
@@ -485,9 +558,24 @@ try {
         $conflict = Invoke-World $w $installer @('-Update', '-Source', 'build', '-Clients', 'none')
         Assert-True ($conflict.ExitCode -ne 0 -and $conflict.Combined -match 'cannot be combined with -Source build') "-Update -Source build rejected:`n$($conflict.Combined)"
 
-        $u = Invoke-World $w $installer @('-Uninstall', '-Clients', 'none')
+        $extension = Join-Path $vpRoot 'extensions\pi-video-prompting\index.ts'
+        $settings = Join-Path $w.Home '.pi\agent\settings.json'
+        $savedSettings = Read-Text $settings
+        Write-Text $extension 'previously installed extension'
+        Write-Text (Join-Path $vpRoot 'bin\video-prompting.exe') 'previously installed app'
+        $r3 = Invoke-World $w $installer @('-Update', '-ReleaseDir', $out, '-Clients', 'pi', '-OmitExtensions')
+        Assert-Exit0 $r3 'update with extension opt-out'
+        Assert-Equal $r3.Stderr '' 'update stderr'
+        Assert-True ($r3.Combined -notmatch 'Pi extension|settings\.json') 'update summary excludes extension operations'
+        Assert-Equal (Read-Text (Join-Path $vpRoot 'bin\video-prompting.exe')) 'prebuilt app' 'release app updated'
+        Assert-Equal (Read-Text $extension) 'previously installed extension' 'existing extension file left intact'
+        Assert-Equal (Read-Text $settings) $savedSettings 'existing extension registration left intact'
+
+        $u = Invoke-World $w $installer @('-Uninstall', '-Clients', 'pi')
         Assert-Exit0 $u 'uninstall after update'
         Assert-True (-not (Test-Path -LiteralPath (Join-Path $vpRoot 'release.json'))) 'release.json removed on uninstall'
+        Assert-True (-not (Test-Path -LiteralPath $extension)) 'retained extension file removed on uninstall'
+        Assert-Equal ((Read-Json $settings).extensions -join '|') '' 'retained extension registration removed on uninstall'
     }
 
     Invoke-TestCase 'Unsafe install paths are refused before anything is written' {
@@ -594,6 +682,20 @@ try {
         $r2 = Invoke-World $w (Join-Path $w.Repo 'scripts\install.ps1') @('-NoBuild', '-Clients', 'none')
         Assert-Exit0 $r2 'no whisper'
         Assert-Equal @(Get-LogLines $w 'whisper').Count 1 'whisper only runs with -Whisper'
+    }
+
+    Invoke-TestCase '-Uninstall rejects -OmitExtensions before changing files, configs or state' {
+        $w = New-World -Repo -Built
+        Add-ClientSeeds $w
+        $installer = Join-Path $w.Repo 'scripts\install.ps1'
+        Assert-Exit0 (Invoke-World $w $installer @('-NoBuild', '-Clients', 'pi')) 'seed Pi with default extension'
+        $before = Get-TreeSnapshot $w.Root
+
+        $r = Invoke-World $w $installer @('-Uninstall', '-Clients', 'pi', '-OmitExtensions')
+        Assert-True ((Get-TreeSnapshot $w.Root) -ceq $before) "rejected uninstall leaves the fixture unchanged (actual exit $($r.ExitCode))"
+        Assert-Equal $r.ExitCode 1 'incompatible uninstall exit'
+        Assert-Equal $r.Stdout '' 'incompatible uninstall stdout'
+        Assert-True ($r.Stderr -cmatch '(?m)^-OmitExtensions cannot be combined with -Uninstall\.\r?$') 'diagnostic names both incompatible switches'
     }
 
     Invoke-TestCase '-Uninstall removes registrations, skills and binaries but keeps unrelated settings and Whisper' {
