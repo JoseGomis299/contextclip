@@ -11,5 +11,6 @@ Use familiar silhouettes within the existing targets: crop corners, pencil, poin
 | Saved-screenshot confirmation, processing/live transcript status | Shared palette; screenshot thumbnail content stays unchanged. |
 | Camera PiP and warmup | Shared palette for the window frame and placeholder only; no tint on the camera feed. |
 | Region selection / frozen image | Keep the neutral veil and high-contrast white selection frame over arbitrary source imagery; the image and selection geometry do not adopt the theme. |
-| Tray menus, tooltips and Windows approval/error dialogs | Windows-owned appearance. |
+| First-party control tooltips | Dark well, thin border, rounded corners and off-white text. Each popup is centered below its control, clamped horizontally to the monitor work area, and flips above only when it would not fit below. |
+| Tray menus, tray icon tooltip and Windows approval/error dialogs | Windows-owned appearance. |
 | Recorded video, camera imagery, brush marks, cursor trails, click and key visualizers | Media, not theme chrome; unchanged. |
