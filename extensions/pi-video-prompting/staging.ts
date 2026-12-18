@@ -74,13 +74,9 @@ export function buildStagedRecording(recording: LoadedRecording): StagedRecordin
 	};
 }
 
-/**
- * Text pasted directly into the Pi chat editor WITHOUT sending, matching
- * Codex-style voice dictation: spoken narration lands in the input box ready
- * to edit or extend before the user presses Enter.
- */
+/** Only audio-only recordings paste into the editor; video transcripts stay in the attachment. */
 export function editorPrefillFor(staged: StagedRecording): string {
-	return staged.dictationText;
+	return staged.recording.media === "audio" ? staged.dictationText : "";
 }
 
 /**

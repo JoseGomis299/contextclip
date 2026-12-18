@@ -160,7 +160,7 @@ test("library ignores unfinalized folders and detects newly finalized recording 
 	}
 });
 
-test("staging pastes spoken transcript without sending and transforms input on Enter with screenshots + events", () => {
+test("staging video keeps the transcript in the attachment with screenshots and events", () => {
 	const root = makeTempRoot();
 	try {
 		const id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -173,7 +173,7 @@ test("staging pastes spoken transcript without sending and transforms input on E
 		const loaded = loadRecording(root, id)!;
 		const staged = buildStagedRecording(loaded);
 
-		assert.equal(editorPrefillFor(staged), "Mira el error al pulsar pagar");
+		assert.equal(editorPrefillFor(staged), "");
 		assert.equal(staged.images.length, 1);
 		assert.equal(staged.images[0]?.mimeType, "image/png");
 		const widget = widgetLinesFor(staged).join("\n");
@@ -181,9 +181,9 @@ test("staging pastes spoken transcript without sending and transforms input on E
 		assert.match(widget, /1 screenshot/);
 		assert.match(widget, /2 events/);
 
-		const transformed = transformInputWithStaged("Mira el error al pulsar pagar (y revísalo en tests)", undefined, staged);
-		assert.ok(transformed.text.startsWith("Mira el error al pulsar pagar (y revísalo en tests)"));
-		assert.match(transformed.text, /<video-prompting-recording id="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"/);
+		const transformed = transformInputWithStaged("Revisa el video", undefined, staged);
+		assert.match(transformed.text, /^Revisa el video\n\n<video-prompting-recording id="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"/);
+		assert.match(transformed.text, /\n\[00:00 microphone\] Mira el error al pulsar pagar\n/);
 		assert.match(transformed.text, /click\(left @ 300,200\)/);
 		assert.match(transformed.text, /key\(Ctrl\+S\)/);
 		assert.equal(transformed.images?.length, 1);
@@ -705,10 +705,10 @@ for (const view of ["click", "alt+w", "show"]) {
 		]]);
 		assert.deepEqual(Array.from(rec.widgets.entries()), initialWidgets);
 		assert.equal(rec.status(), undefined);
-		assert.equal(rec.editor(), "draft Review checkout");
+		assert.equal(rec.editor(), "draft");
 		assert.deepEqual(rec.input(), {
 			action: "transform",
-			text: `draft Review checkout\n\n${attachment}`,
+			text: `draft\n\n${attachment}`,
 			images: [{ type: "image", data: PNG_1X1.toString("base64"), mimeType: "image/png" }],
 		});
 		assert.equal(rec.widgets.size, 0);
@@ -865,7 +865,7 @@ for (const source of ["system", "application"]) {
 	});
 }
 
-test("/rec attach prefills only microphone dictation and preserves all sources in the attachment", async (t) => {
+test("/rec attach keeps all video transcript sources in the attachment without changing the draft", async (t) => {
 	const rec = mountRec(t, {});
 	writeRecording(rec.root, recordingId);
 	fs.writeFileSync(path.join(rec.root, recordingId, "transcript.json"), JSON.stringify({
@@ -877,16 +877,16 @@ test("/rec attach prefills only microphone dictation and preserves all sources i
 		],
 	}));
 	await rec.run(`attach ${recordingId}`);
-	assert.equal(rec.editor(), "draft My narration");
+	assert.equal(rec.editor(), "draft");
 	assert.equal(rec.status(), undefined);
-	assert.deepEqual(rec.notifications, [['Attached "Demo" — transcript pasted into chat (not sent).', "info"]]);
+	assert.deepEqual(rec.notifications, [['Attached "Demo" — press Enter to send or /rec clear to detach.', "info"]]);
 	assert.deepEqual(rec.widgets.get("video-prompting"), [
 		'📎 Video Prompting staged: "Demo" (00:15 · video · transcript) [id: dddddddd…]',
 		stagedHint,
 	]);
 	const input = rec.input() as { action: string; text: string };
 	assert.equal(input.action, "transform");
-	assert.match(input.text, /^draft My narration\n\n<video-prompting-recording /);
+	assert.match(input.text, /^draft\n\n<video-prompting-recording /);
 	assert.match(input.text, /\ntranscript:\n\[00:00 system\] System speech\n\[00:01 microphone\] My narration\n\[00:02 application\] Application speech\n<\/video-prompting-recording>$/);
 	assert.equal(rec.widgets.get("video-prompting"), undefined);
 });
@@ -1042,7 +1042,7 @@ for (const exit of ["ready", "failed", "skipped", undefined] as const) {
 		writeRecording(rec.root, recordingId, { keyframes: exit, transcriptText: "Narration already done" });
 		await advance(t, 250);
 		assert.equal(rec.status(), undefined);
-		assert.equal(rec.editor(), "draft Narration already done");
+		assert.equal(rec.editor(), "draft");
 		const input = rec.input() as { action: string; text: string; images?: ImageAttachment[] };
 		assert.equal(input.action, "transform");
 		assert.deepEqual(input.images, exit === "ready" ? [gridImage(1)] : undefined);
@@ -1072,7 +1072,7 @@ test("/rec still waits for a transcript if the overview finishes first", async (
 	writeRecording(rec.root, recordingId, { keyframes: "ready", transcriptText: "Transcript done" });
 	await advance(t, 250);
 	assert.equal(rec.status(), undefined);
-	assert.equal(rec.editor(), "draft Transcript done");
+	assert.equal(rec.editor(), "draft");
 	const input = rec.input() as { action: string; text: string; images?: ImageAttachment[] };
 	assert.equal(input.action, "transform");
 	assert.match(input.text, /\n\[00:00 microphone\] Transcript done\n/);
@@ -1101,11 +1101,9 @@ for (const missing of ["transcript and overview grids", "overview grids", "trans
 		assert.equal(rec.status(), undefined);
 		assert.deepEqual(rec.notifications.slice(1), [
 			[`Attaching recording immediately. Missing: ${missing}.`, "info"],
-			[missing === "overview grids"
-				? 'Attached "Demo" — transcript pasted into chat (not sent).'
-				: 'Attached "Demo" — press Enter to send or /rec clear to detach.', "info"],
+			['Attached "Demo" — press Enter to send or /rec clear to detach.', "info"],
 		]);
-		assert.equal(rec.editor(), missing === "overview grids" ? "draft Already transcribed" : "draft");
+		assert.equal(rec.editor(), "draft");
 		const input = rec.input() as { action: string; text: string; images?: ImageAttachment[] };
 		assert.equal(input.action, "transform");
 		assert.deepEqual(input.images, [
@@ -1199,11 +1197,11 @@ for (const end of ["clear", "session_shutdown"]) {
 }
 
 for (const exit of ["done", "failed", "ready"]) {
-	test(`after Stop the app step replaces the 12 s wait and ${exit} stages the recording without sending`, async (t) => {
+	test(`after Stop the app step replaces the 12 s wait and ${exit} stages the video without sending`, async (t) => {
 		t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
 		const rec = mountRec(t, { requestRecording: async () => ({ id: "1", approved: true }) });
 		writeRecording(rec.root, recordingId, { state: "recording" });
-		await rec.run("audio");
+		await rec.run("video");
 		writeStatus(rec.root, { state: "recording" });
 		await advance(t, 250);
 
@@ -1237,12 +1235,10 @@ for (const exit of ["done", "failed", "ready"]) {
 		}
 		const transcript = exit !== "failed";
 		assert.equal(rec.status(), undefined);
-		assert.equal(rec.editor(), transcript ? "draft Arregla el login" : "draft");
+		assert.equal(rec.editor(), "draft");
 		assert.deepEqual(rec.notifications.slice(1), [
 			...(exit === "ready" ? [["Attaching recording immediately. Missing: overview grids.", "info"]] : []),
-			transcript
-				? ['Attached "Demo" — transcript pasted into chat (not sent).', "info"]
-				: ['Attached "Demo" — press Enter to send or /rec clear to detach.', "info"],
+			['Attached "Demo" — press Enter to send or /rec clear to detach.', "info"],
 		]);
 		assert.deepEqual(rec.widgets.get("video-prompting"), [
 			`📎 Video Prompting staged: "Demo" (00:15 · video${transcript ? " · transcript" : ""}) [id: dddddddd…]`,
@@ -1250,7 +1246,8 @@ for (const exit of ["done", "failed", "ready"]) {
 		]);
 		const input = rec.input() as { action: string; text: string };
 		assert.equal(input.action, "transform");
-		assert.match(input.text, transcript ? /^draft Arregla el login\n\n<video-prompting-recording / : /^draft\n\n<video-prompting-recording /);
+		assert.match(input.text, /^draft\n\n<video-prompting-recording /);
+		if (transcript) assert.match(input.text, /\n\[00:00 microphone\] Arregla el login\n/);
 	});
 }
 
