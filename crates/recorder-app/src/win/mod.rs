@@ -11,6 +11,7 @@ mod layered;
 mod processing;
 mod screenshot_notice;
 mod setup;
+mod tooltip;
 mod tray;
 
 use std::cell::RefCell;
@@ -41,7 +42,7 @@ use windows::core::{Error, PCWSTR, Result, w};
 
 use recorder_interaction::{PreviewPoint, PreviewRect, Size, render_trail};
 
-use crate::camera::{CameraFrame, CameraHit, CameraLayerPool, render_camera_window_into};
+use crate::camera::{CameraFrame, CameraHit, CameraLayerPool, CameraOverlayState, render_camera_window_into};
 use crate::canvas::{BoardAction, CanvasKey, canvas_char, canvas_shortcut};
 use crate::canvas_controls::PanelGrid;
 use crate::config::{Action, Config};
@@ -59,13 +60,14 @@ use crate::session::{Frame, Outcome, Phase, ProcessingUpdate, RecordingSession, 
 use crate::sources::{AudioOnlyMode, ScreenRect, Source};
 use crate::toolbar::{ToolbarItem, ToolbarSnapshot, ToolbarState, render_toolbar};
 use crate::pixels::{compose_picker_window_into, update_picker_window};
-use annotation::{Canvas, HoverTip};
+use annotation::Canvas;
 use camera::{CameraCapture, CameraDevice, list_cameras};
 use control::{AppDecider, Answer, ControlPipe, RemoteJob, RemoteRequest, RemoteStart};
 use hooks::{InputHooks, RawInput};
 use layered::{Dib, Kind, Overlay};
 use processing::ProcessingOverlay;
 use screenshot_notice::ScreenshotNotice;
+use tooltip::{Tooltip, screen_anchor};
 use tray::Tray;
 
 const SHELL_CLASS: PCWSTR = w!("VideoPromptingShell");
@@ -148,7 +150,7 @@ struct InputHud {
 }
 
 struct Toolbar {
-    tip: Option<HoverTip>, // Destroy before the owning overlay.
+    tip: Tooltip, // Drop before its owning overlay.
     overlay: Overlay,
 }
 
@@ -343,16 +345,6 @@ fn track_mouse_leave(hwnd: HWND) {
     };
     // SAFETY: valid local TRACKMOUSEEVENT for our own overlay window.
     let _ = unsafe { TrackMouseEvent(&mut track) };
-}
-
-fn hover_tip(owner: HWND) -> Option<HoverTip> {
-    match HoverTip::new(owner) {
-        Ok(tip) => Some(tip),
-        Err(error) => {
-            log(&format!("cannot show overlay tooltips: {error}"));
-            None
-        }
-    }
 }
 
 fn desktop_sources() -> Vec<Source> {
@@ -555,8 +547,7 @@ impl App {
         for update in self.processing.try_iter() {
             self.processing_overlay.update(update, now);
         }
-        let live = self.session.live_caption();
-        self.processing_overlay.sync(self.hwnd, now, live.as_deref());
+        self.processing_overlay.sync(self.hwnd, now);
         for notice in self.session.take_notices() {
             self.warn(&notice);
         }
@@ -603,7 +594,7 @@ impl App {
             Ok(confirmed) => confirmed,
             Err(decision) => return decision,
         };
-        let plan = confirmed.into_start_plan(self.config.video());
+        let plan = confirmed.into_start_plan();
         let mut warnings = Vec::new();
         let decision = self.session.start_remote(plan, &mut |message| warnings.push(message));
         for message in warnings {
@@ -626,7 +617,13 @@ impl App {
                 &sources,
                 selected,
                 job.deadline,
-                |initial, checks| setup::ask(hwnd, &job.request.client, &sources, initial, checks, job.deadline),
+                |initial, checks| setup::ask(
+                    hwnd, &sources, initial, checks, job.deadline,
+                    setup::PreviewCamera {
+                        device: self.selected_camera.as_deref(),
+                        placement: &|bounds| self.camera_initial_state(bounds).rect(),
+                    },
+                ),
                 desktop_sources,
                 Instant::now,
                 &mut |line| log(&line),
@@ -970,6 +967,14 @@ impl App {
         self.session.update_camera(None);
     }
 
+    fn camera_initial_state(&self, bounds: ScreenRect) -> CameraOverlayState {
+        self.overlays.camera_initial_state(
+            bounds,
+            |x, y| self.work_area_for(x, y),
+            |x, y| self.monitor_bounds_for(x, y),
+        )
+    }
+
     fn open_camera(&mut self) {
         if self.camera.is_some() {
             return;
@@ -981,12 +986,7 @@ impl App {
                 return;
             }
         };
-        let bounds = self.mapping().bounds();
-        let cam_state = self.overlays.camera_initial_state(
-            bounds,
-            |x, y| self.work_area_for(x, y),
-            |x, y| self.monitor_bounds_for(x, y),
-        );
+        let cam_state = self.camera_initial_state(self.mapping().bounds());
         let rect = cam_state.rect();
         match Overlay::create(Kind::Camera, rect) {
             Ok(overlay) => {
@@ -1244,9 +1244,8 @@ impl App {
         let rect = toolbar_state.rect(area);
         match Overlay::create(Kind::Toolbar, rect) {
             Ok(overlay) => {
-                let tip = hover_tip(overlay.hwnd());
                 self.overlays.open_toolbar(toolbar_state, rect);
-                self.toolbar = Some(Toolbar { tip, overlay });
+                self.toolbar = Some(Toolbar { tip: Tooltip::default(), overlay });
             }
             Err(error) => {
                 self.warn(&format!("cannot show recording toolbar: {error}"));
@@ -1292,15 +1291,25 @@ impl App {
             audio_only: state.audio_only,
             hovered: tb_ws.hovered,
         };
-        if let Some(tip) = toolbar.tip.as_mut() {
-            let text = tb_ws.hovered.map(|item| item.tooltip(snapshot, &self.config));
-            tip.set(text.as_deref());
-        }
+        let target = tb_ws.hovered.and_then(|hovered| {
+            let (item, rect) = tb_ws.state.items().find(|(item, _)| *item == hovered)?;
+            Some((screen_anchor(tb_ws.rect, rect), item.tooltip(snapshot, &self.config)))
+        });
         let layer = render_toolbar(tb_ws.state.orientation(), snapshot);
         if let Err(error) = toolbar.overlay.present_layer(&layer) {
             log(&format!("toolbar draw failed: {error}"));
         }
         self.refresh_canvas_panel();
+        // Show after both control overlays so neither can cover the popup on first paint.
+        if let Some(toolbar) = &mut self.toolbar {
+            if let Some((anchor, text)) = target {
+                if let Err(error) = toolbar.tip.show(toolbar.overlay.hwnd(), anchor, &text) {
+                    log(&format!("cannot show toolbar tooltip: {error}"));
+                }
+            } else {
+                toolbar.tip.hide();
+            }
+        }
     }
 
     fn toolbar_input(&mut self, hwnd: HWND, msg: u32, _wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
@@ -1476,13 +1485,12 @@ impl App {
                 Ok(canvas)
             });
         match started {
-            Ok(mut canvas) => {
-                canvas.tip = hover_tip(canvas.overlay.hwnd());
+            Ok(canvas) => {
                 self.canvas = Some(canvas);
                 self.overlays.canvas_open = true;
                 self.place_toolbar();
                 if let Some(picker) = self.picker.as_ref() {
-                    raise_overlay(picker.overlay.hwnd());
+                    let _ = raise_overlay(picker.overlay.hwnd());
                 } else {
                     self.focus_canvas();
                 }
@@ -1508,10 +1516,16 @@ impl App {
     fn raise_canvas_controls(&self) {
         if self.picker.is_some() { return; }
         if let Some(toolbar) = self.toolbar.as_ref() {
-            raise_overlay(toolbar.overlay.hwnd());
+            let _ = raise_overlay(toolbar.overlay.hwnd());
         }
-        if let Some(panel) = self.canvas.as_ref().and_then(Canvas::panel_hwnd) {
-            raise_overlay(panel);
+        if let Some(canvas) = self.canvas.as_ref() {
+            if let Some(panel) = canvas.panel_hwnd() {
+                let _ = raise_overlay(panel);
+            }
+            canvas.raise_tip();
+        }
+        if let Some(toolbar) = self.toolbar.as_ref() {
+            toolbar.tip.raise();
         }
     }
 
@@ -1603,8 +1617,8 @@ impl App {
         if msg == WM_ACTIVATE {
             if wparam.0 & 0xFFFF != 0 {
                 self.raise_canvas_controls();
-            } else if let Some(tip) = self.canvas.as_mut().and_then(|canvas| canvas.tip.as_mut()) {
-                tip.set(None);
+            } else if let Some(canvas) = self.canvas.as_mut() {
+                canvas.hide_tip();
             }
             return false;
         }
@@ -1712,7 +1726,7 @@ impl App {
                 if self.canvas.is_some() {
                     self.tick_input_hud();
                     if let Some(canvas) = self.canvas.as_mut() {
-                        canvas.hide_panel(&self.config);
+                        canvas.hide_panel();
                     }
                 }
                 overlay.focus();
@@ -1797,9 +1811,9 @@ impl App {
     }
 }
 
-fn raise_overlay(hwnd: HWND) {
-    // SAFETY: live app-owned overlay; this adjusts only z-order, never activation.
-    let _ = unsafe { SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE) };
+fn raise_overlay(hwnd: HWND) -> Result<()> {
+    // SAFETY: live app-owned popup; this adjusts only z-order, never activation.
+    unsafe { SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE) }
 }
 
 impl Drop for App {

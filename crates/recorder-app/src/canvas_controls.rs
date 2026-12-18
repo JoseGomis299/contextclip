@@ -306,9 +306,12 @@ impl PanelView {
         self.focused.filter(|&item| matches!(item, PaletteItem::Channel(_)) && self.contains(item))
     }
 
-    pub fn tooltip(self, config: &Config) -> Option<String> {
+    pub(crate) fn tip_item(self) -> Option<PaletteItem> {
         self.hovered.filter(|&item| self.contains(item)).or_else(|| self.focus_tip_item())
-            .map(|item| item.tooltip(&self.brush, config))
+    }
+
+    pub fn tooltip(self, config: &Config) -> Option<String> {
+        self.tip_item().map(|item| item.tooltip(&self.brush, config))
     }
 
     fn enabled(self, item: PaletteItem) -> bool {

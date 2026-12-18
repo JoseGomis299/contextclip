@@ -14,20 +14,18 @@ import { requestPrune, requestRecording, type ControlReply, type RecordingMode }
 import {
 	buildStagedRecording,
 	editorPrefillFor,
+	stagedPreviewFor,
 	transformInputWithStaged,
-	widgetLinesFor,
 	type ImageAttachment,
 	type StagedRecording,
 } from "./staging.ts";
+import { clearAttachmentWidget, setAttachmentWidget } from "./widget.ts";
 
 const STATUS_KEY = "video-prompting";
-const WIDGET_KEY = "video-prompting";
-const LIVE_WIDGET_KEY = "video-prompting-live";
 const WHISPER_STATUS = "⏳ Waiting for Whisper transcript (/rec ready to skip)…";
 /** Safety timeout used only while the app status file does not describe the recording (older app). */
 const DEFAULT_TRANSCRIPT_WAIT_MS = 60_000;
 const STATUS_POLL_MS = 250;
-const LIVE_TEXT_MAX_CHARS = 160;
 const STEP_MAX_CHARS = 120;
 
 export interface PluginDeps {
@@ -78,22 +76,10 @@ export function createVideoPromptingExtension(deps: PluginDeps = {}) {
 		let transcriptSkip: AbortController | undefined;
 		let requesting: AbortController | undefined;
 		let pruning: AbortController | undefined;
-		let liveText: string | undefined;
-
-		function showLiveText(ctx: ExtensionContext, text: string | undefined) {
-			if (text === liveText) return;
-			liveText = text;
-			ctx.ui.setWidget(
-				LIVE_WIDGET_KEY,
-				text === undefined ? undefined : [`🎙 Live (provisional, not sent): ${text}`],
-				{ placement: "aboveEditor" },
-			);
-		}
 
 		/**
-		 * Follows `<root>/.status/current.json` while a /rec recording runs: shows the
-		 * provisional live text (never in the editor) and the app's processing step.
-		 * Only a recording that was not finalized before /rec started is followed.
+		 * Shows the app's processing step for a /rec recording that was not
+		 * finalized before /rec started.
 		 */
 		async function followRecordingStatus(
 			ctx: ExtensionContext,
@@ -108,7 +94,6 @@ export function createVideoPromptingExtension(deps: PluginDeps = {}) {
 				const id = status?.recordingId;
 				if (status && id && !baselineIds.has(id) && (followedId ? id === followedId : status.state === "recording")) {
 					followedId = id;
-					showLiveText(ctx, status.state === "recording" ? displayText(status.liveText, LIVE_TEXT_MAX_CHARS) : undefined);
 					const text = status.state === "processing" ? processingStatus(status.step, false) : undefined;
 					if (text && text !== shownStatus) {
 						shownStatus = text;
@@ -119,20 +104,40 @@ export function createVideoPromptingExtension(deps: PluginDeps = {}) {
 			}
 		}
 
-		function clearUi(ctx: ExtensionContext) {
+		function detachRecording(ctx: ExtensionContext) {
+			cancelWatch();
+			staged = undefined;
 			if (!ctx.hasUI) return;
 			ctx.ui.setStatus(STATUS_KEY, undefined);
-			ctx.ui.setWidget(WIDGET_KEY, undefined);
+			clearAttachmentWidget(ctx);
+			ctx.ui.notify("Detached staged Video Prompting recording.", "info");
+		}
+
+		async function showRecording(ctx: ExtensionContext) {
+			if (!ctx.hasUI) return;
+			if (!staged) {
+				ctx.ui.notify("No staged Video Prompting recording.", "info");
+				return;
+			}
+			try {
+				await ctx.ui.editor("Attached Video Prompting recording (preview only; edits are discarded)", stagedPreviewFor(staged));
+			} catch {
+				ctx.ui.notify("Could not open the staged Video Prompting recording preview.", "warning");
+			}
 		}
 
 		function stageRecording(ctx: ExtensionContext, rec: LoadedRecording) {
-			staged = buildStagedRecording(rec);
+			const current = buildStagedRecording(rec);
+			staged = current;
 			if (!ctx.hasUI) return;
 			ctx.ui.setStatus(STATUS_KEY, undefined);
-			ctx.ui.setWidget(WIDGET_KEY, widgetLinesFor(staged), { placement: "aboveEditor" });
+			setAttachmentWidget(ctx, current, {
+				detach: () => { if (staged === current) detachRecording(ctx); },
+				view: () => { if (staged === current) void showRecording(ctx); },
+			});
 
 			// Paste microphone dictation into the editor WITHOUT submitting (Codex-style).
-			const prefill = editorPrefillFor(staged);
+			const prefill = editorPrefillFor(current);
 			if (prefill) {
 				const existing = ctx.ui.getEditorText?.() ?? "";
 				const separator = existing.length > 0 && !/\s$/.test(existing) ? " " : "";
@@ -146,20 +151,13 @@ export function createVideoPromptingExtension(deps: PluginDeps = {}) {
 			);
 		}
 
-		function cancelWatch(ctx?: ExtensionContext) {
+		function cancelWatch() {
 			// The desktop still owns its dialog. Ignore late replies, but keep the request guard until it settles.
 			requesting?.abort();
 			activeWatch?.abort();
 			activeWatch = undefined;
 			transcriptSkip?.abort();
 			transcriptSkip = undefined;
-			if (ctx?.hasUI) {
-				ctx.ui.setStatus(STATUS_KEY, undefined);
-				showLiveText(ctx, undefined);
-			} else {
-				// Session ended: the old context is stale, so only forget the widget state.
-				liveText = undefined;
-			}
 		}
 
 		async function pruneFlow(ctx: ExtensionContext) {
@@ -214,10 +212,12 @@ export function createVideoPromptingExtension(deps: PluginDeps = {}) {
 				return;
 			}
 			if (sub === "clear" || sub === "cancel") {
-				cancelWatch(ctx);
-				staged = undefined;
-				clearUi(ctx);
-				ctx.ui.notify("Detached staged Video Prompting recording.", "info");
+				detachRecording(ctx);
+				return;
+			}
+			if (sub === "show") {
+				if (rest.length) ctx.ui.notify("Usage: /rec show (no arguments)", "warning");
+				else await showRecording(ctx);
 				return;
 			}
 
@@ -258,7 +258,7 @@ export function createVideoPromptingExtension(deps: PluginDeps = {}) {
 
 			const chosen = sub ? parseModeArg(sub) : { mode: "setup" as const, description: "Recording for chat" };
 			if (!chosen) {
-				ctx.ui.notify("Usage: /rec [video|audio|mic|audio+sys|system|attach [id]|clear|ready|prune]", "warning");
+				ctx.ui.notify("Usage: /rec [video|audio|mic|audio+sys|system|attach [id]|show|clear|ready|prune]", "warning");
 				return;
 			}
 
@@ -302,7 +302,6 @@ export function createVideoPromptingExtension(deps: PluginDeps = {}) {
 					const finished = await waitNew(root, baselineIds, { signal: watchController.signal });
 					follow.abort();
 					if (!finished || watchController.signal.aborted) return;
-					showLiveText(ctx, undefined);
 
 					let finalRec = finished;
 					const current = readAppStatus(root);
@@ -339,7 +338,7 @@ export function createVideoPromptingExtension(deps: PluginDeps = {}) {
 		}
 
 		pi.registerCommand("rec", {
-			description: "Open Video Prompting recording setup, or use /rec with a direct mode, attach, ready, clear, or prune (with desktop confirmation).",
+			description: "Open Video Prompting recording setup, or use /rec with a direct mode, attach, show (preview), ready, clear, or prune (with desktop confirmation).",
 			handler: async (args, ctx) => {
 				await startFlow(ctx, args);
 			},
@@ -352,6 +351,20 @@ export function createVideoPromptingExtension(deps: PluginDeps = {}) {
 			},
 		});
 
+		pi.registerShortcut("alt+x", {
+			description: "Detach the staged Video Prompting recording",
+			handler: async (ctx) => {
+				if (staged && ctx.hasUI) detachRecording(ctx);
+			},
+		});
+
+		pi.registerShortcut("alt+w", {
+			description: "View the staged Video Prompting recording",
+			handler: async (ctx) => {
+				if (staged) await showRecording(ctx);
+			},
+		});
+
 		pi.on("input", (event, ctx) => {
 			if (!staged) return { action: "continue" as const };
 			// Let slash commands (like `/rec clear`) run untouched without consuming the staged recording.
@@ -361,7 +374,7 @@ export function createVideoPromptingExtension(deps: PluginDeps = {}) {
 			const current = staged;
 			staged = undefined;
 			if (ctx.hasUI) {
-				ctx.ui.setWidget(WIDGET_KEY, undefined);
+				clearAttachmentWidget(ctx);
 			}
 			const transformed = transformInputWithStaged(
 				event.text,

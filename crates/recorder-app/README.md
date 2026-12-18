@@ -88,42 +88,27 @@ decider); the pipe and dialogs in `src/win/control.rs`.
   dialog. Three top tabs (**Screens**, **Applications**, **Audio**) switch the
   main grid between live-preview display cards, live-preview application window
   cards (with app icons, titles, and process names), and audio-only mode cards.
-  All recording options live in the bottom dock: video quality (**Original**,
-  **1080p**, **720p**), microphone, system audio (Screens) or application audio
-  (Applications), camera overlay, **Live captions (Whisper)**, and **Save
-  transcript**. On first run (no saved choice) every option is checked except
-  **Camera overlay**. Later openings restore the saved choice for the matching
-  source, and **Start Recording** saves the new one; Cancel, Esc, the close
-  button, and timeout do not start a recording or save settings. Switching tabs
-  preserves each option's own check. For audio only, choose **Microphone**,
-  **Microphone + System**, or **System Audio**; video quality and camera are
-  hidden on that tab. Only **Start Recording** (or double-clicking a card)
-  begins capture. The choices apply to this recording, not `config.toml`.
-  Visible display and window cards stream local GPU-downscaled live previews
-  when Windows permits it (off-screen cards are culled and stopped while
-  scrolled away). Previews are never saved or shared; minimized and unavailable
-  windows show their app icon and status badge.
-  **Original** uses `[video]` unchanged; **1080p** and **720p** cap the resolution
-  for this recording only, without upscaling or overriding the configured
-  bitrate.
-  **Live transcription (local Whisper)** is checked by default for every
-  choice. It follows one source that is already being recorded (the
-  microphone when it opened, otherwise the recorded loopback), opens no extra
-  device, and shows provisional text in the non-activating status overlay,
-  which is excluded from captures. The preview transcribes ~4 s windows with
-  the configured `whisper-cli` and skips windows when it falls behind; it
-  never blocks capture. The complete transcript is still produced after Stop.
-  If Whisper is missing or fails, a single tray notice says so and recording
-  continues. If the video encoder starts falling behind, the preview stops
-  itself so the recording keeps up. A caption with no new speech for about
-  9 s is cleared. While a previous recording is still being processed, its
-  status is shown next to the caption. The setup title names the client that
-  opened it. If the encoder had to drop audio from `video.mp4`, a notice at
-  Stop says how many seconds are missing (the WAV files keep them).
-  **Save transcript after recording (local Whisper)** is checked by default
-  for every choice. Unchecked, Stop still finalizes the recording and keeps
-  its audio, runs no final Whisper pass, writes no `transcript.json`, and
-  reports `transcript_off`; live captions are never saved either way.
+  The bottom row has icon toggles for **Microphone**, **System audio** (Screens)
+  or **Application audio** (Applications), **Camera**, and **Save transcript**.
+  Hover or Tab to an icon to see its name and current state; press Space to toggle it.
+  Everything is on by default except **Camera**; **Start Recording** remembers
+  the choice. Switching tabs preserves their in-dialog settings. On the Audio tab,
+  choose **Microphone**, **Microphone + System**, or **System Audio**; only the
+  transcript toggle applies. Cancel, Esc, the close button, and timeout do not
+  start capture or save the choice. **Start Recording** or double-clicking a
+  source starts capture using the configured `[video]` settings, with no extra cap.
+  Visible display and window cards show local previews when Windows permits it;
+  previews are never saved or shared. With **Camera** on, the selected video
+  preview shows the PiP at its recording position, or a placeholder while the
+  camera starts, ends or is unavailable. Setup opens the camera only while that
+  PiP lands on the selected source and stops it on exit without blocking. The
+  recording camera waits up to 10 s for setup to release that same device, then
+  gets its full 5 s to start; a longer release reports the camera as still in
+  use. **Save transcript** runs local Whisper
+  after Stop. When off, recording and audio are still saved, no
+  `transcript.json` is written, and processing reports `transcript_off`.
+  If the MP4 encoder drops audio, the Stop notice reports the missing duration;
+  the separate WAV files keep that audio.
 - **`request_recording` with `"mode": "selected"` (also the default)** shows
   the start-recording confirmation with the client, the currently selected
   source and the client's description. On
@@ -212,6 +197,6 @@ cargo test --manifest-path crates/recorder-app/Cargo.toml --test control_pipe --
 cargo test --manifest-path crates/recorder-app/Cargo.toml --test control_dialog -- --ignored
 # Shows native Capture setup for ~2 s using a synthetic source and no capture:
 cargo test -p recorder-app --lib win::setup::tests::capture_setup_dialog_times_out_without_capture -- --ignored --exact
-# Drives the picker with synthetic targets and checks the live-transcription default:
+# Drives the picker with synthetic targets and checks the capture-option defaults:
 cargo test -p recorder-app --lib win::setup::tests::native_setup_preview_is_checked_for_video_and_each_audio_only_choice -- --ignored --exact
 ```

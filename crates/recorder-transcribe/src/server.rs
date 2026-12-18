@@ -62,7 +62,6 @@ impl WhisperServer {
     pub(crate) fn spawn(
         config: &WhisperConfig,
         threads: usize,
-        below_normal: bool,
         cancel: Option<&AtomicBool>,
     ) -> Result<Option<Self>, String> {
         if is_cancelled(cancel) {
@@ -117,12 +116,8 @@ impl WhisperServer {
             {
                 use std::os::windows::process::CommandExt;
                 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
-                let priority = if below_normal { BELOW_NORMAL_PRIORITY_CLASS } else { 0 };
-                command.creation_flags(CREATE_NO_WINDOW | priority);
+                command.creation_flags(CREATE_NO_WINDOW);
             }
-            #[cfg(not(windows))]
-            let _ = below_normal;
 
             let child = command
                 .spawn()

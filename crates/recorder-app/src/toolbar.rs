@@ -450,7 +450,7 @@ pub fn render_toolbar(orientation: Orientation, state: ToolbarSnapshot) -> RgbaL
     blend_over(&base, &render_marks(&marks, size))
 }
 
-fn paint_rounded_box(
+pub(crate) fn paint_rounded_box(
     pixels: &mut [u8], stride_px: u32, rect: PixelRect, radius: u32, fill: [u8; 4], border: Option<[u8; 4]>,
 ) {
     for ly in 0..rect.height {

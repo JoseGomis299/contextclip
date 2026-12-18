@@ -26,6 +26,7 @@ pub mod sources;
 pub mod status;
 mod theme;
 pub mod toolbar;
+pub mod tooltip;
 pub mod transcription;
 #[cfg(windows)]
 pub mod win;

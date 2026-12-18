@@ -15,8 +15,6 @@ use crate::{
     TranscriptionStep, Unavailable, WhisperConfig, normalize_wav,
 };
 
-const PREVIEW_ONLY_THREADS: usize = 2;
-
 /// Which whisper.cpp executable served (or will serve) a request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EngineBackend {
@@ -64,17 +62,16 @@ struct NoticeState {
 }
 
 /// Keeps a private local `whisper-server` alive across multiple transcription
-/// requests (live preview windows and/or the post-Stop final pass), falling
+/// requests, falling
 /// back automatically to `whisper-cli` if the server is missing, fails to
 /// start, crashes, times out, or returns an error.
 ///
 /// Thread-safe (`Send + Sync`): callers may share an `Arc<WhisperEngine>`
-/// between [`crate::LiveWhisper`] and the final transcription pass. Dropping
+/// across requests. Dropping
 /// the last handle kills and reaps any running `whisper-server` process.
 pub struct WhisperEngine {
     config: WhisperConfig,
     server_threads: usize,
-    below_normal: bool,
     /// Guards the persistent server process and serializes inference requests.
     state: Mutex<Option<WhisperServer>>,
     /// Mirrors whether `state` currently holds a live `WhisperServer`.
@@ -87,23 +84,11 @@ pub struct WhisperEngine {
 }
 
 impl WhisperEngine {
-    /// Creates an engine using `config` and final-pass thread sizing so a
-    /// single persistent server can serve both live preview and final passes.
+    /// Creates an engine using final-pass thread sizing.
     pub fn new(config: WhisperConfig) -> Self {
-        Self::with_server_options(config, final_threads(), false)
-    }
-
-    /// Creates a preview-only engine (2 threads, below-normal Windows priority)
-    /// used internally by standalone [`crate::LiveWhisper::start`].
-    pub(crate) fn for_preview(config: WhisperConfig) -> Self {
-        Self::with_server_options(config, PREVIEW_ONLY_THREADS, true)
-    }
-
-    fn with_server_options(config: WhisperConfig, server_threads: usize, below_normal: bool) -> Self {
         Self {
             config,
-            server_threads,
-            below_normal,
+            server_threads: final_threads(),
             state: Mutex::new(None),
             server_running: AtomicBool::new(false),
             server_disabled: AtomicBool::new(false),
@@ -346,7 +331,7 @@ impl WhisperEngine {
             self.disable_server(server_slot, EngineNotice::ServerNotFound { path: server_path });
             return false;
         }
-        match WhisperServer::spawn(&self.config, self.server_threads, self.below_normal, cancel) {
+        match WhisperServer::spawn(&self.config, self.server_threads, cancel) {
             Ok(Some(server)) => {
                 *server_slot = Some(server);
                 self.server_running.store(true, Ordering::Release);

@@ -9,7 +9,8 @@ use windows::Win32::Graphics::Gdi::{
     CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, HBITMAP, HDC, HGDIOBJ, SelectObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, SW_SHOW, SW_SHOWNOACTIVATE, SetForegroundWindow, SetWindowDisplayAffinity,
+    CreateWindowExW, DestroyWindow, IsWindowVisible, SW_SHOW, SW_SHOWNOACTIVATE, SetForegroundWindow,
+    SetWindowDisplayAffinity,
     ShowWindow, ULW_ALPHA, ULW_EX_NORESIZE, UPDATE_LAYERED_WINDOW_FLAGS, UPDATELAYEREDWINDOWINFO,
     UpdateLayeredWindow, UpdateLayeredWindowIndirect,
     WDA_EXCLUDEFROMCAPTURE, WINDOW_EX_STYLE, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
@@ -36,6 +37,8 @@ pub enum Kind {
     ScreenshotNotice,
     /// Interactive floating camera PiP / fullscreen window (supports drag, resize, double-click, Esc).
     Camera,
+    /// A click-through popup owned by the window hosting its anchor.
+    Tooltip(HWND),
 }
 
 /// An overlay window, destroyed on drop.
@@ -56,21 +59,22 @@ impl Overlay {
         let origin = POINT { x: bounds.x, y: bounds.y };
         let mut style: WINDOW_EX_STYLE = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
         match kind {
-            Kind::ClickThrough => style |= WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
+            Kind::ClickThrough | Kind::Tooltip(_) => style |= WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
             Kind::Toolbar | Kind::ScreenshotNotice => style |= WS_EX_NOACTIVATE,
             Kind::Interactive | Kind::Camera => {}
         }
         let (width, height) = (size.width() as i32, size.height() as i32);
-        let class = match kind {
-            Kind::Toolbar => TOOLBAR_CLASS,
-            Kind::Camera => CAMERA_CLASS,
-            Kind::ScreenshotNotice => CLASS,
-            Kind::ClickThrough | Kind::Interactive => OVERLAY_CLASS,
+        let (class, owner) = match kind {
+            Kind::Toolbar => (TOOLBAR_CLASS, None),
+            Kind::Camera => (CAMERA_CLASS, None),
+            Kind::ScreenshotNotice => (CLASS, None),
+            Kind::ClickThrough | Kind::Interactive => (OVERLAY_CLASS, None),
+            Kind::Tooltip(owner) => (w!("STATIC"), Some(owner)),
         };
-        // SAFETY: the class was registered by `run` before any overlay exists;
-        // all pointers passed are static strings or null.
+        // SAFETY: app classes are registered in `run`; STATIC is built in.
+        // An optional owner is a live top-level window on this thread.
         let hwnd = unsafe {
-            CreateWindowExW(style, class, w!("Video Prompting overlay"), WS_POPUP, origin.x, origin.y, width, height, None, None, Some(instance()), None)?
+            CreateWindowExW(style, class, w!("Video Prompting overlay"), WS_POPUP, origin.x, origin.y, width, height, owner, None, Some(instance()), None)?
         };
         let overlay = Self { hwnd, size, origin, surface: None };
         // SAFETY: `hwnd` is a live window owned by this thread.
@@ -140,7 +144,10 @@ impl Overlay {
             } else {
                 UpdateLayeredWindow(self.hwnd, None, Some(&self.origin), Some(&size), Some(dib.dc),
                     Some(&origin), COLORREF(0), Some(&blend), ULW_ALPHA)?;
-                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                // Repaints and geometry updates must not reshuffle the topmost group.
+                if !IsWindowVisible(self.hwnd).as_bool() {
+                    let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                }
             }
         }
         Ok(())

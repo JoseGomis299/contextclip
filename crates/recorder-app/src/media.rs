@@ -19,14 +19,13 @@ use recorder_audio::{
 };
 use recorder_capture::{AudioFormat, CaptureTarget, FrameSize, Recorder, RecorderError, RecordingOptions, TrackId};
 use recorder_interaction::{ComposedFrame, RgbaLayer, Size};
-use recorder_library::{AudioSource, Finalization};
+use recorder_library::{AudioSource, Finalization, RecordingPackage};
 use windows::Graphics::Imaging::{BitmapAlphaMode, BitmapEncoder, BitmapPixelFormat};
 use windows::Storage::Streams::{DataReader, InMemoryRandomAccessStream};
 
 use crate::audio_mix::{StereoConverter, TRACK_FORMAT, aligned_clock};
-use crate::session::{Frame, Media, MediaSession, StartRequest, Started, StartedPackage, video_loopback_wav};
+use crate::session::{Frame, Media, MediaSession, StartRequest, Started, video_loopback_wav};
 use crate::sources::{SourceKind, library_source, plan_after_audio_error};
-use crate::transcription::LiveAudioTap;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -49,7 +48,7 @@ impl Media for WindowsMedia {
     fn start(
         &mut self,
         request: StartRequest<'_>,
-        create: &mut dyn FnMut(&[AudioSource]) -> Result<StartedPackage, String>,
+        create: &mut dyn FnMut(&[AudioSource]) -> Result<RecordingPackage, String>,
     ) -> Result<Started<LiveSession>, String> {
         let source = request.source;
         let audio_only = source.is_audio_only();
@@ -91,8 +90,7 @@ impl Media for WindowsMedia {
             return Err("no requested audio source could be opened for audio-only recording".into());
         }
         let recorded: Vec<AudioSource> = plan.iter().map(|s| library_source(s.audio_source())).collect();
-        let StartedPackage { package, live_tap } = create(&recorded)?;
-        sink.set_live_tap(live_tap);
+        let package = create(&recorded)?;
 
         if let Some(target) = target {
             let mut options = RecordingOptions::new(package.video());
@@ -328,8 +326,6 @@ struct SinkState {
     mux_overrun_reported: bool,
     /// Total audio the overloaded encoder rejected from video.mp4.
     mux_dropped: Duration,
-    /// Non-blocking live-caption audio tap; packets are offered, never awaited.
-    live_tap: Option<LiveAudioTap>,
 }
 
 /// Receives audio on the capture threads: microphone and loopback to
@@ -343,10 +339,6 @@ struct AudioSink {
 impl AudioSink {
     fn notice(&self, message: String) {
         lock(&self.notices).push(message);
-    }
-
-    fn set_live_tap(&self, live_tap: Option<LiveAudioTap>) {
-        lock(&self.state).live_tap = live_tap;
     }
 
     fn attach_video(
@@ -374,7 +366,6 @@ impl AudioSink {
         let mut state = lock(&self.state);
         state.active = false;
         state.recorder = None;
-        state.live_tap = None;
         (state.narration.take(), state.loopback.take())
     }
 
@@ -390,11 +381,6 @@ impl AudioSink {
         let state = &mut *guard;
         if !state.active {
             return;
-        }
-        if let Some(tap) = &state.live_tap
-            && tap.source() == library_source(chunk.source)
-        {
-            tap.push(chunk.sample_rate, chunk.channels, chunk.media_time, &chunk.samples);
         }
         if chunk.source == AudioKind::Microphone {
             if let Err(error) = write_wav_slot(&mut state.narration, &state.narration_path, &mut state.narration_failed, chunk) {
@@ -422,13 +408,6 @@ impl AudioSink {
                 Err(RecorderError::AudioQueueFull) => {
                     let frames = chunk.frames() as f64;
                     state.mux_dropped += Duration::from_secs_f64(frames / f64::from(chunk.sample_rate.max(1)));
-                    // The preview competes for CPU; give it up so the recording keeps up.
-                    if let Some(tap) = state.live_tap.take()
-                        && tap.cancel()
-                    {
-                        self.notice("Live transcription stopped so the recording can keep up; \
-                            the full transcript is still made after Stop.".into());
-                    }
                     if !std::mem::replace(&mut state.mux_overrun_reported, true) {
                         let wav = if state.narration_failed || state.loopback_failed {
                             "a separate WAV file also failed to save (see the earlier notice)"

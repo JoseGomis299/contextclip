@@ -27,7 +27,7 @@ pub(super) struct ProcessingOverlay {
     pending: Vec<ProcessingUpdate>,
     result: Option<(Instant, &'static str)>,
     window: Option<StatusWindow>,
-    shown: Option<String>,
+    shown: Option<&'static str>,
 }
 
 impl ProcessingOverlay {
@@ -42,27 +42,21 @@ impl ProcessingOverlay {
         }
     }
 
-    /// The live caption and any processing step or outcome, side by side, so
-    /// a new recording's caption never hides the previous one's status.
-    fn label(&self, live: Option<&str>) -> Option<String> {
-        let status = self.pending.last().map(|item| active_label(&item.stage))
-            .or_else(|| self.result.map(|(_, message)| message));
-        match (live, status) {
-            (Some(live), Some(status)) => Some(format!("{live}   ·   {status}")),
-            (live, status) => live.or(status).map(str::to_owned),
-        }
+    fn label(&self) -> Option<&'static str> {
+        self.pending.last().map(|item| active_label(&item.stage))
+            .or_else(|| self.result.map(|(_, message)| message))
     }
 
-    pub(super) fn sync(&mut self, owner: HWND, now: Instant, live: Option<&str>) {
+    pub(super) fn sync(&mut self, owner: HWND, now: Instant) {
         if self.result.is_some_and(|(expiry, _)| now >= expiry) {
             self.result = None;
         }
-        let next = self.label(live);
+        let next = self.label();
         if next == self.shown {
             return;
         }
-        self.shown.clone_from(&next);
-        let Some(message) = next.as_deref() else {
+        self.shown = next;
+        let Some(message) = next else {
             self.window = None;
             return;
         };
@@ -206,12 +200,8 @@ mod tests {
         assert_eq!(overlay.pending[0].id, second);
         assert_eq!(active_label(&overlay.pending[0].stage), "Processing recording — transcribing with Whisper");
         assert_eq!(overlay.result, Some((now + RESULT_DISPLAY, "Recording saved — no transcript text found")));
-        assert_eq!(
-            overlay.label(Some("Live: hola")).as_deref(),
-            Some("Live: hola   ·   Processing recording — transcribing with Whisper"),
-        );
-        assert_eq!(overlay.label(None).as_deref(), Some("Processing recording — transcribing with Whisper"));
-        assert_eq!(ProcessingOverlay::default().label(Some("Live: hola")).as_deref(), Some("Live: hola"));
+        assert_eq!(overlay.label(), Some("Processing recording — transcribing with Whisper"));
+        assert_eq!(ProcessingOverlay::default().label(), None);
     }
 
     #[test]
@@ -223,7 +213,7 @@ mod tests {
         overlay.update(ProcessingUpdate { id, stage: ProcessingStage::TranscriptOff }, now);
         assert!(overlay.pending.is_empty());
         assert_eq!(overlay.result, Some((now + RESULT_DISPLAY, "Recording saved — transcript off")));
-        assert_eq!(overlay.label(None).as_deref(), Some("Recording saved — transcript off"));
+        assert_eq!(overlay.label(), Some("Recording saved — transcript off"));
     }
 
     #[test]

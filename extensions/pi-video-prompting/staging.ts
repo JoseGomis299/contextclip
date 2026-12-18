@@ -11,6 +11,7 @@ export interface StagedRecording {
 	recording: LoadedRecording;
 	dictationText: string;
 	images: ImageAttachment[];
+	screenshotPaths: string[];
 }
 
 const MAX_ATTACHED_SCREENSHOTS = 6;
@@ -40,6 +41,7 @@ export function extractSpokenText(recording: LoadedRecording): string {
 
 export function buildStagedRecording(recording: LoadedRecording): StagedRecording {
 	const images: ImageAttachment[] = [];
+	const screenshotPaths: string[] = [];
 	for (const shot of recording.screenshots.slice(0, MAX_ATTACHED_SCREENSHOTS)) {
 		try {
 			const bytes = fs.readFileSync(shot.imagePath);
@@ -48,6 +50,7 @@ export function buildStagedRecording(recording: LoadedRecording): StagedRecordin
 				data: bytes.toString("base64"),
 				mimeType: "image/png",
 			});
+			screenshotPaths.push(shot.imagePath);
 		} catch {
 			// Skip unreadable screenshot file.
 		}
@@ -56,6 +59,7 @@ export function buildStagedRecording(recording: LoadedRecording): StagedRecordin
 		recording,
 		dictationText: extractSpokenText(recording),
 		images,
+		screenshotPaths,
 	};
 }
 
@@ -84,21 +88,11 @@ export function widgetLinesFor(staged: StagedRecording): string[] {
 
 	return [
 		`📎 Video Prompting staged: "${rec.metadata.title}" (${parts.join(" · ")}) [id: ${rec.id.slice(0, 8)}…]`,
-		`   Edit your message and press Enter to send with attachments, or run /rec clear to detach.`,
+		"   Enter: send · /rec show: view · /rec clear: detach",
 	];
 }
 
-/**
- * Formats the structured `<video-prompting-recording>` attachment block and
- * combines the user's edited prompt text with any staged PNG screenshots when
- * the user presses Enter (`pi.on("input")` -> `action: "transform"`).
- */
-export function transformInputWithStaged(
-	userText: string,
-	existingImages: ImageAttachment[] | undefined,
-	staged: StagedRecording,
-): { text: string; images?: ImageAttachment[] } {
-	const rec = staged.recording;
+function attachmentText(rec: LoadedRecording): string {
 	const lines: string[] = [];
 	lines.push(
 		`<video-prompting-recording id="${rec.id}" media="${rec.media}" title="${rec.metadata.title.replace(/"/g, "'")}" duration="${formatClock(rec.metadata.duration_ms)}">`,
@@ -147,10 +141,28 @@ export function transformInputWithStaged(
 	}
 
 	lines.push("</video-prompting-recording>");
+	return lines.join("\n");
+}
 
+export function stagedPreviewFor(staged: StagedRecording): string {
+	return [
+		attachmentText(staged.recording),
+		"",
+		`Audio sources: ${staged.recording.metadata.audio?.join(", ") || "none"}`,
+		`Attached screenshots: ${staged.images.length}`,
+		...staged.screenshotPaths,
+	].join("\n").replace(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/g, " ");
+}
+
+/** Combines the user's prompt with the recording context and staged PNGs on Enter. */
+export function transformInputWithStaged(
+	userText: string,
+	existingImages: ImageAttachment[] | undefined,
+	staged: StagedRecording,
+): { text: string; images?: ImageAttachment[] } {
 	const trimmed = userText.trim();
 	const prefix = trimmed.length > 0 ? trimmed : "Review the attached Video Prompting recording.";
-	const combinedText = `${prefix}\n\n${lines.join("\n")}`;
+	const combinedText = `${prefix}\n\n${attachmentText(staged.recording)}`;
 	const mergedImages = [...(existingImages ?? []), ...staged.images];
 
 	return {

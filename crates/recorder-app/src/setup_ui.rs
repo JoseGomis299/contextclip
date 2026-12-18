@@ -7,8 +7,8 @@
 
 use std::time::Instant;
 
-use crate::remote_setup::{SetupAnswer, SetupChecks, SetupOptions, VideoQuality};
-use crate::sources::{AudioSettings, Source, SourceKind};
+use crate::remote_setup::{SetupAnswer, SetupChecks, SetupOptions};
+use crate::sources::{AudioSettings, ScreenRect, Source, SourceKind};
 
 /// Default logical window dimensions in 96-DPI DIPs.
 pub const DEFAULT_WIDTH: f32 = 940.0;
@@ -17,9 +17,7 @@ pub const DEFAULT_HEIGHT: f32 = 690.0;
 const OUTER_PAD: f32 = 24.0;
 const HEADER_H: f32 = 54.0;
 const TAB_BAR_H: f32 = 46.0;
-const FOOTER_OPTIONS_H: f32 = 96.0;
-const FOOTER_ACTION_H: f32 = 62.0;
-const FOOTER_H: f32 = FOOTER_OPTIONS_H + FOOTER_ACTION_H;
+const FOOTER_H: f32 = 68.0;
 const GRID_TOP_PAD: f32 = 18.0;
 const GRID_BOTTOM_PAD: f32 = 18.0;
 const SCROLLBAR_W: f32 = 8.0;
@@ -104,14 +102,36 @@ impl RectF {
     }
 }
 
-/// Bottom-dock toggle chips.
+/// Projects the on-screen PiP onto the fitted preview image. Keep the full
+/// destination rectangle so clipping against `image` does not rescale the crop.
+pub fn camera_preview_rect(source: ScreenRect, image: RectF, pip: ScreenRect) -> Option<RectF> {
+    if source.width == 0 || source.height == 0 || pip.width == 0 || pip.height == 0 {
+        return None;
+    }
+    let x_scale = image.width() / source.width as f32;
+    let y_scale = image.height() / source.height as f32;
+    let rect = RectF::xywh(
+        image.left + (i64::from(pip.x) - i64::from(source.x)) as f32 * x_scale,
+        image.top + (i64::from(pip.y) - i64::from(source.y)) as f32 * y_scale,
+        pip.width as f32 * x_scale,
+        pip.height as f32 * y_scale,
+    );
+    rect.intersects(image).then_some(rect)
+}
+
+/// Whether the source's preview draws the PiP at all, so setup needs the webcam.
+pub fn camera_preview_shown(source: ScreenRect, pip: ScreenRect) -> bool {
+    let image = RectF::xywh(0.0, 0.0, source.width as f32, source.height as f32);
+    camera_preview_rect(source, image, pip).is_some()
+}
+
+/// Bottom-dock toggle buttons.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum OptionControl {
     Microphone,
     ApplicationAudio,
     SystemAudio,
     Camera,
-    LiveTranscription,
     SaveTranscript,
 }
 
@@ -119,10 +139,9 @@ impl OptionControl {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Microphone => "Microphone",
-            Self::ApplicationAudio => "App audio",
+            Self::ApplicationAudio => "Application audio",
             Self::SystemAudio => "System audio",
-            Self::Camera => "Camera overlay",
-            Self::LiveTranscription => "Live captions (Whisper)",
+            Self::Camera => "Camera",
             Self::SaveTranscript => "Save transcript",
         }
     }
@@ -135,7 +154,6 @@ pub enum HitTarget {
     Card(usize),
     ScrollbarTrack,
     ScrollbarThumb,
-    Quality(VideoQuality),
     Option(OptionControl),
     Start,
     Cancel,
@@ -146,7 +164,6 @@ pub enum HitTarget {
 pub enum FocusTarget {
     Tab(SetupTab),
     Grid,
-    Quality(VideoQuality),
     Option(OptionControl),
     Start,
     Cancel,
@@ -161,9 +178,9 @@ pub struct CardLayout {
     pub meta_rect: RectF,
 }
 
-/// Placed option toggle chip.
+/// Placed option toggle button.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct OptionChipLayout {
+pub struct OptionButtonLayout {
     pub control: OptionControl,
     pub rect: RectF,
     pub checked: bool,
@@ -176,7 +193,7 @@ pub struct SetupLayout {
     pub height: f32,
     pub header_rect: RectF,
     pub tab_bar_rect: RectF,
-    pub tabs: [(SetupTab, RectF, usize); 3],
+    pub tabs: [(SetupTab, RectF); 3],
     pub viewport_rect: RectF,
     pub cards: Vec<CardLayout>,
     pub columns: usize,
@@ -185,12 +202,7 @@ pub struct SetupLayout {
     pub scrollbar_track: Option<RectF>,
     pub scrollbar_thumb: Option<RectF>,
     pub footer_rect: RectF,
-    pub options_band: RectF,
-    pub action_band: RectF,
-    pub quality_label_rect: Option<RectF>,
-    pub quality_group_rect: Option<RectF>,
-    pub quality_pills: Option<[(VideoQuality, RectF); 3]>,
-    pub option_chips: Vec<OptionChipLayout>,
+    pub option_buttons: Vec<OptionButtonLayout>,
     pub cancel_rect: RectF,
     pub start_rect: RectF,
 }
@@ -213,19 +225,12 @@ impl SetupLayout {
         if self.cancel_rect.contains(x, y) {
             return Some(HitTarget::Cancel);
         }
-        for &(tab, rect, _) in &self.tabs {
+        for &(tab, rect) in &self.tabs {
             if rect.contains(x, y) {
                 return Some(HitTarget::Tab(tab));
             }
         }
-        if let Some(pills) = &self.quality_pills {
-            for &(quality, rect) in pills {
-                if rect.contains(x, y) {
-                    return Some(HitTarget::Quality(quality));
-                }
-            }
-        }
-        for chip in &self.option_chips {
+        for chip in &self.option_buttons {
             if chip.rect.contains(x, y) {
                 return Some(HitTarget::Option(chip.control));
             }
@@ -263,7 +268,6 @@ pub struct SetupUiState {
     /// Remembered checks across all tabs. Switching to Audio never overwrites
     /// video-only checks (`microphone`, `application`, `system`, `camera`).
     pub checks: SetupChecks,
-    pub quality: VideoQuality,
 }
 
 impl SetupUiState {
@@ -291,7 +295,6 @@ impl SetupUiState {
             // Cancel is the safe initial focus so a stray Enter never starts capture.
             focus: FocusTarget::Cancel,
             checks,
-            quality: VideoQuality::Original,
         }
     }
 
@@ -332,13 +335,8 @@ impl SetupUiState {
             OptionControl::ApplicationAudio => self.checks.application = !self.checks.application,
             OptionControl::SystemAudio => self.checks.system = !self.checks.system,
             OptionControl::Camera => self.checks.camera = !self.checks.camera,
-            OptionControl::LiveTranscription => self.checks.live_transcription = !self.checks.live_transcription,
             OptionControl::SaveTranscript => self.checks.save_transcript = !self.checks.save_transcript,
         }
-    }
-
-    pub fn set_quality(&mut self, quality: VideoQuality) {
-        self.quality = quality;
     }
 
     pub fn scroll_by(&mut self, delta_y: f32, max_scroll: f32) {
@@ -406,26 +404,27 @@ impl SetupUiState {
             FocusTarget::Tab(SetupTab::Audio),
             FocusTarget::Grid,
         ];
-        let video = self.tab != SetupTab::Audio;
-        if video {
-            order.push(FocusTarget::Quality(VideoQuality::Original));
-            order.push(FocusTarget::Quality(VideoQuality::P1080));
-            order.push(FocusTarget::Quality(VideoQuality::P720));
-            order.push(FocusTarget::Option(OptionControl::Microphone));
-            if self.tab == SetupTab::Screens {
-                order.push(FocusTarget::Option(OptionControl::SystemAudio));
-            } else {
-                order.push(FocusTarget::Option(OptionControl::ApplicationAudio));
-            }
-            order.push(FocusTarget::Option(OptionControl::Camera));
-        }
-        order.push(FocusTarget::Option(OptionControl::LiveTranscription));
-        order.push(FocusTarget::Option(OptionControl::SaveTranscript));
+        order.extend(self.options().map(|(control, _)| FocusTarget::Option(control)));
         if self.selected_source(sources).is_some() {
             order.push(FocusTarget::Start);
         }
         order.push(FocusTarget::Cancel);
         order
+    }
+
+    fn options(&self) -> impl Iterator<Item = (OptionControl, bool)> {
+        let checks = self.checks;
+        let video = self.tab != SetupTab::Audio;
+        let audio = match self.tab {
+            SetupTab::Applications => (OptionControl::ApplicationAudio, checks.application),
+            _ => (OptionControl::SystemAudio, checks.system),
+        };
+        [
+            video.then_some((OptionControl::Microphone, checks.microphone)),
+            video.then_some(audio),
+            video.then_some((OptionControl::Camera, checks.camera)),
+            Some((OptionControl::SaveTranscript, checks.save_transcript)),
+        ].into_iter().flatten()
     }
 
     /// Produces the final `SetupAnswer` when the user clicks Start Recording.
@@ -438,12 +437,10 @@ impl SetupUiState {
                 system: matches!(source.kind, SourceKind::Monitor { .. }) && self.checks.system,
             },
             camera: self.checks.camera,
-            quality: self.quality,
         });
         Some(SetupAnswer {
             index,
             video,
-            live_transcription: self.checks.live_transcription,
             save_transcript: self.checks.save_transcript,
         })
     }
@@ -509,6 +506,7 @@ pub struct SetupSession<'a> {
     state: SetupUiState,
     layout: SetupLayout,
     scrollbar_drag: Option<f32>,
+    keyboard_tooltip: bool,
     last_visible: Vec<usize>,
     outcome: Option<SetupOutcome>,
 }
@@ -535,6 +533,7 @@ impl<'a> SetupSession<'a> {
             state,
             layout,
             scrollbar_drag: None,
+            keyboard_tooltip: false,
             last_visible,
             outcome: None,
         }
@@ -564,6 +563,32 @@ impl<'a> SetupSession<'a> {
         }
     }
 
+    /// Only a still-open video setup with Camera enabled needs a preview device.
+    pub fn camera_preview_source(&self) -> Option<(usize, &'a Source)> {
+        if self.outcome.is_some() || !self.state.checks.camera {
+            return None;
+        }
+        self.state.selected_source(self.sources).filter(|(_, source)| !source.is_audio_only())
+    }
+
+    /// Text and exact client-space bounds of the active option tooltip.
+    pub fn option_tooltip(&self) -> Option<(RectF, String)> {
+        let control = if self.keyboard_tooltip {
+            match self.state.focus {
+                FocusTarget::Option(control) => control,
+                _ => return None,
+            }
+        } else {
+            match self.state.hover {
+                Some(HitTarget::Option(control)) => control,
+                _ => return None,
+            }
+        };
+        let button = self.layout.option_buttons.iter().find(|button| button.control == control)?;
+        let state = if button.checked { "on" } else { "off" };
+        Some((button.rect, format!("{}: {state}", control.label())))
+    }
+
     pub fn confirm_now(&mut self, now: Instant) -> SetupEffects {
         let mut effects = SetupEffects::default();
         self.confirm(now, &mut effects);
@@ -588,6 +613,7 @@ impl<'a> SetupSession<'a> {
                 effects.redraw = true;
             }
             SetupEvent::MouseMove { x, y } => {
+                effects.redraw = std::mem::take(&mut self.keyboard_tooltip);
                 if let Some(grab_offset_y) = self.scrollbar_drag {
                     self.scroll_to_track_y(y, grab_offset_y, &mut effects);
                     return effects;
@@ -612,6 +638,7 @@ impl<'a> SetupSession<'a> {
                 }
             }
             SetupEvent::MouseDown { x, y } => {
+                self.keyboard_tooltip = false;
                 let hit = self.layout.hit_test(x, y);
                 match hit {
                     Some(HitTarget::ScrollbarThumb) => {
@@ -653,10 +680,6 @@ impl<'a> SetupSession<'a> {
                             self.state.select_card(idx, self.sources);
                             self.state.focus = FocusTarget::Grid;
                         }
-                        HitTarget::Quality(q) => {
-                            self.state.set_quality(q);
-                            self.state.focus = FocusTarget::Quality(q);
-                        }
                         HitTarget::Option(ctrl) => {
                             self.state.toggle_option(ctrl);
                             self.state.focus = FocusTarget::Option(ctrl);
@@ -682,6 +705,7 @@ impl<'a> SetupSession<'a> {
                 }
             }
             SetupEvent::KeyDown(key) => {
+                effects.redraw = !std::mem::replace(&mut self.keyboard_tooltip, true);
                 self.handle_key(key, now, &mut effects);
             }
         }
@@ -713,10 +737,6 @@ impl<'a> SetupSession<'a> {
             }
             SetupKey::Enter | SetupKey::Space => match self.state.focus {
                 FocusTarget::Tab(tab) => self.switch_tab(tab, false, effects),
-                FocusTarget::Quality(q) => {
-                    self.state.set_quality(q);
-                    effects.redraw = true;
-                }
                 FocusTarget::Option(ctrl) => {
                     self.state.toggle_option(ctrl);
                     self.reconcile_layout(effects);
@@ -790,17 +810,12 @@ fn compute_layout(sources: &[Source], state: &SetupUiState, width: f32, height: 
     let tab_bar_rect = RectF::xywh(0.0, HEADER_H, width, TAB_BAR_H);
 
     // 3 Discord-style tabs across the top bar (Screens, Applications, Audio).
-    let tab_counts = [
-        sources.iter().filter(|s| SetupTab::Screens.matches(s)).count(),
-        sources.iter().filter(|s| SetupTab::Applications.matches(s)).count(),
-        sources.iter().filter(|s| SetupTab::Audio.matches(s)).count(),
-    ];
-    let tab_widths = [132.0_f32, 162.0_f32, 122.0_f32];
+    let tab_widths = [106.0_f32, 136.0_f32, 96.0_f32];
     let mut tab_x = pad;
-    let mut tabs = [(SetupTab::Screens, RectF::default(), 0); 3];
+    let mut tabs = [(SetupTab::Screens, RectF::default()); 3];
     for (i, tab) in SetupTab::ALL.into_iter().enumerate() {
         let w = tab_widths[i];
-        tabs[i] = (tab, RectF::xywh(tab_x, HEADER_H + 4.0, w, TAB_BAR_H - 4.0), tab_counts[i]);
+        tabs[i] = (tab, RectF::xywh(tab_x, HEADER_H + 4.0, w, TAB_BAR_H - 4.0));
         tab_x += w + 12.0;
     }
 
@@ -808,13 +823,8 @@ fn compute_layout(sources: &[Source], state: &SetupUiState, width: f32, height: 
     // Keep the bottom options and action bar strictly inside `0..height`, even
     // on compact / 200%-DPI laptop displays where client height is ~400 DIPs.
     let footer_top = (height - FOOTER_H).max(viewport_top + 60.0);
-    let actual_footer_h = (height - footer_top).max(0.0);
-    let action_h = FOOTER_ACTION_H.min(actual_footer_h);
-    let options_h = (actual_footer_h - action_h).max(0.0);
     let viewport_rect = RectF::new(0.0, viewport_top, width, footer_top);
     let footer_rect = RectF::new(0.0, footer_top, width, height);
-    let options_band = RectF::xywh(0.0, footer_top, width, options_h);
-    let action_band = RectF::new(0.0, footer_top + options_h, width, height);
 
     let tab_indices: Vec<usize> = sources
         .iter()
@@ -883,62 +893,13 @@ fn compute_layout(sources: &[Source], state: &SetupUiState, width: f32, height: 
         (None, None)
     };
 
-    // Bottom options dock: Row 1 (video quality + audio/camera) & Row 2 (transcription).
-    let row1_y = options_band.top + 12.0;
-    let row2_y = options_band.top + 54.0;
-    let chip_h = 32.0;
-
-    let mut option_chips = Vec::with_capacity(6);
-    let (quality_label_rect, quality_group_rect, quality_pills) = if state.tab != SetupTab::Audio {
-        let q_label = RectF::xywh(pad, row1_y, if compact { 44.0 } else { 48.0 }, chip_h);
-        let pill_w = if compact { 52.0 } else { 58.0 };
-        let q_x = q_label.right + if compact { 4.0 } else { 6.0 };
-        let group = RectF::xywh(q_x, row1_y, pill_w * 3.0 + 4.0, chip_h);
-        let pills = [
-            (VideoQuality::Original, RectF::xywh(q_x + 2.0, row1_y + 2.0, pill_w, chip_h - 4.0)),
-            (VideoQuality::P1080, RectF::xywh(q_x + 2.0 + pill_w, row1_y + 2.0, pill_w, chip_h - 4.0)),
-            (VideoQuality::P720, RectF::xywh(q_x + 2.0 + pill_w * 2.0, row1_y + 2.0, pill_w, chip_h - 4.0)),
-        ];
-
-        let chip_gap = if compact { 6.0 } else { 8.0 };
-        let mut cx = group.right + if compact { 10.0 } else { 14.0 };
-        let video_chips: [(OptionControl, f32, bool); 3] = match state.tab {
-            SetupTab::Screens => [
-                (OptionControl::Microphone, if compact { 108.0 } else { 114.0 }, state.checks.microphone),
-                (OptionControl::SystemAudio, if compact { 116.0 } else { 124.0 }, state.checks.system),
-                (OptionControl::Camera, if compact { 126.0 } else { 134.0 }, state.checks.camera),
-            ],
-            SetupTab::Applications => [
-                (OptionControl::Microphone, if compact { 108.0 } else { 114.0 }, state.checks.microphone),
-                (OptionControl::ApplicationAudio, if compact { 106.0 } else { 112.0 }, state.checks.application),
-                (OptionControl::Camera, if compact { 126.0 } else { 134.0 }, state.checks.camera),
-            ],
-            SetupTab::Audio => unreachable!(),
-        };
-        for (control, w, checked) in video_chips {
-            option_chips.push(OptionChipLayout { control, rect: RectF::xywh(cx, row1_y, w, chip_h), checked });
-            cx += w + chip_gap;
-        }
-        (Some(q_label), Some(group), Some(pills))
-    } else {
-        (None, None, None)
-    };
-
-    let live_w = 196.0;
-    let save_w = 156.0;
-    option_chips.push(OptionChipLayout {
-        control: OptionControl::LiveTranscription,
-        rect: RectF::xywh(pad, row2_y, live_w, chip_h),
-        checked: state.checks.live_transcription,
-    });
-    option_chips.push(OptionChipLayout {
-        control: OptionControl::SaveTranscript,
-        rect: RectF::xywh(pad + live_w + 10.0, row2_y, save_w, chip_h),
-        checked: state.checks.save_transcript,
-    });
-
     let btn_h = 38.0;
-    let btn_y = action_band.top + (action_band.height() - btn_h) * 0.5;
+    let btn_y = footer_rect.top + (footer_rect.height() - btn_h) * 0.5;
+    let option_buttons = state.options().enumerate().map(|(slot, (control, checked))| OptionButtonLayout {
+        control,
+        checked,
+        rect: RectF::xywh(pad + (btn_h + 8.0) * slot as f32, btn_y, btn_h, btn_h),
+    }).collect();
     let start_w = 148.0;
     let cancel_w = 96.0;
     let start_rect = RectF::xywh(width - pad - start_w, btn_y, start_w, btn_h);
@@ -958,12 +919,7 @@ fn compute_layout(sources: &[Source], state: &SetupUiState, width: f32, height: 
         scrollbar_track,
         scrollbar_thumb,
         footer_rect,
-        options_band,
-        action_band,
-        quality_label_rect,
-        quality_group_rect,
-        quality_pills,
-        option_chips,
+        option_buttons,
         cancel_rect,
         start_rect,
     }
@@ -1047,7 +1003,7 @@ mod tests {
 
         let cam_rect = session
             .layout()
-            .option_chips
+            .option_buttons
             .iter()
             .find(|c| c.control == OptionControl::Camera)
             .unwrap()
@@ -1056,21 +1012,18 @@ mod tests {
 
         let sys_rect = session
             .layout()
-            .option_chips
+            .option_buttons
             .iter()
             .find(|c| c.control == OptionControl::SystemAudio)
             .unwrap()
             .rect;
         click(&mut session, sys_rect.left + 8.0, sys_rect.top + 8.0, now);
 
-        let (_, q_rect) = session.layout().quality_pills.unwrap()[1];
-        click(&mut session, q_rect.left + 8.0, q_rect.top + 8.0, now);
-
-        // Switch to Audio via key 3: visible_sources_changed, quality pills hidden, transcription preserved.
+        // Switch to Audio via key 3; only the transcript option remains visible.
         let fx = session.handle(SetupEvent::KeyDown(SetupKey::Digit3), now);
         assert!(fx.visible_sources_changed && fx.redraw);
         assert_eq!(session.layout().cards.len(), 3);
-        assert!(session.layout().quality_pills.is_none());
+        assert_eq!(session.layout().option_buttons.len(), 1);
 
         // Switch back to Screens via tab click, then confirm.
         let screens_rect = session.layout().tabs[0].1;
@@ -1080,12 +1033,10 @@ mod tests {
         let done = click(&mut session, start_rect.left + 8.0, start_rect.top + 8.0, now);
         let Some(SetupOutcome::Confirmed(answer)) = done.outcome else { panic!("expected confirm: {done:?}") };
         let video = answer.video.unwrap();
-        assert_eq!(video.quality, VideoQuality::P1080);
         assert!(video.camera);
         assert!(video.audio.microphone);
         assert!(!video.audio.system);
         assert!(!video.audio.application);
-        assert!(answer.live_transcription);
         assert!(answer.save_transcript);
     }
 
@@ -1163,10 +1114,10 @@ mod tests {
                 session.handle(SetupEvent::KeyDown(key), now);
                 session.handle(SetupEvent::Resize { width: w, height: h }, now);
                 let layout = session.layout();
-                for chip in &layout.option_chips {
+                for chip in &layout.option_buttons {
                     assert!(chip.rect.right <= w - 8.0, "chip {:?} overflowed width {w}", chip.control);
                     assert!(chip.rect.top >= layout.footer_rect.top);
-                    assert!(chip.rect.bottom <= layout.action_band.top + 1.0);
+                    assert!(chip.rect.bottom <= layout.footer_rect.bottom);
                 }
                 assert!(layout.cancel_rect.right < layout.start_rect.left);
                 assert!(layout.start_rect.right <= w);
@@ -1174,6 +1125,115 @@ mod tests {
                 assert!(layout.start_rect.bottom <= h, "Start clipped at height {h}");
             }
         }
+    }
+
+    #[test]
+    fn option_row_is_square_aligned_and_keyboard_focus_skips_removed_controls() {
+        let sources = sample_sources(2);
+        for (index, controls) in [
+            (0, &[OptionControl::Microphone, OptionControl::SystemAudio, OptionControl::Camera, OptionControl::SaveTranscript][..]),
+            (2, &[OptionControl::Microphone, OptionControl::ApplicationAudio, OptionControl::Camera, OptionControl::SaveTranscript][..]),
+            (4, &[OptionControl::SaveTranscript][..]),
+        ] {
+            let (mut session, now) = new_session(&sources, Some(index), SetupChecks::default());
+            for _ in 0..4 {
+                session.handle(SetupEvent::KeyDown(SetupKey::Tab { reverse: false }), now);
+            }
+            assert_eq!(session.state().focus, FocusTarget::Grid);
+            for (slot, &control) in controls.iter().enumerate() {
+                session.handle(SetupEvent::KeyDown(SetupKey::Tab { reverse: false }), now);
+                assert_eq!(session.state().focus, FocusTarget::Option(control));
+                let button = session.layout().option_buttons[slot];
+                let r = button.rect;
+                assert_eq!(button.control, control);
+                assert_eq!(r.width(), r.height());
+                assert_eq!(r.top, session.layout().start_rect.top);
+                if slot == 0 {
+                    assert_eq!(r.left, session.layout().cards[0].rect.left);
+                }
+                let (x, y) = (r.left + r.width() / 2.0, r.top + r.height() / 2.0);
+                assert_eq!(session.layout().hit_test(x, y), Some(HitTarget::Option(control)));
+                let label = match control {
+                    OptionControl::Microphone => "Microphone",
+                    OptionControl::ApplicationAudio => "Application audio",
+                    OptionControl::SystemAudio => "System audio",
+                    OptionControl::Camera => "Camera",
+                    OptionControl::SaveTranscript => "Save transcript",
+                };
+                let original = format!("{label}: {}", if button.checked { "on" } else { "off" });
+                let toggled = format!("{label}: {}", if button.checked { "off" } else { "on" });
+                assert_eq!(session.option_tooltip(), Some((r, original.clone())));
+                session.handle(SetupEvent::KeyDown(SetupKey::Space), now);
+                assert_eq!(session.layout().option_buttons[slot].checked, !button.checked);
+                assert_eq!(session.option_tooltip(), Some((r, toggled)));
+                session.handle(SetupEvent::MouseMove { x, y }, now);
+                click(&mut session, x, y, now);
+                assert_eq!(session.layout().option_buttons[slot].checked, button.checked);
+                assert_eq!(session.option_tooltip(), Some((r, original)));
+                session.handle(SetupEvent::MouseLeave, now);
+                assert_eq!(session.option_tooltip(), None);
+            }
+            assert_eq!(session.layout().option_buttons.len(), controls.len());
+            session.handle(SetupEvent::KeyDown(SetupKey::Tab { reverse: false }), now);
+            assert_eq!(session.state().focus, FocusTarget::Start);
+        }
+    }
+
+    #[test]
+    fn camera_preview_pip_maps_into_the_image_and_retains_partially_clipped_edges() {
+        let source = ScreenRect { x: -1600, y: 120, width: 1600, height: 900 };
+        let image = RectF::xywh(20.0, 40.0, 400.0, 225.0);
+        let saved = ScreenRect { x: -160, y: 780, width: 320, height: 180 };
+        assert_eq!(camera_preview_rect(source, image, saved), Some(RectF::xywh(380.0, 205.0, 80.0, 45.0)));
+        let outside = ScreenRect { x: 0, ..saved };
+        assert_eq!(camera_preview_rect(source, image, outside), None);
+
+        let default = crate::camera::CameraOverlayState::new(source).rect();
+        assert_eq!(camera_preview_rect(source, image, default), Some(RectF::xywh(334.0, 214.0, 80.0, 45.0)));
+    }
+
+    #[test]
+    fn camera_preview_is_shown_only_where_the_pip_lands_on_the_source() {
+        let pip = ScreenRect { x: 1576, y: 836, width: 320, height: 180 };
+        assert!(camera_preview_shown(ScreenRect { x: 0, y: 0, width: 1920, height: 1080 }, pip));
+        assert!(!camera_preview_shown(ScreenRect { x: 0, y: 0, width: 1280, height: 720 }, pip));
+        assert!(!camera_preview_shown(ScreenRect { x: 1896, y: 0, width: 800, height: 1080 }, pip));
+        assert!(!camera_preview_shown(ScreenRect { x: 0, y: 0, width: 0, height: 0 }, pip));
+    }
+
+    #[test]
+    fn camera_preview_target_tracks_the_selected_video_option_until_the_dialog_finishes() {
+        let sources = sample_sources(2);
+        for finish in [SetupKey::Escape, SetupKey::Enter] {
+            let (mut session, now) = new_session(&sources, Some(0), SetupChecks::default());
+            assert_eq!(session.camera_preview_source(), None);
+            let camera = session.layout().option_buttons[2].rect;
+            click(&mut session, camera.left + 8.0, camera.top + 8.0, now);
+            assert_eq!(session.camera_preview_source(), Some((0, &sources[0])));
+            click(&mut session, camera.left + 8.0, camera.top + 8.0, now);
+            assert_eq!(session.camera_preview_source(), None);
+            click(&mut session, camera.left + 8.0, camera.top + 8.0, now);
+            session.handle(SetupEvent::KeyDown(SetupKey::Digit2), now);
+            assert_eq!(session.camera_preview_source(), Some((2, &sources[2])));
+            session.handle(SetupEvent::KeyDown(SetupKey::Digit3), now);
+            assert_eq!(session.camera_preview_source(), None);
+            session.handle(SetupEvent::KeyDown(SetupKey::Digit1), now);
+            assert_eq!(session.camera_preview_source(), Some((0, &sources[0])));
+            if finish == SetupKey::Enter {
+                let start = session.layout().start_rect;
+                assert!(matches!(click(&mut session, start.left + 8.0, start.top + 8.0, now).outcome,
+                    Some(SetupOutcome::Confirmed(_))));
+            } else {
+                assert_eq!(session.handle(SetupEvent::KeyDown(finish), now).outcome, Some(SetupOutcome::Cancelled));
+            }
+            assert_eq!(session.camera_preview_source(), None);
+        }
+        let checks = SetupChecks { camera: true, ..SetupChecks::default() };
+        let (mut session, now) = new_session(&sources, Some(0), checks);
+        assert_eq!(session.camera_preview_source(), Some((0, &sources[0])));
+        assert_eq!(session.handle(SetupEvent::TimerTick, now + Duration::from_secs(60)).outcome,
+            Some(SetupOutcome::TimedOut));
+        assert_eq!(session.camera_preview_source(), None);
     }
 
     #[test]

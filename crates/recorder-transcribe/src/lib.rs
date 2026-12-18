@@ -11,7 +11,6 @@
 
 mod audio;
 mod engine;
-mod live;
 mod runner;
 mod server;
 mod whisper_json;
@@ -25,7 +24,6 @@ pub use recorder_library::{AudioSource, Transcript, TranscriptSegment};
 
 pub use audio::{WHISPER_SAMPLE_RATE, downmix_resample, normalize_wav};
 pub use engine::{EngineBackend, EngineNotice, EngineProfile, WhisperEngine};
-pub use live::{LiveUpdate, LiveWhisper};
 pub use runner::{TranscriptionStep, transcribe, transcribe_with_steps};
 pub use whisper_json::{parse_server_json, parse_whisper_json};
 

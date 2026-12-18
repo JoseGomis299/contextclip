@@ -106,6 +106,7 @@ impl Target {
 pub(super) struct Thumbnail {
     pub(super) width: u32,
     pub(super) height: u32,
+    pub(super) source_size: SizeInt32,
     pub(super) bgra: Vec<u8>,
 }
 
@@ -886,6 +887,7 @@ impl Stream {
         Ok(Poll::Image(Thumbnail {
             width: self.thumb_width as u32,
             height: self.thumb_height as u32,
+            source_size: self.size,
             bgra,
         }))
     }
@@ -988,7 +990,9 @@ mod tests {
 
         fn poll(&mut self, _stream: &mut FakeStream) -> Result<Poll> {
             self.enter(Sample);
-            Ok(Poll::Image(Thumbnail { width: 2, height: 2, bgra: vec![255; 16] }))
+            Ok(Poll::Image(Thumbnail {
+                width: 2, height: 2, source_size: SizeInt32 { Width: 2, Height: 2 }, bgra: vec![255; 16],
+            }))
         }
     }
 
