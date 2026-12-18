@@ -108,6 +108,7 @@ version = "0.1.0"
 dependencies = [
  "recorder-audio",
  "recorder-capture",
+ "recorder-frames",
  "recorder-interaction",
  "recorder-library",
  "recorder-session",
