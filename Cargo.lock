@@ -104,7 +104,7 @@ checksum = "69cdb34c158ceb288df11e18b4bd39de994f6657d83847bdffdbd7f346754b0f"
 
 [[package]]
 name = "recorder-app"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "recorder-audio",
  "recorder-capture",
@@ -122,7 +122,7 @@ dependencies = [
 
 [[package]]
 name = "recorder-audio"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "hound",
  "recorder-session",
@@ -132,7 +132,7 @@ dependencies = [
 
 [[package]]
 name = "recorder-capture"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "recorder-session",
  "windows",
@@ -141,18 +141,18 @@ dependencies = [
 
 [[package]]
 name = "recorder-frames"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "windows",
 ]
 
 [[package]]
 name = "recorder-interaction"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "recorder-library"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "getrandom",
  "serde",
@@ -161,7 +161,7 @@ dependencies = [
 
 [[package]]
 name = "recorder-mcp"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "recorder-frames",
  "recorder-library",
@@ -173,11 +173,11 @@ dependencies = [
 
 [[package]]
 name = "recorder-session"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "recorder-transcribe"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "hound",
  "recorder-library",
