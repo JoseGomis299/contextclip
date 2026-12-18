@@ -11,6 +11,10 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+const JPEG_SIGNATURE: &[u8] = b"\xFF\xD8\xFF";
+/// `index.json` in `keyframes/` and `overview/`.
+const INDEX: &str = "index.json";
+const INTERRUPTED: &str = "key frame extraction was interrupted (the app closed before it finished)";
 
 type Result<T> = std::result::Result<T, LibraryError>;
 
@@ -61,6 +65,7 @@ impl Library {
             encoder: None,
             frames_written: None,
             frames_dropped: None,
+            keyframes: None,
         };
         write_atomic(&package.metadata(), &to_json(&metadata)?)?;
         Ok(package)
@@ -69,6 +74,18 @@ impl Library {
     /// Marks a recording finalized, making it visible. Finalization times are
     /// strictly increasing so "latest" is unambiguous.
     pub fn finalize(&self, id: RecordingId, finalization: Finalization) -> Result<RecordingMetadata> {
+        self.finalize_with_keyframes(id, finalization, None)
+    }
+
+    /// [`Self::finalize`] that also records the planned key-frame extraction
+    /// (`pending` or `skipped`) in the same `metadata.json` write, so no
+    /// reader sees a finalized video recording without it.
+    pub fn finalize_with_keyframes(
+        &self,
+        id: RecordingId,
+        finalization: Finalization,
+        keyframes: Option<KeyframesStatus>,
+    ) -> Result<RecordingMetadata> {
         let mut metadata = self.metadata(id)?;
         if metadata.state == RecordingState::Finalized {
             return Err(LibraryError::AlreadyFinalized(id));
@@ -80,6 +97,7 @@ impl Library {
         metadata.encoder = Some(finalization.encoder);
         metadata.frames_written = Some(finalization.frames_written);
         metadata.frames_dropped = Some(finalization.frames_dropped);
+        metadata.keyframes = keyframes;
         write_atomic(&self.package(id).metadata(), &to_json(&metadata)?)?;
         Ok(metadata)
     }
@@ -275,6 +293,135 @@ impl Library {
             }
         }
         Ok(hits)
+    }
+
+
+    /// Writes key frames, overview grids and both index files, then marks
+    /// `metadata.json` `keyframes` ready. Frames and pages are numbered from 1
+    /// in the given order; file names derive from those numbers. Nothing is
+    /// written when any image is not a JPEG or a page names a missing frame.
+    pub fn write_keyframes(&self, id: RecordingId, new: &NewKeyframes) -> Result<KeyframesStatus> {
+        let mut metadata = self.finalized(id)?;
+        let invalid = |reason: String| Err(LibraryError::InvalidInput(reason));
+        for (index, frame) in new.frames.iter().enumerate() {
+            if !frame.jpeg.starts_with(JPEG_SIGNATURE) {
+                return invalid(format!("key frame {} is not a JPEG image", index + 1));
+            }
+        }
+        for (index, page) in new.pages.iter().enumerate() {
+            let page_number = index + 1;
+            if let Some(missing) = page.keyframes.iter().find(|&&n| n == 0 || n as usize > new.frames.len()) {
+                return invalid(format!("overview page {page_number} lists key frame {missing}, which does not exist"));
+            }
+            if !page.jpeg.starts_with(JPEG_SIGNATURE) {
+                return invalid(format!("overview page {page_number} is not a JPEG image"));
+            }
+        }
+        let package = self.package(id);
+        let (frames_dir, overview_dir) = (package.keyframes(), package.overview());
+        fs::create_dir_all(&frames_dir)?;
+        fs::create_dir_all(&overview_dir)?;
+        let mut frames = Vec::with_capacity(new.frames.len());
+        for (number, frame) in (1u32..).zip(&new.frames) {
+            write_atomic(&frames_dir.join(format!("{number}.jpg")), &frame.jpeg)?;
+            frames.push(Keyframe {
+                number,
+                media_time_ms: frame.media_time_ms,
+                reasons: frame.reasons.clone(),
+                file: format!("keyframes/{number}.jpg"),
+                width: frame.width,
+                height: frame.height,
+            });
+        }
+        let mut pages = Vec::with_capacity(new.pages.len());
+        for (page, grid) in (1u32..).zip(&new.pages) {
+            write_atomic(&overview_dir.join(format!("{page}.jpg")), &grid.jpeg)?;
+            pages.push(OverviewPage {
+                page,
+                file: format!("overview/{page}.jpg"),
+                keyframes: grid.keyframes.clone(),
+                from_ms: grid.from_ms,
+                to_ms: grid.to_ms,
+            });
+        }
+        // Indexes after their images, metadata last: `ready` means every file exists.
+        let overview = OverviewIndex { version: KEYFRAMES_VERSION, pages };
+        write_atomic(&overview_dir.join(INDEX), &to_json(&overview)?)?;
+        let index = KeyframeIndex {
+            version: KEYFRAMES_VERSION,
+            frames,
+            dropped_near_duplicates: new.dropped_near_duplicates,
+        };
+        write_atomic(&frames_dir.join(INDEX), &to_json(&index)?)?;
+        let status = KeyframesStatus {
+            status: KeyframesState::Ready,
+            count: index.frames.len() as u32,
+            pages: overview.pages.len() as u32,
+            error: None,
+        };
+        metadata.keyframes = Some(status.clone());
+        write_atomic(&package.metadata(), &to_json(&metadata)?)?;
+        Ok(status)
+    }
+
+    /// Records key-frame progress (`pending`, `failed`, `skipped`) in
+    /// `metadata.json`, keeping every other field.
+    pub fn set_keyframes_status(&self, id: RecordingId, status: KeyframesStatus) -> Result<()> {
+        let mut metadata = self.finalized(id)?;
+        metadata.keyframes = Some(status);
+        write_atomic(&self.package(id).metadata(), &to_json(&metadata)?)?;
+        Ok(())
+    }
+
+    /// Marks `failed` every finalized recording still `pending`, as left by
+    /// an app that closed mid-extraction. Call only while no extraction runs
+    /// (at start-up). Returns the recordings it changed, newest first.
+    pub fn resolve_interrupted_keyframes(&self) -> Result<Vec<RecordingId>> {
+        let mut resolved = Vec::new();
+        for metadata in self.list()?.recordings {
+            if metadata.keyframes.as_ref().is_some_and(|k| k.status == KeyframesState::Pending) {
+                self.set_keyframes_status(metadata.id, KeyframesStatus::failed(INTERRUPTED))?;
+                resolved.push(metadata.id);
+            }
+        }
+        Ok(resolved)
+    }
+
+    /// `keyframes/index.json`, or `None` before (or without) extraction.
+    pub fn keyframes(&self, id: RecordingId) -> Result<Option<KeyframeIndex>> {
+        self.finalized(id)?;
+        read_optional(&self.package(id).keyframes().join(INDEX))
+    }
+
+    /// `overview/index.json`, or `None` before (or without) extraction.
+    pub fn overview(&self, id: RecordingId) -> Result<Option<OverviewIndex>> {
+        self.finalized(id)?;
+        read_optional(&self.package(id).overview().join(INDEX))
+    }
+
+    /// The JPEG of key frame `number`, which must be in the index; the path
+    /// derives from the number, never from the index's `file`.
+    pub fn keyframe_jpeg(&self, id: RecordingId, number: u32) -> Result<Vec<u8>> {
+        let frames = self.keyframes(id)?.map(|index| index.frames).unwrap_or_default();
+        if !frames.iter().any(|frame| frame.number == number) {
+            return Err(LibraryError::InvalidInput(format!(
+                "recording {id} has no key frame {number} (it has {})",
+                frames.len()
+            )));
+        }
+        Ok(fs::read(self.package(id).keyframes().join(format!("{number}.jpg")))?)
+    }
+
+    /// The JPEG of overview grid `page`, which must be in the index.
+    pub fn overview_jpeg(&self, id: RecordingId, page: u32) -> Result<Vec<u8>> {
+        let pages = self.overview(id)?.map(|index| index.pages).unwrap_or_default();
+        if !pages.iter().any(|entry| entry.page == page) {
+            return Err(LibraryError::InvalidInput(format!(
+                "recording {id} has no overview page {page} (it has {})",
+                pages.len()
+            )));
+        }
+        Ok(fs::read(self.package(id).overview().join(format!("{page}.jpg")))?)
     }
 
     fn package(&self, id: RecordingId) -> RecordingPackage {
