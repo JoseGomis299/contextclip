@@ -237,6 +237,106 @@ function Invoke-World {
     return $result
 }
 
+# The redirected runner cannot enter the wizard. For this smoke case only, give a child
+# its own Windows console; supply scripted keystrokes as lines and capture the host UI.
+function Invoke-ConsoleWorld {
+    param($World, [string]$InputText, [switch]$WhatIf, [switch]$NonInteractive, [switch]$Bootstrap, [string]$Latest = 'v9.9.9', [string]$Redirect = '')
+    $fixture = Join-Path $TestRoot ('console-' + [Guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $fixture | Out-Null
+    Write-Text (Join-Path $fixture 'input.txt') $InputText
+    Write-Text (Join-Path $fixture 'options.json') (ConvertTo-Json @{
+        Installer = Join-Path $World.Repo 'scripts\install.ps1'
+        WhatIf = [bool]$WhatIf
+        Bootstrap = [bool]$Bootstrap
+        HostArgs = @(if ($NonInteractive) { '-NonInteractive' })
+        Latest = $Latest
+        Redirect = $Redirect
+    })
+    Write-Text (Join-Path $fixture 'console.ps1') @'
+$ErrorActionPreference = 'Stop'
+$fixture = $PSScriptRoot
+$settings = Get-Content -Raw -LiteralPath (Join-Path $fixture 'options.json') | ConvertFrom-Json
+function Invoke-RestMethod {
+    param([string]$Uri, [hashtable]$Headers, [int]$TimeoutSec)
+    Add-Content -LiteralPath (Join-Path $fixture 'requests.txt') $Uri
+    if ($Uri -cne 'https://api.github.com/repos/JoseGomis299/video-prompting/releases/latest') { throw "Unexpected metadata request: $Uri" }
+    if ($settings.Latest -eq 'offline') { throw 'fixture is offline' }
+    [pscustomobject]@{ tag_name = $settings.Latest }
+}
+function Invoke-WebRequest {
+    param([string]$Uri, [string]$OutFile, [switch]$UseBasicParsing, [hashtable]$Headers)
+    Add-Content -LiteralPath (Join-Path $fixture 'requests.txt') $Uri
+    $name = $Uri -replace '^https://github\.com/JoseGomis299/video-prompting/releases/latest/download/', ''
+    if ($name -notin @('video-prompting-windows-x64.zip', 'video-prompting-windows-x64.zip.sha256')) {
+        throw "Unexpected asset request: $Uri"
+    }
+    Copy-Item -LiteralPath (Join-Path $env:FAKE_CLI_STATE $name) -Destination $OutFile
+}
+
+try {
+    if ([Console]::IsInputRedirected -or [Console]::IsOutputRedirected) { throw 'Expected a real Windows console.' }
+    [Console]::SetIn([IO.StringReader]::new([IO.File]::ReadAllText((Join-Path $fixture 'input.txt'))))
+    Start-Transcript -LiteralPath (Join-Path $fixture 'stdout.txt') | Out-Null
+    Write-Host '--- installer output ---'
+    if ($settings.Bootstrap) { & ([scriptblock]::Create([IO.File]::ReadAllText($settings.Installer))) }
+    elseif ($settings.WhatIf) { & $settings.Installer -WhatIf }
+    elseif ($settings.Redirect) {
+        $log = Join-Path $fixture 'redirected.txt'
+        switch ($settings.Redirect) {
+            'Output' { & $settings.Installer > $log }
+            'All' { & $settings.Installer *> $log }
+            'Continued' {
+                & $settings.Installer `
+                    *> $log
+            }
+        }
+    }
+    else { & $settings.Installer } # > in source is not necessarily a redirect.
+    exit 0
+}
+catch {
+    [IO.File]::WriteAllText((Join-Path $fixture 'stderr.txt'), $_.Exception.Message)
+    exit 1
+}
+finally {
+    if (Test-Path -LiteralPath (Join-Path $fixture 'stdout.txt')) {
+        Write-Host '--- end installer output ---'
+        Stop-Transcript | Out-Null
+    }
+}
+'@
+    Write-Text (Join-Path $fixture 'launch.ps1') @'
+$ErrorActionPreference = 'Stop'
+$options = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'options.json') | ConvertFrom-Json
+$exe = (Get-Process -Id $PID).Path
+$scriptFile = Join-Path $PSScriptRoot 'console.ps1'
+$entry = if ($options.Bootstrap) { @('-Command', ('"& ''' + $scriptFile.Replace("'", "''") + '''"')) }
+    else { @('-File', ('"' + $scriptFile + '"')) }
+$arguments = @('-NoProfile', '-ExecutionPolicy', 'Bypass') + @($options.HostArgs) + $entry
+$proc = Start-Process $exe -ArgumentList $arguments -WindowStyle Hidden -PassThru
+if (-not $proc.WaitForExit(15000)) { $proc.Kill(); throw 'Console child timed out.' }
+exit $proc.ExitCode
+'@
+    $result = Invoke-World $World (Join-Path $fixture 'launch.ps1')
+    Assert-Equal $result.Stderr '' 'console launcher stderr'
+    $errorPath = Join-Path $fixture 'stderr.txt'
+    $capture = Join-Path $fixture 'stdout.txt'
+    $requests = Join-Path $fixture 'requests.txt'
+    $redirected = Join-Path $fixture 'redirected.txt'
+    if ($Redirect) { Assert-True (Test-Path -LiteralPath $redirected -PathType Leaf) 'redirection created a log file' }
+    $diagnostic = if (Test-Path -LiteralPath $errorPath) { Read-Text $errorPath } else { '' }
+    Assert-True (Test-Path -LiteralPath $capture) "no console transcript (exit $($result.ExitCode)): $diagnostic"
+    $transcript = Read-Text $capture
+    Assert-True ($transcript -match '(?s)--- installer output ---\r?\n(.*?)--- end installer output ---') 'console transcript captured the installer'
+    return [pscustomobject]@{
+        ExitCode = $result.ExitCode
+        Stdout = $Matches[1]
+        Stderr = $diagnostic
+        Redirected = if ($Redirect) { Read-Text $redirected } else { '' }
+        Requests = if (Test-Path -LiteralPath $requests) { Read-Text $requests } else { '' }
+    }
+}
+
 function Assert-Exit0 {
     param($Result, [string]$What)
     if ($Result.ExitCode -ne 0) { throw "$What exited with $($Result.ExitCode):`n$($Result.Combined)" }
@@ -270,6 +370,8 @@ try {
     Invoke-TestCase 'Clone install builds with cargo and installs binaries, extension and skill copies' {
         $script:first = Invoke-World $main $mainInstaller @()
         Assert-Exit0 $script:first 'install'
+        Assert-Equal $script:first.Stderr '' 'redirected no-options stderr'
+        Assert-True ($script:first.Stdout -match 'Done\.' -and $script:first.Stdout -notmatch 'Check for updates') 'redirected no-options run bypasses wizard'
         Assert-True ((Get-LogLines $main 'cargo') -contains 'build --workspace --release') 'cargo build --workspace --release should run'
         Assert-Equal (Read-Text (Join-Path $vpRoot 'bin\video-prompting.exe')).Trim() 'fake app build' 'app binary installed'
         Assert-Equal (Read-Text $mcpExe).Trim() 'fake mcp build' 'MCP binary installed'
@@ -672,6 +774,136 @@ try {
         }
         Assert-Equal @(Get-Backups (Split-Path -Parent $piMcp)).Count 0 'no backup of an untouched pi config'
         Assert-Equal @(Get-LogLines $w 'claude' | Where-Object { $_ -match '^mcp (add|remove)' }).Count 0 'claude entry never added or removed'
+    }
+
+    foreach ($redirect in @('Output', 'All', 'Continued')) {
+        Invoke-TestCase "Windows console: $redirect redirection preserves unattended install" {
+            $w = New-World -Repo
+            $r = Invoke-ConsoleWorld $w '' -Redirect $redirect
+            Assert-Equal $r.ExitCode 0 "$redirect redirection exit: $($r.Stderr)"
+            Assert-Equal $r.Stderr '' "$redirect redirection stderr"
+            Assert-Equal $r.Requests '' 'no metadata or asset requests'
+            $expected = 'Done. Restart your AI clients to load the video-prompting MCP server.'
+            if ($redirect -eq 'Output') {
+                Assert-Equal $r.Redirected '' 'success stream log is empty (host output is not redirected)'
+                $output = $r.Stdout
+            }
+            else {
+                Assert-True ($r.Stdout -notmatch 'Done\.') 'all-stream redirection keeps completion out of the console'
+                $output = $r.Redirected
+            }
+            Assert-True ($output -match ('(?m)^' + [regex]::Escape($expected) + '\r?$')) "missing completion for $redirect redirection; host output: $($r.Stdout)"
+            Assert-True (($r.Stdout + $r.Redirected) -notmatch 'Check for updates|Cancelled\.') 'wizard never opens'
+            Assert-Equal ((Get-LogLines $w 'cargo') -join '|') 'build --workspace --release' 'Cargo ran exactly once'
+            $app = Join-Path $w.Local 'video-prompting\bin\video-prompting.exe'
+            Assert-Equal (Read-Text $app).Trim() 'fake app build' 'normal install output was written'
+        }
+    }
+
+    Invoke-TestCase 'Windows console: guided install, update check and unattended overrides' {
+        $w = New-World -Repo -Built
+        Add-ClientSeeds $w
+        $package = Invoke-World $w (Join-Path $w.Repo 'scripts\package-release.ps1') @('-NoBuild', '-OutputDir', $w.State)
+        Assert-Exit0 $package 'package update fixture'
+        $root = Join-Path $w.Local 'video-prompting'
+        $app = Join-Path $root 'bin\video-prompting.exe'
+        $meta = Join-Path $root 'release.json'
+        $pi = Join-Path $w.Home '.pi\agent'
+        $open = Join-Path $w.Home '.config\opencode\opencode.json'
+        $openOriginal = Read-Text $open
+        $settings = Read-Text (Join-Path $pi 'settings.json')
+        $keptModel = Join-Path $root 'whisper\keep.bin'
+        Write-Text $keptModel 'previous model'
+        $before = Get-TreeSnapshot $w.Root
+
+        foreach ($inputText in @('', "\n", "1\nauto\nn\nskip\n", "2\nnone\ny\nturbo\n\n", "1\nnone\nn\nskip\nn\n", "1\nunknown-client")) {
+            $r = Invoke-ConsoleWorld $w ($inputText.Replace('\n', [string][char]10))
+            Assert-Equal $r.ExitCode 0 "cancel exit: $($r.Stderr)"
+            Assert-Equal $r.Stderr '' 'cancel stderr'
+            Assert-True ($r.Stdout -match '3\) Check for updates' -and $r.Stdout -match 'Cancelled\. Nothing was changed\.') "cancel output: $($r.Stdout)"
+            if ($inputText -match 'unknown-client') { Assert-True ($r.Stdout -match "Unknown client 'unknown-client'") 'invalid selection diagnosed' }
+            Assert-Equal $r.Requests '' 'no metadata or asset requests on cancel'
+            Assert-Equal (Get-TreeSnapshot $w.Root) $before 'cancel preserves full fixture'
+        }
+
+        $metadataUrl = 'https://api.github.com/repos/JoseGomis299/video-prompting/releases/latest'
+        $checkInput = "3" + [char]10
+        foreach ($case in @(
+            @{ Installed = ''; Latest = 'v9.9.9'; Expected = 'Not installed. Latest release: v9.9.9.' },
+            @{ Installed = 'invalid'; Latest = 'v9.9.9'; Expected = 'Installed version unknown. Latest release: v9.9.9.' },
+            @{ Installed = '9.9.8'; Latest = 'v9.9.9'; Expected = 'Update available: 9.9.8 -> v9.9.9.' },
+            @{ Installed = '9.9.9'; Latest = 'v9.9.9'; Expected = 'Up to date: 9.9.9 (latest v9.9.9).' },
+            @{ Installed = '9.10.0'; Latest = 'v9.9.9'; Expected = 'Up to date: 9.10.0 (newer than v9.9.9).' },
+            @{ Installed = '9.9.9'; Latest = 'preview'; Expected = 'Latest release version unknown (tag: preview).' },
+            @{ Installed = '9.9.9'; Latest = 'offline'; Expected = 'Unable to check for updates: fixture is offline' }
+        )) {
+            if ($case.Installed) { Write-Text $meta ('{"version":"' + $case.Installed + '"}') }
+            $before = Get-TreeSnapshot $w.Root
+            $r = Invoke-ConsoleWorld $w $checkInput -Latest $case.Latest
+            if ($case.Latest -eq 'offline') {
+                Assert-Equal $r.ExitCode 1 'offline status exit'
+                Assert-Equal $r.Stderr $case.Expected 'offline diagnostic'
+            }
+            else {
+                Assert-Equal $r.ExitCode 0 "version status exit: $($r.Stderr)"
+                Assert-Equal $r.Stderr '' 'version status stderr'
+                Assert-True ($r.Stdout -match ('(?m)^' + [regex]::Escape($case.Expected) + '\r?$')) "version status: $($r.Stdout)"
+            }
+            Assert-Equal $r.Requests.Trim() $metadataUrl 'only one metadata request'
+            Assert-True ($r.Stdout -notmatch 'Apply changes|Downloading|Done\.') 'check never starts installation'
+            Assert-Equal (Get-TreeSnapshot $w.Root) $before 'check preserves full fixture'
+        }
+
+        $r = Invoke-ConsoleWorld $w ([string]::Join([char]10, @('1','pi','n','skip','yes','')))
+        Assert-Equal $r.ExitCode 0 "guided build exit: $($r.Stderr)"
+        Assert-Equal $r.Stderr '' 'guided build stderr'
+        Assert-True ($r.Stdout -match 'Detected clients: pi, opencode' -and $r.Stdout -match 'Done\.') 'detected clients and completion'
+        Assert-True ($r.Stdout -match 'tiny \(~32 MB\), small \(~190 MB\), turbo \(~574 MB\)') 'model sizes shown'
+        Assert-True ($r.Stdout -match 'MCP / skills: pi' -and $r.Stdout -match 'Extension   : skip' -and
+            $r.Stdout -match 'Whisper     : skip' -and $r.Stdout -match 'Source      : local build') 'review shows effective choices'
+        Assert-Equal $r.Requests '' 'guided build needs no network in fixture'
+        Assert-Equal (Read-Text $app).Trim() 'fake app build' 'build is default in clone'
+        Assert-Equal (Read-Json (Join-Path $pi 'mcp.json')).mcpServers.'video-prompting'.command (Join-Path $root 'bin\video-prompting-mcp.exe') 'selected Pi MCP applied'
+        Assert-Equal (Read-Text $open) $openOriginal 'unselected detected client untouched'
+        Assert-Equal (Read-Text (Join-Path $pi 'settings.json')) $settings 'extension setting left unchanged'
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $root 'extensions'))) 'extension files omitted'
+        Assert-Equal (Read-Text $keptModel) 'previous model' 'skipping Whisper preserves existing model'
+        Assert-Equal @(Get-LogLines $w 'whisper').Count 0 'skipping Whisper does not invoke setup'
+
+        $assetUrl = 'https://github.com/JoseGomis299/video-prompting/releases/latest/download/video-prompting-windows-x64.zip'
+        foreach ($model in @('tiny', 'small', 'turbo')) {
+            $bootstrap = $model -eq 'turbo'
+            $action = if ($bootstrap) { '1' } else { '2' }
+            $r = Invoke-ConsoleWorld $w ([string]::Join([char]10, @($action,'auto','y',$model,'yes',''))) -Bootstrap:$bootstrap
+            Assert-Equal $r.ExitCode 0 "guided update exit: $($r.Stderr)"
+            Assert-Equal $r.Stderr '' 'guided update stderr'
+            Assert-True ($r.Stdout -match 'Verified SHA-256' -and $r.Stdout -match 'Done\.') 'guided update verified and completed'
+            Assert-Equal (($r.Requests.Trim() -split '\r?\n') -join '|') "$assetUrl|$assetUrl.sha256" 'guided update downloads zip and checksum'
+            Assert-Equal (Read-Text $app) 'prebuilt app' 'update installed release rather than building'
+            Assert-Equal (Read-Json $meta).version '9.9.9' 'release metadata installed'
+            Assert-Equal @(Get-LogLines $w 'cargo').Count 1 'updates bypass cargo'
+            Assert-Equal @(Get-LogLines $w 'whisper')[-1] "-Model $model -Backend auto" 'selected Whisper arguments'
+        }
+        $installedMcp = Join-Path $root 'bin\video-prompting-mcp.exe'
+        Assert-Equal (Read-Json $open).mcp.'video-prompting'.command[0] $installedMcp 'detected OpenCode MCP applied'
+        $extIndex = Join-Path $root 'extensions\pi-video-prompting\index.ts'
+        Assert-True (Test-Path -LiteralPath $extIndex) 'extension installed when requested'
+        Assert-True ((Read-Json (Join-Path $pi 'settings.json')).extensions -contains $extIndex.Replace('\', '/')) 'extension registered with Pi'
+
+        $before = Get-TreeSnapshot $w.Root
+        $r = Invoke-ConsoleWorld $w '' -WhatIf
+        Assert-Equal $r.ExitCode 0 "explicit WhatIf exit: $($r.Stderr)"
+        Assert-Equal $r.Stderr '' 'explicit WhatIf stderr'
+        Assert-True ($r.Stdout -match 'WhatIf: nothing was changed\.' -and $r.Stdout -notmatch 'Check for updates') 'common option bypasses wizard'
+        Assert-Equal $r.Requests '' 'WhatIf needs no network'
+        Assert-Equal (Get-TreeSnapshot $w.Root) $before 'WhatIf preserves full fixture'
+
+        $r = Invoke-ConsoleWorld $w '' -NonInteractive
+        Assert-Equal $r.ExitCode 0 "host NonInteractive exit: $($r.Stderr)"
+        Assert-Equal $r.Stderr '' 'host NonInteractive stderr'
+        Assert-True ($r.Stdout -match 'Done\.' -and $r.Stdout -notmatch 'Check for updates') 'host flag bypasses wizard on a console'
+        Assert-Equal $r.Requests '' 'host noninteractive clone build needs no network'
+        Assert-Equal @(Get-LogLines $w 'cargo').Count 2 'host NonInteractive preserves automatic build'
     }
 
     Invoke-TestCase '-Whisper reuses scripts\install-whisper.ps1 with the chosen model and backend' {

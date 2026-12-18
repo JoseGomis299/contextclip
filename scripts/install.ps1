@@ -4,6 +4,11 @@
 
 .DESCRIPTION
     One-command installer for Video Prompting (PowerShell 5.1+ and 7+).
+    In an interactive console with no options, choose a read-only update check or
+    review an install/update with your chosen clients, extension and Whisper model.
+    Press Enter to cancel. Options (including common options), console input/output
+    redirection, PowerShell stream redirection, and a -NonInteractive PowerShell host
+    use the unattended path.
 
       1. Gets the binaries:
          - From a clone (this script lives in <repo>\scripts): runs the documented
@@ -1121,22 +1126,214 @@ function Write-Summary {
     }
 }
 
-function Invoke-VideoPromptingInstall {
-    if ($Uninstall -and $OmitExtensions) { throw '-OmitExtensions cannot be combined with -Uninstall.' }
+function Get-InstallRoot {
     if ([string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) { throw 'LOCALAPPDATA is not set; run this installer in a normal Windows user session.' }
     $root = if ([string]::IsNullOrWhiteSpace($InstallDir)) { Join-Path $env:LOCALAPPDATA 'video-prompting' } else { $InstallDir }
-    $root = Assert-SafeInstallDir $root
-    $selected = @(Resolve-ClientSelection $Clients)
-    $repoRoot = Get-RepoRoot
+    return Assert-SafeInstallDir $root
+}
+
+function Resolve-InstallSource {
+    param([string]$RepoRoot, [bool]$UseLatestRelease)
     $mode = $Source
-    if ($script:UpdateRequested) {
+    if ($UseLatestRelease) {
         if ($script:SourceExplicit -and $Source -eq 'build') {
             throw '-Update downloads a release; it cannot be combined with -Source build.'
         }
         $mode = 'release'
     }
-    elseif ($mode -eq 'auto') { $mode = if ($repoRoot) { 'build' } else { 'release' } }
-    if ($mode -eq 'build' -and -not $repoRoot) { throw '-Source build needs this script to run from a clone (scripts\install.ps1 next to Cargo.toml).' }
+    elseif ($mode -eq 'auto') { $mode = if ($RepoRoot) { 'build' } else { 'release' } }
+    if ($mode -eq 'build' -and -not $RepoRoot) { throw '-Source build needs this script to run from a clone (scripts\install.ps1 next to Cargo.toml).' }
+    return $mode
+}
+
+# ---------------------------------------------------------------- interactive entry
+
+function Test-InteractiveConsole {
+    if ($Host.Name -ne 'ConsoleHost' -or -not [Environment]::UserInteractive -or
+        [Console]::IsInputRedirected -or [Console]::IsOutputRedirected) { return $false }
+
+    # ConsoleHost can have real console handles even when launched with -NonInteractive.
+    # Inspect startup switches only, not the command text or arguments to -File.
+    $skipValue = $false
+    foreach ($arg in ([Environment]::GetCommandLineArgs() | Select-Object -Skip 1)) {
+        if ($skipValue) { $skipValue = $false; continue }
+        if ($arg -notmatch '^[-/\u2013\u2014\u2015](.+)$') { break }
+        $name = $Matches[1].ToLowerInvariant()
+        if ($name.StartsWith('noni') -and 'noninteractive'.StartsWith($name)) { return $false }
+        if ($name -in @('c', 'e', 'ec', 'f', 'commandwithargs', 'cwa') -or
+            ($name.Length -ge 2 -and ('command'.StartsWith($name) -or 'file'.StartsWith($name))) -or
+            ($name.Length -ge 2 -and 'encodedcommand'.StartsWith($name) -and $name -ne 'ex')) { break }
+        $skipValue = $name -in @('ep', 'wd', 'in', 'out', 'ea') -or
+            @('executionpolicy', 'windowstyle', 'version', 'workingdirectory', 'configurationname',
+                'configurationfile', 'settingsfile', 'inputformat', 'outputformat', 'encodedarguments' |
+                Where-Object { $_.StartsWith($name) }).Count -gt 0
+    }
+    return $true
+}
+
+function Test-UnredirectedInvocation {
+    param([System.Management.Automation.InvocationInfo]$Invocation, [string]$ScriptPath)
+
+    if ([string]::IsNullOrWhiteSpace($Invocation.Line)) {
+        # PowerShell -File names the script itself and has no PowerShell call line.
+        return $ScriptPath -and $Invocation.InvocationName -eq $ScriptPath
+    }
+
+    $tokens = $errors = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseInput(
+        ($Invocation.Line.TrimEnd("`r", "`n") + "`n"), [ref]$tokens, [ref]$errors)
+    # InvocationInfo exposes only the first physical line. A redirect can be on the next one.
+    if ($errors.Count -gt 0 -or $tokens.Kind -contains 'LineContinuation') { return $false }
+
+    $offset = $Invocation.OffsetInLine - 1
+    $command = $ast.Find({
+        param($node)
+        $node -is [System.Management.Automation.Language.CommandAst] -and $node.Extent.StartOffset -eq $offset
+    }, $true)
+    if ($null -eq $command) { return $false }
+
+    for ($node = $command; $null -ne $node; $node = $node.Parent) {
+        if ($node -is [System.Management.Automation.Language.CommandBaseAst] -and
+            $node.Redirections.Count -gt 0) { return $false }
+    }
+    return $true
+}
+
+function Read-GuidedChoice {
+    param([string]$Prompt)
+    Write-Host "$Prompt " -NoNewline
+    try { $line = [Console]::ReadLine() }
+    catch [System.IO.IOException] { return '' }
+    if ($null -eq $line) { return '' }
+    return $line.Trim()
+}
+
+function ConvertTo-ReleaseVersion {
+    param([string]$Tag)
+    # This project publishes vMAJOR.MINOR.PATCH tags, with MAJOR.MINOR.PATCH in release.json.
+    $number = $null
+    if ($Tag -match '^v?(\d+\.\d+\.\d+)$' -and [version]::TryParse($Matches[1], [ref]$number)) { return $number }
+    return $null
+}
+
+function Show-UpdateStatus {
+    param([string]$Root)
+    Write-Host '[2] Checking the latest release (metadata only)'
+    $installed = Get-InstalledVersion $Root
+    $hasInstall = (Test-Path -LiteralPath (Join-Path $Root 'release.json')) -or
+        (Test-Path -LiteralPath (Join-Path $Root 'bin\video-prompting.exe')) -or
+        (Test-Path -LiteralPath (Join-Path $Root 'bin\video-prompting-mcp.exe'))
+    try {
+        try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch {}
+        $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repository/releases/latest" -Headers @{ 'User-Agent' = 'video-prompting-installer' } -TimeoutSec 15
+    }
+    catch {
+        throw "Unable to check for updates: $($_.Exception.Message)"
+    }
+    $tag = [string](Get-JsonMember $release 'tag_name')
+    $latest = ConvertTo-ReleaseVersion $tag
+    $current = ConvertTo-ReleaseVersion $installed
+    if ($null -eq $latest) {
+        if ($tag) { Write-Host "Latest release version unknown (tag: $tag)." }
+        else { Write-Host 'Latest release version unknown (missing release tag).' }
+    }
+    elseif (-not $hasInstall) { Write-Host "Not installed. Latest release: $tag." }
+    elseif ($null -eq $current) { Write-Host "Installed version unknown. Latest release: $tag." }
+    elseif ($current -lt $latest) { Write-Host "Update available: $installed -> $tag." }
+    elseif ($current -gt $latest) { Write-Host "Up to date: $installed (newer than $tag)." }
+    else { Write-Host "Up to date: $installed (latest $tag)." }
+}
+
+function Get-GuidedInstallPlan {
+    Write-Host ''
+    Write-Host '=== Video Prompting Installer ===' -ForegroundColor Cyan
+    Write-Host '[1] Choose an action'
+    Write-Host '  Press Enter at any prompt to cancel.'
+    Write-Host '  1) Install or reinstall (use the default source)'
+    Write-Host '  2) Install/update from the latest GitHub release'
+    Write-Host '  3) Check for updates (read-only)'
+    Write-Host '  0) Cancel'
+    do {
+        $action = Read-GuidedChoice 'Action [0]:'
+        if (-not $action -or $action -eq '0') { Write-Host 'Cancelled. Nothing was changed.'; return }
+        if ($action -notin @('1', '2', '3')) { Write-Host 'Choose 1, 2, 3 or 0.' }
+    } until ($action -in @('1', '2', '3'))
+
+    $root = Get-InstallRoot
+    if ($action -eq '3') { Show-UpdateStatus $root; return }
+
+    Write-Host ''
+    Write-Host '[2] Choose components'
+    $detected = @(Resolve-ClientSelection @('auto'))
+    Write-Host "  Detected clients: $(if ($detected.Count) { $detected -join ', ' } else { '(none)' })"
+    Write-Host "  MCP and skills: use auto (detected), none, all, or client names: $($script:KnownClients -join ', ')."
+    Write-Host '  pi covers Pi and Gentle Shell.'
+    while ($true) {
+        $choice = Read-GuidedChoice 'Clients (comma-separated names; blank cancels):'
+        if (-not $choice) { Write-Host 'Cancelled. Nothing was changed.'; return }
+        try {
+            $selected = @(if ($choice -eq 'auto') { $detected } else { Resolve-ClientSelection @($choice) })
+            break
+        }
+        catch { Write-Host $_.Exception.Message -ForegroundColor Yellow }
+    }
+
+    do {
+        $extension = Read-GuidedChoice 'Include the Pi / Gentle Shell extension, separately from MCP and skills? [y/n; blank cancels]:'
+        if (-not $extension) { Write-Host 'Cancelled. Nothing was changed.'; return }
+        if ($extension -notin @('y', 'yes', 'n', 'no')) { Write-Host 'Enter y or n.' }
+    } until ($extension -in @('y', 'yes', 'n', 'no'))
+
+    Write-Host '  Whisper model downloads (backend selected automatically; its download is separate):'
+    Write-Host '    skip (leave Whisper untouched), tiny (~32 MB), small (~190 MB), turbo (~574 MB)'
+    do {
+        $model = Read-GuidedChoice 'Whisper model [skip/tiny/small/turbo; blank cancels]:'
+        if (-not $model) { Write-Host 'Cancelled. Nothing was changed.'; return }
+        $model = $model.ToLowerInvariant()
+        if ($model -notin @('skip', 'tiny', 'small', 'turbo')) { Write-Host 'Enter skip, tiny, small or turbo.' }
+    } until ($model -in @('skip', 'tiny', 'small', 'turbo'))
+
+    $repoRoot = Get-RepoRoot
+    $mode = Resolve-InstallSource $repoRoot ($action -eq '2')
+    $includeExtension = $extension -in @('y', 'yes')
+    $extensionSummary = if (-not $includeExtension) { 'skip (leave existing extension in place)' }
+        elseif ('pi' -in $selected) { 'install and register with Pi / Gentle Shell' }
+        else { 'copy only (Pi / Gentle Shell not selected)' }
+    Write-Host ''
+    Write-Host '[3] Review'
+    Write-Host "  Install dir : $root"
+    Write-Host "  Source      : $(if ($mode -eq 'build') { "local build ($repoRoot)" } else { 'latest GitHub release (SHA-256 verified)' })"
+    Write-Host "  MCP / skills: $(if ($selected.Count) { $selected -join ', ' } else { '(none)' })"
+    Write-Host "  Extension   : $extensionSummary"
+    Write-Host "  Whisper     : $(if ($model -eq 'skip') { 'skip (leave existing Whisper in place)' } else { "$model (backend: $WhisperBackend)" })"
+    if ((Read-GuidedChoice 'Apply changes? [y/N]:') -notin @('y', 'yes')) { Write-Host 'Cancelled. Nothing was changed.'; return }
+
+    return @{
+        Root = $root; RepoRoot = $repoRoot; Mode = $mode; Selected = $selected
+        OmitExtensions = -not $includeExtension; Whisper = $model -ne 'skip'; WhisperModel = $model
+    }
+}
+
+function Invoke-VideoPromptingInstall {
+    param([hashtable]$Plan)
+    if ($Plan) {
+        $root = $Plan.Root
+        $selected = $Plan.Selected
+        $repoRoot = $Plan.RepoRoot
+        $mode = $Plan.Mode
+        $OmitExtensions = $Plan.OmitExtensions
+        $Whisper = $Plan.Whisper
+        $WhisperModel = $Plan.WhisperModel
+        Write-Host ''
+        Write-Host '[4] Installing' -ForegroundColor Cyan
+    }
+    else {
+        if ($Uninstall -and $OmitExtensions) { throw '-OmitExtensions cannot be combined with -Uninstall.' }
+        $root = Get-InstallRoot
+        $selected = @(Resolve-ClientSelection $Clients)
+        $repoRoot = Get-RepoRoot
+        $mode = Resolve-InstallSource $repoRoot $script:UpdateRequested
+    }
 
     Write-Host 'Video Prompting installer'
     Write-Host "  Install dir : $root"
@@ -1204,5 +1401,11 @@ function Invoke-VideoPromptingInstall {
 }
 
 if ($MyInvocation.InvocationName -ne '.') {
-    Invoke-VideoPromptingInstall
+    if ($PSBoundParameters.Count -eq 0 -and -not $MyInvocation.ExpectingInput -and
+        $MyInvocation.PipelineLength -le 1 -and (Test-InteractiveConsole) -and
+        (Test-UnredirectedInvocation $MyInvocation $PSCommandPath)) {
+        $plan = Get-GuidedInstallPlan
+        if ($plan) { Invoke-VideoPromptingInstall -Plan $plan }
+    }
+    else { Invoke-VideoPromptingInstall }
 }

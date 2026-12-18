@@ -4,13 +4,17 @@
 
 ## One command (no clone)
 
-The installer script itself ships in every GitHub release. This downloads the latest release installer and runs it; the installer then downloads the matching `video-prompting-windows-x64.zip` and verifies its SHA-256:
+The installer script itself ships in every GitHub release. This downloads and runs the one-file installer:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -Command "& ([scriptblock]::Create((irm https://github.com/JoseGomis299/video-prompting/releases/latest/download/install.ps1)))"
 ```
 
-Add installer options after the closing parentheses, for example `-Whisper`:
+In an interactive terminal with no options, the installer displays an action menu. Choose **Install or reinstall** to use the default source (build from a clone, otherwise download), **Install/update** to use the latest GitHub release even inside a clone, or **Check for updates** to fetch release metadata without downloading or installing any assets.
+
+For an install, use the detected clients or select your own list for MCP and Agent Skills. Separately choose whether to include the Pi / Gentle Shell extension, then choose `skip`, `tiny` (~32 MB), `small` (~190 MB), or `turbo` (~574 MB) for Whisper. Sizes are for the model only; the Whisper backend is selected automatically. Skipping a component leaves any existing installation of it in place. Review the choices and enter `y` or `yes` to apply them; Enter cancels. No installation work starts before confirmation.
+
+Passing any installer option (including `-WhatIf`), redirecting console input/output or streams on the installer call (for example `> install.log` or `*> install.log`), or using the PowerShell host's `-NonInteractive` switch keeps the original unattended behavior. If a separate wrapper redirects its own output, pass an explicit option such as `-Source auto` to the installer inside it. Use a single, unredirected command line to open the wizard. Add installer options after the closing parentheses, for example `-Whisper`:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -Command "& ([scriptblock]::Create((irm https://github.com/JoseGomis299/video-prompting/releases/latest/download/install.ps1))) -Whisper"
@@ -30,7 +34,9 @@ To install without the Pi / Gentle Shell extension, add `-OmitExtensions`. For e
 
 ## Update
 
-Rerun the same one-command installer. Every clone-less run downloads the latest GitHub release, verifies the SHA-256, and updates only the files and client registrations that changed. Inside a clone, pass `-Update` to force the same release path and skip `cargo build`:
+Rerun the same command and choose **Install/update**. This verifies the release ZIP against the published SHA-256 and updates only files and registrations that changed. **Check for updates** compares the version recorded in the default install directory's `release.json` against GitHub's latest release. It reports whether an update is available, the release is current, the app isn't installed there, or the version is unknown (for example after a clone build with no recorded release). An offline check reports that it could not reach release metadata; it never starts an update.
+
+For unattended updates, pass `-Update` to force the release path and skip `cargo build`:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -Update

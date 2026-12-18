@@ -8,14 +8,15 @@ You record with a tray app, annotate while paused or frozen, and stop when the m
 
 ### Install or update with one command (no clone)
 
-Requires Windows 11 and Windows PowerShell 5.1 or PowerShell 7+. This downloads the installer from the latest GitHub release, verifies the release zip's SHA-256 and installs everything for the current user:
+Requires Windows 11 and Windows PowerShell 5.1 or PowerShell 7+. This runs the latest release installer for the current user:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -Command "& ([scriptblock]::Create((irm https://github.com/JoseGomis299/video-prompting/releases/latest/download/install.ps1)))"
 ```
 
-- Add options after the closing parentheses; for example `-Whisper` also installs local transcription with `whisper.cpp`.
-- **Update** by rerunning the same command. The installer replaces only files and client registrations that changed.
+- **In a terminal with no options**, choose a guided install/update or a read-only update check. Review the selected clients, optional Pi / Gentle Shell extension, and optional Whisper model before confirming. Enter cancels.
+- Options, console redirection, stream redirection on the installer call, or a `-NonInteractive` PowerShell host preserve unattended operation. Add installer options after the closing parentheses; for example `-Whisper` also installs local transcription with `whisper.cpp`.
+- Release installs verify the ZIP's SHA-256 and replace only files and client registrations that changed.
 - Inside a clone, run `powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -Update` to update from the latest release without running `cargo build`.
 - `-Uninstall` removes the binaries, skills and client registrations added by the installer, and keeps your recordings and Whisper files.
 
@@ -36,7 +37,7 @@ Requires the Rust MSVC toolchain, Visual Studio C++ Build Tools and Windows 11 S
 powershell -ExecutionPolicy Bypass -File scripts\install.ps1
 ```
 
-From a clone the installer runs `cargo build --workspace --release` and installs from `target\release`. Use `-NoBuild` to reuse an existing build, `-Clients claude,codex` to limit registration, `-WhatIf` to print the plan without changes, or `-Whisper` to set up local transcription.
+For a default install from a clone, the installer runs `cargo build --workspace --release` and installs from `target\release`. Use `-NoBuild` to reuse an existing build, `-Clients claude,codex` to limit registration, `-WhatIf` to print the plan without changes, or `-Whisper` to set up local transcription.
 
 ## How it works
 
