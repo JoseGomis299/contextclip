@@ -101,6 +101,29 @@ fn text_of(result: &Value) -> String {
         .join("\n")
 }
 
+const INTERPRET_RECORDINGS_SKILL: &str = include_str!("../../../skills/interpret-recordings/SKILL.md");
+
+fn skill_parts() -> (Vec<&'static str>, String) {
+    let mut lines = INTERPRET_RECORDINGS_SKILL.lines();
+    assert_eq!(lines.next(), Some("---"));
+    let frontmatter = lines.by_ref().take_while(|line| *line != "---").collect();
+    let body = lines.collect::<Vec<_>>().join("\n");
+    assert!(!body.trim().is_empty(), "the skill must have a body after its frontmatter");
+    (frontmatter, body.trim().to_owned())
+}
+
+#[test]
+fn interpretation_skill_metadata_version_matches_mcp_crate_version() {
+    let (frontmatter, _) = skill_parts();
+    let version = frontmatter.iter()
+        .skip_while(|&&line| line != "metadata:")
+        .skip(1)
+        .take_while(|line| line.starts_with(' '))
+        .find_map(|line| line.trim_start().strip_prefix("version:"))
+        .map(|value| value.trim().trim_matches('"'));
+    assert_eq!(version, Some(env!("CARGO_PKG_VERSION")));
+}
+
 #[test]
 fn initialize_echoes_a_supported_version_and_identifies_the_server() {
     let root = TempRoot::new();
@@ -111,8 +134,13 @@ fn initialize_echoes_a_supported_version_and_identifies_the_server() {
     assert_eq!(replies[0]["jsonrpc"], "2.0");
     assert_eq!(replies[0]["id"], 1);
     assert_eq!(result["protocolVersion"], "2025-11-25");
-    assert_eq!(result["serverInfo"]["name"], "video-prompting");
-    assert!(result["capabilities"]["tools"].is_object());
+    assert_eq!(result["serverInfo"], json!({
+        "name": "video-prompting", "title": "Video Prompting", "version": env!("CARGO_PKG_VERSION")
+    }));
+    assert_eq!(result["capabilities"], json!({"tools": {}, "prompts": {}}));
+    let (_, body) = skill_parts();
+    let instructions = result["instructions"].as_str().unwrap().replace("\r\n", "\n");
+    assert!(instructions == body, "initialize instructions must equal the canonical skill body");
 
     let unknown = json!({"jsonrpc": "2.0", "id": "a", "method": "initialize", "params": {
         "protocolVersion": "1999-01-01", "capabilities": {}, "clientInfo": {"name": "x", "version": "0"}
@@ -135,12 +163,20 @@ fn server_discover_lists_versions_and_rejects_unsupported_request_versions() {
         json!({"jsonrpc": "2.0", "id": 1, "method": "server/discover", "params": {"_meta": meta("2026-07-28")}}),
         json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {"_meta": meta("1900-01-01")}}),
     ]);
+    assert_eq!(replies.len(), 2);
+    assert_eq!(replies[0]["jsonrpc"], "2.0");
+    assert_eq!(replies[0]["id"], 1);
     let discovered = &replies[0]["result"];
     assert_eq!(discovered["resultType"], "complete");
     let versions = discovered["supportedVersions"].as_array().unwrap();
     assert!(versions.contains(&json!("2026-07-28")) && versions.contains(&json!("2025-11-25")));
-    assert!(discovered["capabilities"]["tools"].is_object());
-    assert_eq!(discovered["_meta"]["io.modelcontextprotocol/serverInfo"]["name"], "video-prompting");
+    assert_eq!(discovered["capabilities"], json!({"tools": {}, "prompts": {}}));
+    assert_eq!(discovered["_meta"]["io.modelcontextprotocol/serverInfo"], json!({
+        "name": "video-prompting", "title": "Video Prompting", "version": env!("CARGO_PKG_VERSION")
+    }));
+    let (_, body) = skill_parts();
+    let instructions = discovered["instructions"].as_str().unwrap().replace("\r\n", "\n");
+    assert!(instructions == body, "server/discover instructions must equal the canonical skill body");
 
     let error = &replies[1]["error"];
     assert_eq!(error["code"], -32022);
@@ -695,26 +731,51 @@ fn the_binary_speaks_only_json_rpc_on_stdout() {
 #[test]
 fn prompts_list_and_get_expose_self_contained_review_guide() {
     let root = TempRoot::new();
+    let (_library, recording_id) = demo_library(root.path());
     let app = FakeApp::answering(Ok(true));
     let replies = exchange(root.path(), &app, &[
         initialize(),
         initialized(),
         json!({"jsonrpc": "2.0", "id": 2, "method": "prompts/list", "params": {}}),
         json!({"jsonrpc": "2.0", "id": 3, "method": "prompts/get", "params": {"name": "review_recording"}}),
-        json!({"jsonrpc": "2.0", "id": 4, "method": "prompts/get", "params": {"name": "review_recording", "arguments": {"id": "0123456789abcdef0123456789abcdef"}}}),
+        json!({"jsonrpc": "2.0", "id": 4, "method": "prompts/get", "params": {"name": "review_recording", "arguments": {"id": format!(" {recording_id} ")}}}),
         json!({"jsonrpc": "2.0", "id": 5, "method": "prompts/get", "params": {"name": "unknown_prompt"}}),
         json!({"jsonrpc": "2.0", "id": 6, "method": "prompts/get", "params": {"name": "review_recording", "arguments": {"extra": "no"}}}),
+        json!({"jsonrpc": "2.0", "id": 7, "method": "prompts/get", "params": {"name": "review_recording", "arguments": {"id": "0123456789ABCDEF0123456789ABCDEF"}}}),
     ]);
 
-    assert!(replies[0]["result"]["capabilities"]["prompts"].is_object());
-    assert!(replies[0]["result"]["instructions"].as_str().unwrap().contains("get_events"));
-    assert_eq!(replies[1]["result"]["prompts"][0]["name"], "review_recording");
-    let prompt_text = replies[2]["result"]["messages"][0]["content"]["text"].as_str().unwrap();
-    assert!(prompt_text.contains("get_latest_recording") && prompt_text.contains("get_events"));
-    let by_id = replies[3]["result"]["messages"][0]["content"]["text"].as_str().unwrap();
-    assert!(by_id.contains("0123456789abcdef0123456789abcdef"));
-    assert_eq!(replies[4]["error"]["code"], -32602);
-    assert_eq!(replies[5]["error"]["code"], -32602);
+    assert_eq!(replies.len(), 7);
+    let listed = &replies[1]["result"];
+    assert_eq!(listed["resultType"], "complete");
+    assert_eq!(listed["prompts"][0]["name"], "review_recording");
+    assert_eq!(listed["prompts"][0]["arguments"][0]["name"], "id");
+    assert_eq!(listed["prompts"][0]["arguments"][0]["required"], false);
+    let (_, body) = skill_parts();
+    for (reply, id, target) in [
+        (&replies[2], 3, "the latest finalized recording via `get_latest_recording`".to_owned()),
+        (&replies[3], 4, format!("recording `{recording_id}` via `get_recording`")),
+    ] {
+        let mut reply = reply.clone();
+        let text = reply["result"]["messages"][0]["content"]["text"].take();
+        let text = text.as_str().unwrap().replace("\r\n", "\n");
+        let opening = format!("Review {target} following these steps:\n\n");
+        assert_eq!(reply, json!({"jsonrpc": "2.0", "id": id, "result": {
+            "resultType": "complete", "description": "Guided Video Prompting recording review",
+            "messages": [{"role": "user", "content": {"type": "text", "text": null}}]
+        }}));
+        assert!(text.ends_with(&body), "review_recording must append the canonical skill body");
+        assert_eq!(&text[..text.len() - body.len()], opening);
+    }
+    for (reply, id, message) in [
+        (&replies[4], 5, "Unknown prompt: unknown_prompt"),
+        (&replies[5], 6, "Unknown prompt argument: extra"),
+        (&replies[6], 7, "Prompt argument `id` must be 32 lowercase hex characters"),
+    ] {
+        assert_eq!(*reply, json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32602, "message": message}}));
+    }
+    let recording = call(root.path(), &app, "get_recording", json!({"id": recording_id.to_string()}));
+    assert_eq!(recording["structuredContent"]["recording"]["review_count"], 0);
+    assert!(app.requests.borrow().is_empty());
 }
 
 #[test]

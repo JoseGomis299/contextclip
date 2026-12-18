@@ -27,20 +27,18 @@ pub const LEGACY_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26",
 
 const VERSION_META: &str = "io.modelcontextprotocol/protocolVersion";
 const CLIENT_INFO_META: &str = "io.modelcontextprotocol/clientInfo";
-const INSTRUCTIONS: &str = "\
-Local screen and audio-only recordings made with the Video Prompting app.\n\
-- Metadata and search (`list_recordings`, `get_latest_recording`, `get_recording`, `search_recordings`) are free. \
-Content tools (`get_transcript`, `get_events`, `get_screenshot`, `get_frames`, `get_video`, `get_audio`) and `start_recording` require \
-explicit user approval in the app on every call; request the smallest range that answers the question and never retry a declined call.\n\
-- Media time excludes pauses (e.g. 12 s recorded + 10 s paused + 3 s more = 00:15). Never convert timestamps to wall clock.\n\
-- Cheapest evidence order: read metadata first (note `media`: `\"video\"` or `\"audio\"`), then page `get_transcript` (microphone = user narration, application/system = recorded content) \
-and `get_events` (structured clicks & keystrokes on media time when available), then `get_screenshot` (user-selected regions at invocation time), \
-then `get_frames` (up to 8 PNGs or JPEGs around key cues; pass `format: \"jpeg\"` for lighter payloads); use `get_video` or `get_audio` (for audio-only or raw WAV tracks) only when transcript/frames cannot answer.\n\
-- Visual cues in frames: static base with growing marks = frozen-canvas explanation; fading yellow line = cursor trail; \
-expanding rings = clicks (cyan = left, orange = right, violet = middle); bottom-center dark chips = pressed keys and cyan-bordered shortcuts \
-(users can toggle capture off anytime with `Ctrl+Alt+K` or the toolbar for passwords, so missing chips/events do not mean no keys were pressed); \
-the floating recording toolbar is excluded from capture.\n\
-- After completing real analysis, call `save_review` once with a concise 1-3 sentence summary and `key_moments` (`at_ms`, `note`). Reading never creates a review.";
+fn interpretation_guide() -> &'static str {
+    let skill = include_str!("../../../skills/interpret-recordings/SKILL.md");
+    let frontmatter = skill
+        .strip_prefix("---\n")
+        .or_else(|| skill.strip_prefix("---\r\n"))
+        .expect("interpret-recordings skill must start with frontmatter");
+    let (_, body) = frontmatter
+        .split_once("\n---\n")
+        .or_else(|| frontmatter.split_once("\n---\r\n"))
+        .expect("interpret-recordings skill frontmatter must end with ---");
+    body.trim()
+}
 
 /// A JSON-RPC protocol error (as opposed to a tool result with `isError`).
 #[derive(Debug)]
@@ -184,7 +182,7 @@ impl<C: AppControl> Server<C> {
                 "supportedVersions": supported_versions(),
                 "capabilities": {"tools": {}, "prompts": {}},
                 "_meta": {"io.modelcontextprotocol/serverInfo": server_info()},
-                "instructions": INSTRUCTIONS,
+                "instructions": interpretation_guide(),
             })),
             "ping" => Ok(json!({"resultType": "complete"})),
             "tools/list" => Ok(json!({"resultType": "complete", "tools": tools::definitions()})),
@@ -215,7 +213,7 @@ impl<C: AppControl> Server<C> {
             "protocolVersion": version,
             "capabilities": {"tools": {}, "prompts": {}},
             "serverInfo": server_info(),
-            "instructions": INSTRUCTIONS,
+            "instructions": interpretation_guide(),
         })
     }
 }
@@ -268,14 +266,7 @@ fn prompts_get(params: &Value) -> Result<Value, RpcError> {
         Some(id) => format!("recording `{id}` via `get_recording`"),
         None => "the latest finalized recording via `get_latest_recording`".to_owned(),
     };
-    let text = format!(
-        "Review {target} following these steps:\n\
-         1. Inspect metadata first (media type `video` or `audio`, duration, title, target, audio sources/files, screenshots, transcript status, events status, review count).\n\
-         2. Request the cheapest approved evidence needed: page `get_transcript` and (for screen recordings when available) `get_events` to pinpoint exact spoken cues, clicks, and shortcuts on the pause-excluded media timeline.\n\
-         3. For video recordings, fetch relevant `get_screenshot` images and targeted `get_frames` (up to 8 PNG or JPEG frames per call; pass `format: \"jpeg\"` for lighter payloads) around key moments; use `get_video` or `get_audio` (for audio-only or raw WAV tracks) only if transcript/frames cannot answer. Never retry a declined approval.\n\
-         4. Correlate narration, structured click/key events, screenshots, and on-frame cues (cyan=left click, orange=right, violet=middle, bottom keychips, frozen-canvas marks). Note that missing key events can mean the user toggled `Ctrl+Alt+K` off for privacy.\n\
-         5. Answer clearly with `mm:ss` timestamps and inspected evidence, then call `save_review` once with a concise 1-3 sentence summary and `key_moments`."
-    );
+    let text = format!("Review {target} following these steps:\n\n{}", interpretation_guide());
     Ok(json!({
         "resultType": "complete",
         "description": "Guided Video Prompting recording review",
