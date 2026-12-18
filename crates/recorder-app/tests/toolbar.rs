@@ -168,7 +168,48 @@ fn toolbar_renders_non_empty_pixels_for_both_orientations_and_states() {
     let (x, y) = (pencil.x + pencil.width / 2, pencil.y + pencil.height / 2);
     // The closed diagonal silhouette has a tip, square cap and open barrel.
     for (px, py) in [(x - 8, y + 8), (x + 4, y - 8), (x + 8, y - 4)] {
-        assert_eq!(h.pixel(px, py), Some([244, 244, 245, 255]));
+        assert_eq!(h.pixel(px, py), Some([240, 240, 238, 255]));
     }
-    assert_ne!(h.pixel(x, y), Some([244, 244, 245, 255]));
+    assert_ne!(h.pixel(x, y), Some([240, 240, 238, 255]));
+}
+
+#[test]
+fn toolbar_visual_identity_distinguishes_states_and_uses_standard_glyphs() {
+    let orientation = Orientation::Horizontal;
+    let snapshot = ToolbarSnapshot {
+        phase: Phase::Recording, frozen: false, trail: false, input_overlay: false, camera: false,
+        audio_only: false, hovered: None,
+    };
+    let idle = render_toolbar(orientation, snapshot);
+    let active = render_toolbar(orientation, ToolbarSnapshot {
+        frozen: true, hovered: Some(ToolbarItem::InputOverlay), ..snapshot
+    });
+    let paused = render_toolbar(orientation, ToolbarSnapshot { phase: Phase::Paused, ..snapshot });
+    let center = |item| {
+        let (_, r) = items_for(orientation).find(|(i, _)| *i == item).unwrap();
+        (r.x + r.width / 2, r.y + r.height / 2)
+    };
+    let (x, y) = center(ToolbarItem::FreezeCanvas);
+    assert_eq!(idle.pixel(x, 2), Some([39, 39, 40, 246]));
+    assert_eq!(idle.pixel(x, y - 12), Some([51, 52, 55, 255]));
+    assert_eq!(active.pixel(x, y - 12), Some([54, 67, 82, 255]));
+    assert_eq!(active.pixel(x, y - 17), Some([149, 184, 229, 255]));
+    let (x, y) = center(ToolbarItem::InputOverlay);
+    assert_eq!(active.pixel(x, y - 12), Some([65, 67, 72, 255]));
+    assert_eq!(active.pixel(x - 5, y - 2), Some([240, 240, 238, 255]), "keyboard keys");
+    let (x, y) = center(ToolbarItem::Screenshot);
+    assert_eq!(idle.pixel(x - 5, y + 9), Some([240, 240, 238, 255]), "crop corner");
+    assert_eq!(paused.pixel(x - 5, y + 9), Some([125, 129, 137, 255]), "disabled crop");
+    assert_eq!(idle.pixel(x, y - 13), Some([51, 52, 55, 255]));
+    assert_eq!(paused.pixel(x, y - 13), Some([39, 39, 40, 255]));
+    let (x, y) = center(ToolbarItem::CursorTrail);
+    assert_eq!(idle.pixel(x + 6, y + 6), Some([240, 240, 238, 255]), "pointer tail");
+    let (x, y) = center(ToolbarItem::PauseResume);
+    assert_eq!(paused.pixel(x - 6, y - 7), Some([74, 222, 128, 255]), "play triangle");
+    assert_eq!(paused.pixel(x - 2, y), Some([51, 52, 55, 255]), "no arrow shaft");
+    let (x, y) = center(ToolbarItem::Handle);
+    assert_eq!(idle.pixel(x, y - 11), Some([239, 68, 68, 255]));
+    assert_eq!(paused.pixel(x, y - 11), Some([245, 158, 11, 255]));
+    let (x, y) = center(ToolbarItem::Stop);
+    assert_eq!(idle.pixel(x, y), Some([248, 113, 113, 255]));
 }

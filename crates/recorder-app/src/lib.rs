@@ -24,6 +24,7 @@ pub mod session;
 pub mod setup_ui;
 pub mod sources;
 pub mod status;
+mod theme;
 pub mod toolbar;
 pub mod transcription;
 #[cfg(windows)]

@@ -1,4 +1,4 @@
-//! Discord-style hardware-accelerated native capture source picker for the
+//! Hardware-accelerated native capture source picker for the
 //! control pipe's setup mode.
 
 mod preview;
@@ -33,6 +33,7 @@ use crate::setup_ui::{
     DEFAULT_HEIGHT, DEFAULT_WIDTH, SetupEffects, SetupEvent, SetupKey, SetupOutcome, SetupSession,
 };
 use crate::sources::Source;
+use crate::theme;
 
 use super::{instance, wide};
 
@@ -40,8 +41,7 @@ const SETUP_CLASS: PCWSTR = w!("VideoPromptingCaptureSetup");
 const TIMER: usize = 1;
 /// Win10 2004+ / Win11 dark titlebar attribute (`DWMWA_USE_IMMUTABLE_DARK_MODE`).
 const DWMWA_USE_IMMUTABLE_DARK_MODE: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(20);
-/// Matches `BG_CHROME` (`#1E1F22`) in Win32 `0x00BBGGRR` COLORREF order.
-const CAPTION_COLOR_DARK: COLORREF = COLORREF(0x0022_1F1E);
+const CAPTION_COLOR_DARK: COLORREF = theme::colorref(theme::SHELL);
 
 static REGISTER_CLASS: Once = Once::new();
 

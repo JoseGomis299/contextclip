@@ -15,6 +15,8 @@ A Windows-first Rust desktop screen recorder and MCP server built for preparing 
 | `crates/recorder-interaction` | Platform-free region selection, frozen canvas state, and software RGBA mark/trail rasterizer. |
 | `crates/recorder-session` | Shared pause-excluded `RecordingClock` timeline used across capture, audio, screenshots, and reviews. |
 
+See the [Windows visual style guide](docs/visual-style.md) for shared app chrome and native system exceptions.
+
 ## Install
 
 From a clone, one command builds the release, installs it under `%LOCALAPPDATA%\video-prompting\bin`, and registers the MCP server, the `interpret-recordings` skill and the Pi extension with every detected client (Pi / Gentle Shell, OpenCode, Codex, Antigravity, Claude Code):

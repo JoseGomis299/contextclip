@@ -8,6 +8,7 @@ use crate::config::{Action, Config};
 use crate::pixels::blend_over;
 use crate::session::Phase;
 use crate::sources::ScreenRect;
+use crate::theme;
 
 /// Outer padding around the button strip in pixels.
 const PADDING: u32 = 6;
@@ -341,21 +342,13 @@ pub fn render_toolbar(orientation: Orientation, state: ToolbarSnapshot) -> RgbaL
     let (w, h) = (size.width(), size.height());
     let mut bg = vec![0u8; w as usize * h as usize * 4];
 
-    // Dark translucent pill with 1px subtle border.
-    for y in 0..h {
-        for x in 0..w {
-            let Some(dist) = rounded_rect_edge_distance(x, y, w, h, CORNER_RADIUS) else { continue };
-            let rgba = if dist <= 1.2 { [82, 82, 91, 245] } else { [24, 24, 27, 236] };
-            let idx = (y as usize * w as usize + x as usize) * 4;
-            bg[idx..idx + 4].copy_from_slice(&rgba);
-        }
-    }
+    paint_rounded_box(
+        &mut bg, w, PixelRect { x: 0, y: 0, width: w, height: h }, CORNER_RADIUS,
+        theme::rgba(theme::SHELL, 246), Some(theme::rgba(theme::BORDER, 250)),
+    );
 
     let mut marks = Vec::new();
     let at = |x: u32, y: u32| FramePoint { x, y };
-    let white = Color { r: 244, g: 244, b: 245 };
-    let muted = Color { r: 120, g: 120, b: 130 };
-
     for (item, rect) in items_for(orientation) {
         let disabled = item.unavailable(state).is_some();
         let active = !disabled
@@ -370,34 +363,32 @@ pub fn render_toolbar(orientation: Orientation, state: ToolbarSnapshot) -> RgbaL
 
         if item != ToolbarItem::Handle {
             let fill = if item == ToolbarItem::Stop {
-                if hovered { [185, 28, 28, 230] } else { [127, 29, 29, 210] }
-            } else if active {
-                match item {
-                    ToolbarItem::FreezeCanvas => [37, 99, 235, 230],
-                    ToolbarItem::CursorTrail => [180, 120, 12, 230],
-                    ToolbarItem::InputOverlay => [2, 132, 199, 230],
-                    ToolbarItem::Camera => [16, 185, 129, 230],
-                    _ => [63, 63, 70, 220],
-                }
-            } else if hovered && !disabled {
-                [63, 63, 70, 220]
+                if hovered { [130, 41, 41, 255] } else { [103, 36, 36, 255] }
             } else {
-                [39, 39, 42, 200]
+                theme::rgba(if disabled { theme::SHELL }
+                    else if hovered { theme::HOVER }
+                    else if active { theme::SELECTED }
+                    else { theme::CONTROL }, 255)
             };
-            paint_rounded_box(&mut bg, w, rect, 6, fill);
+            let border = active.then(|| theme::rgba(theme::ACCENT, 255));
+            paint_rounded_box(&mut bg, w, rect, 6, fill, border);
         }
 
         let cx = rect.x + rect.width / 2;
         let cy = rect.y + rect.height / 2;
+        let color = theme::ink(if disabled { theme::DISABLED } else { theme::TEXT });
+        let point = |(x, y): (i32, i32)| at(cx.saturating_add_signed(x), cy.saturating_add_signed(y));
+        let path = |coords: &[(i32, i32)]| Mark::Pen {
+            color, width: 2, points: coords.iter().copied().map(point).collect(),
+        };
         match item {
             ToolbarItem::Handle => {
-                // Status dot (red while recording, amber while paused) + grip dots.
                 let dot = if state.phase == Phase::Paused {
                     Color { r: 245, g: 158, b: 11 }
                 } else {
                     Color { r: 239, g: 68, b: 68 }
                 };
-                let grip = Color { r: 135, g: 135, b: 145 };
+                let grip = theme::ink(theme::MUTED);
                 match orientation {
                     Orientation::Horizontal => {
                         marks.push(Mark::Pen { color: dot, width: 6, points: vec![at(cx, rect.y + 6)] });
@@ -415,89 +406,42 @@ pub fn render_toolbar(orientation: Orientation, state: ToolbarSnapshot) -> RgbaL
                     }
                 }
             }
+            ToolbarItem::PauseResume if state.phase == Phase::Paused => {
+                marks.push(Mark::Pen {
+                    color: Color { r: 74, g: 222, b: 128 }, width: 2,
+                    points: [(-6, -7), (7, 0), (-6, 7), (-6, -7)].into_iter().map(point).collect(),
+                });
+            }
             ToolbarItem::PauseResume => {
-                if state.phase == Phase::Paused {
-                    // Green play triangle (drawn with a bold arrow head).
-                    let green = Color { r: 74, g: 222, b: 128 };
-                    marks.push(Mark::Arrow { color: green, width: 3, from: at(cx - 7, cy), to: at(cx + 8, cy) });
-                } else {
-                    // Two crisp vertical pause bars.
-                    marks.push(Mark::Pen { color: white, width: 4, points: vec![at(cx - 4, cy - 7), at(cx - 4, cy + 7)] });
-                    marks.push(Mark::Pen { color: white, width: 4, points: vec![at(cx + 4, cy - 7), at(cx + 4, cy + 7)] });
+                for dx in [-4, 4] {
+                    marks.push(path(&[(dx, -7), (dx, 7)]));
                 }
             }
             ToolbarItem::Screenshot => {
-                let c = if disabled { muted } else { white };
-                // Viewfinder corners + center shutter dot.
-                marks.push(Mark::Pen { color: c, width: 2, points: vec![at(cx - 8, cy - 3), at(cx - 8, cy - 7), at(cx - 4, cy - 7)] });
-                marks.push(Mark::Pen { color: c, width: 2, points: vec![at(cx + 4, cy - 7), at(cx + 8, cy - 7), at(cx + 8, cy - 3)] });
-                marks.push(Mark::Pen { color: c, width: 2, points: vec![at(cx - 8, cy + 3), at(cx - 8, cy + 7), at(cx - 4, cy + 7)] });
-                marks.push(Mark::Pen { color: c, width: 2, points: vec![at(cx + 4, cy + 7), at(cx + 8, cy + 7), at(cx + 8, cy + 3)] });
-                marks.push(Mark::Pen { color: c, width: 5, points: vec![at(cx, cy)] });
+                // Interlocking crop corners.
+                marks.push(path(&[(-5, 9), (-5, -5), (9, -5)]));
+                marks.push(path(&[(-9, 5), (5, 5), (5, -9)]));
             }
-            ToolbarItem::FreezeCanvas => {
-                marks.extend(crate::canvas_controls::pencil(cx, cy, if disabled { muted } else { white }));
-            }
+            ToolbarItem::FreezeCanvas => marks.extend(crate::canvas_controls::pencil(cx, cy, color)),
             ToolbarItem::CursorTrail => {
-                // Fading comet trail dots + arrow tip.
-                let yellow = if disabled { muted } else { Color { r: 253, g: 224, b: 71 } };
-                let tip = if disabled { muted } else { white };
-                marks.push(Mark::Pen { color: yellow, width: 3, points: vec![at(cx - 8, cy + 6)] });
-                marks.push(Mark::Pen { color: yellow, width: 4, points: vec![at(cx - 3, cy + 2)] });
-                marks.push(Mark::Pen { color: tip, width: 6, points: vec![at(cx + 4, cy - 4)] });
+                marks.push(path(&[(-3, -9), (8, 0), (3, 1), (6, 6), (3, 8), (0, 3), (-3, 6), (-3, -9)]));
+                marks.push(path(&[(-8, 2), (-8, 2)]));
+                marks.push(path(&[(-10, 7), (-10, 7)]));
             }
             ToolbarItem::InputOverlay => {
-                // Mini keycap frame + click dot.
-                let color = if disabled {
-                    muted
-                } else if active {
-                    white
-                } else {
-                    Color { r: 200, g: 200, b: 210 }
-                };
-                marks.push(Mark::Pen {
-                    color,
-                    width: 2,
-                    points: vec![
-                        at(cx - 8, cy - 5),
-                        at(cx + 8, cy - 5),
-                        at(cx + 8, cy + 5),
-                        at(cx - 8, cy + 5),
-                        at(cx - 8, cy - 5),
-                    ],
-                });
-                marks.push(Mark::Pen { color, width: 2, points: vec![at(cx - 4, cy), at(cx + 4, cy)] });
+                marks.push(path(&[(-9, -6), (9, -6), (9, 6), (-9, 6), (-9, -6)]));
+                for dx in [-5, 0, 5] {
+                    marks.push(path(&[(dx, -2), (dx, -2)]));
+                }
+                marks.push(path(&[(-5, 2), (5, 2)]));
             }
             ToolbarItem::Camera => {
-                // Video camera body + side lens cone.
-                let color = if disabled {
-                    muted
-                } else if active {
-                    white
-                } else {
-                    Color { r: 200, g: 200, b: 210 }
-                };
-                marks.push(Mark::Pen {
-                    color,
-                    width: 2,
-                    points: vec![
-                        at(cx - 8, cy - 5),
-                        at(cx + 2, cy - 5),
-                        at(cx + 2, cy + 5),
-                        at(cx - 8, cy + 5),
-                        at(cx - 8, cy - 5),
-                    ],
-                });
-                marks.push(Mark::Pen {
-                    color,
-                    width: 2,
-                    points: vec![at(cx + 3, cy - 2), at(cx + 8, cy - 5), at(cx + 8, cy + 5), at(cx + 3, cy + 2)],
-                });
+                marks.push(path(&[(-9, -6), (3, -6), (3, 6), (-9, 6), (-9, -6)]));
+                marks.push(path(&[(3, -2), (9, -6), (9, 6), (3, 2)]));
             }
             ToolbarItem::Stop => {
-                // Solid red-accented stop square.
                 let stop_box = PixelRect { x: cx - 6, y: cy - 6, width: 12, height: 12 };
-                paint_rounded_box(&mut bg, w, stop_box, 2, [248, 113, 113, 255]);
+                paint_rounded_box(&mut bg, w, stop_box, 2, [248, 113, 113, 255], None);
             }
         }
     }
@@ -506,10 +450,13 @@ pub fn render_toolbar(orientation: Orientation, state: ToolbarSnapshot) -> RgbaL
     blend_over(&base, &render_marks(&marks, size))
 }
 
-fn paint_rounded_box(pixels: &mut [u8], stride_px: u32, rect: PixelRect, radius: u32, rgba: [u8; 4]) {
+fn paint_rounded_box(
+    pixels: &mut [u8], stride_px: u32, rect: PixelRect, radius: u32, fill: [u8; 4], border: Option<[u8; 4]>,
+) {
     for ly in 0..rect.height {
         for lx in 0..rect.width {
-            if rounded_rect_edge_distance(lx, ly, rect.width, rect.height, radius).is_some() {
+            if let Some(distance) = rounded_rect_edge_distance(lx, ly, rect.width, rect.height, radius) {
+                let rgba = if distance <= 1.2 { border.unwrap_or(fill) } else { fill };
                 let gx = rect.x + lx;
                 let gy = rect.y + ly;
                 let idx = (gy as usize * stride_px as usize + gx as usize) * 4;

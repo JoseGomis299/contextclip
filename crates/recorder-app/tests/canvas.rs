@@ -183,7 +183,7 @@ fn drawing_custom_color_preserves_preset_positions_and_key_bindings() {
 }
 
 #[test]
-fn drawing_panel_tab_focus_is_visible_and_returns_to_the_trigger() {
+fn drawing_panel_visual_identity_distinguishes_focus_and_selection() {
     let frame = board_frame(320, 200);
     let mut board = Board::new(frame.clone(), frame.size);
     let grid = PanelGrid::new(panel_area());
@@ -193,6 +193,15 @@ fn drawing_panel_tab_focus_is_visible_and_returns_to_the_trigger() {
     board.focus_control(false);
     let focused = grid.render(board.panel()).pixel(rect.x, rect.y);
     assert_ne!(unfocused, focused);
+    assert_eq!(unfocused, Some([149, 184, 229, 255]), "selected brush outline");
+    assert_eq!(focused, Some([195, 215, 243, 255]), "focus takes precedence over selection");
+    let compact = PanelGrid::new(ScreenRect { width: 640, height: 360, ..panel_area() });
+    let (_, compact_brush) = compact.items(board.panel()).next().unwrap();
+    assert_eq!(compact.render(board.panel()).pixel(compact_brush.x, compact_brush.y), focused);
+    let picture = grid.render(board.panel());
+    assert_eq!(picture.pixel(0, 0), Some([75, 78, 84, 255]));
+    assert_eq!(picture.pixel(1, 1), Some([39, 39, 40, 255]));
+    assert_eq!(picture.pixel(rect.x + 3, rect.y + 3), Some([54, 67, 82, 255]));
     board.activate_control();
     board.focus_control(false);
     board.activate_control();

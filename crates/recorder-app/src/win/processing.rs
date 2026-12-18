@@ -3,12 +3,18 @@
 use std::time::{Duration, Instant};
 
 use recorder_transcribe::TranscriptionStep;
-use windows::Win32::Foundation::{HWND, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{DEFAULT_GUI_FONT, GetStockObject};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, DC_BRUSH, DEFAULT_GUI_FONT, DT_CENTER, DT_SINGLELINE, DT_VCENTER, DrawTextW,
+    EndPaint, FillRect, GetStockObject, HBRUSH, InvalidateRect, PAINTSTRUCT, SelectObject,
+    SetBkMode, SetDCBrushColor, SetTextColor, TRANSPARENT,
+};
+use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{PCWSTR, Result, w};
+use windows::core::{Error, PCWSTR, Result, w};
 
 use crate::session::{ProcessingStage, ProcessingUpdate};
+use crate::theme;
 
 use super::{instance, log, wide};
 
@@ -117,8 +123,9 @@ impl StatusWindow {
                 Some(owner), None, Some(instance()), None,
             )?);
             SetWindowDisplayAffinity(window.0, WDA_EXCLUDEFROMCAPTURE)?;
-            let font = GetStockObject(DEFAULT_GUI_FONT);
-            SendMessageW(window.0, WM_SETFONT, Some(WPARAM(font.0 as usize)), None);
+            if !SetWindowSubclass(window.0, Some(paint_status), 1, 0).as_bool() {
+                return Err(Error::from_win32());
+            }
             let _ = ShowWindow(window.0, SW_SHOWNOACTIVATE);
             Ok(window)
         }
@@ -127,7 +134,45 @@ impl StatusWindow {
     fn set_text(&self, message: &str) -> Result<()> {
         let title = wide(message);
         // SAFETY: this is our window; SetWindowText copies the text synchronously.
-        unsafe { SetWindowTextW(self.0, PCWSTR(title.as_ptr())) }
+        unsafe {
+            SetWindowTextW(self.0, PCWSTR(title.as_ptr()))?;
+            let _ = InvalidateRect(Some(self.0), None, false);
+        }
+        Ok(())
+    }
+}
+
+// Keep the native STATIC's text, window styles and accessibility; only its
+// client paint is ours. Default text storage avoids STATIC painting in WM_SETTEXT.
+unsafe extern "system" fn paint_status(
+    hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM, _: usize, _: usize,
+) -> LRESULT {
+    // SAFETY: the subclass runs on the window thread; paint and text buffers
+    // are valid for their synchronous Win32 calls.
+    unsafe {
+        match msg {
+            WM_SETTEXT => DefWindowProcW(hwnd, msg, wparam, lparam),
+            WM_ERASEBKGND => LRESULT(1),
+            WM_PAINT => {
+                let mut paint = PAINTSTRUCT::default();
+                let dc = BeginPaint(hwnd, &mut paint);
+                let mut rect = RECT::default();
+                if !dc.is_invalid() && GetClientRect(hwnd, &mut rect).is_ok() {
+                    let _ = SetDCBrushColor(dc, theme::colorref(theme::SHELL));
+                    FillRect(dc, &rect, HBRUSH(GetStockObject(DC_BRUSH).0));
+                    let mut text = vec![0; GetWindowTextLengthW(hwnd).max(0) as usize + 1];
+                    let len = GetWindowTextW(hwnd, &mut text) as usize;
+                    let previous_font = SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT));
+                    let _ = SetBkMode(dc, TRANSPARENT);
+                    let _ = SetTextColor(dc, theme::colorref(theme::TEXT));
+                    DrawTextW(dc, &mut text[..len], &mut rect, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+                    SelectObject(dc, previous_font);
+                }
+                let _ = EndPaint(hwnd, &paint);
+                LRESULT(0)
+            }
+            _ => DefSubclassProc(hwnd, msg, wparam, lparam),
+        }
     }
 }
 

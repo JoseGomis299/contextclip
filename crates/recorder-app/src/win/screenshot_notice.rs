@@ -3,7 +3,7 @@
 use std::time::{Duration, Instant};
 
 use recorder_interaction::{PreviewPoint, Size};
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     DEFAULT_GUI_FONT, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DrawTextW, GdiFlush,
     GetStockObject, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
@@ -13,6 +13,7 @@ use windows::core::{Error, PCWSTR, Result, w};
 
 use crate::pixels::to_frame;
 use crate::sources::ScreenRect;
+use crate::theme;
 
 use super::layered::{Dib, Kind, Overlay};
 
@@ -22,7 +23,7 @@ const MARGIN: u32 = 16;
 const PADDING: u32 = 10;
 const HEADER: u32 = 36;
 const CLOSE_SIZE: u32 = 26;
-const PREVIEW_WELL: [u8; 4] = [22, 21, 20, 255];
+const PREVIEW_WELL: [u8; 4] = theme::bgra(theme::WELL, 255);
 
 pub(super) struct ScreenshotNotice {
     overlay: Overlay,
@@ -103,14 +104,14 @@ fn paint_card(size: Size, close: ScreenRect, crop: Size, bgra: &[u8], dst: &mut 
             }
         }
     };
-    fill(0, 0, w, h, [65, 61, 58, 255]);
-    fill(1, 1, w - 2, h - 2, [38, 35, 33, 255]);
+    fill(0, 0, w, h, theme::bgra(theme::BORDER, 255));
+    fill(1, 1, w - 2, h - 2, theme::bgra(theme::SHELL, 255));
     let (well_w, well_h) = (w - 2 * PADDING, h - HEADER - PADDING);
     fill(PADDING, HEADER, well_w, well_h, PREVIEW_WELL);
     let (cx, cy) = (close.x as u32, close.y as u32);
-    fill(cx, cy, CLOSE_SIZE, CLOSE_SIZE, [55, 51, 48, 255]);
+    fill(cx, cy, CLOSE_SIZE, CLOSE_SIZE, theme::bgra(theme::CONTROL, 255));
     for i in 0..10 {
-        let ink = [231, 228, 224, 255];
+        let ink = theme::bgra(theme::TEXT, 255);
         fill(cx + 8 + i, cy + 8 + i, 2, 1, ink);
         fill(cx + 17 - i, cy + 8 + i, 2, 1, ink);
     }
@@ -149,7 +150,7 @@ fn draw_title(dib: &mut Dib, close_x: i32) -> Result<()> {
     unsafe {
         let _ = SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT));
         let _ = SetBkMode(dc, TRANSPARENT);
-        let _ = SetTextColor(dc, COLORREF(0x00f3f1ef));
+        let _ = SetTextColor(dc, theme::colorref(theme::TEXT));
         if DrawTextW(dc, &mut text, &mut rect, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX) == 0 {
             return Err(Error::from_win32());
         }
@@ -178,7 +179,7 @@ mod tests {
     }
 
     #[test]
-    fn screenshot_notice_paints_the_crop_in_proportion_inside_the_preview_well() {
+    fn screenshot_notice_visual_identity_preserves_crop_proportions() {
         let size = Size::new(148, 68).unwrap();
         let crop = Size::new(100, 50).unwrap();
         let mut bgra = Vec::new();
@@ -192,11 +193,14 @@ mod tests {
         paint_card(size, close, crop, &bgra, dib.pixels_mut());
         let pixel = |x, y| pixel_offset(size.width(), x, y);
         let pixels = dib.pixels_mut();
+        assert_eq!(pixels[pixel(0, 0)..][..4], [84, 78, 75, 255]);
+        assert_eq!(pixels[pixel(1, 1)..][..4], [40, 39, 39, 255]);
+        assert_eq!(pixels[pixel(close.x as u32, close.y as u32)..][..4], [55, 52, 51, 255]);
         // 128×22 well, 44×22 thumbnail, centred horizontally.
-        assert_eq!(pixels[pixel(51, 36)..][..4], PREVIEW_WELL);
+        assert_eq!(pixels[pixel(51, 36)..][..4], [24, 23, 23, 255]);
         assert_eq!(pixels[pixel(52, 36)..][..4], [0, 0, 117, 255]);
         assert_eq!(pixels[pixel(95, 57)..][..4], [97, 47, 117, 255]);
-        assert_eq!(pixels[pixel(96, 57)..][..4], PREVIEW_WELL);
+        assert_eq!(pixels[pixel(96, 57)..][..4], [24, 23, 23, 255]);
         draw_title(&mut dib, close.x).unwrap();
         let pixels = dib.pixels_mut();
         assert!((1..HEADER).any(|y| {

@@ -58,52 +58,43 @@ use crate::setup_ui::{
     CardLayout, FocusTarget, HitTarget, RectF, SetupLayout, SetupTab, SetupUiState,
 };
 use crate::sources::{AudioOnlyMode, Source, SourceKind};
+use crate::theme;
 
 use super::preview::{CardPreview, PreviewPool, PreviewStatus, Thumbnail, fit};
 
-// Discord-inspired dark palette (Onyx / Charcoal / Blurple).
-const BG_CHROME: D2D1_COLOR_F = rgb(0x1E, 0x1F, 0x22);
-const BG_BODY: D2D1_COLOR_F = rgb(0x2B, 0x2D, 0x31);
-const BG_ACTION_BAR: D2D1_COLOR_F = rgb(0x18, 0x19, 0x1C);
-const BG_CARD: D2D1_COLOR_F = rgb(0x23, 0x24, 0x28);
-const BG_CARD_HOVER: D2D1_COLOR_F = rgb(0x2C, 0x2E, 0x36);
-const BG_CARD_SELECTED: D2D1_COLOR_F = rgb(0x2C, 0x2F, 0x42);
-const BG_WELL: D2D1_COLOR_F = rgb(0x11, 0x12, 0x14);
-const BG_WELL_EMPTY: D2D1_COLOR_F = rgb(0x18, 0x19, 0x1E);
-const BG_PILL: D2D1_COLOR_F = rgb(0x31, 0x33, 0x38);
-const BG_PILL_HOVER: D2D1_COLOR_F = rgb(0x3B, 0x3D, 0x45);
-const BG_CHIP_ON: D2D1_COLOR_F = rgba(0x58, 0x65, 0xF2, 0.20);
-const BG_CHIP_ON_HOVER: D2D1_COLOR_F = rgba(0x58, 0x65, 0xF2, 0.28);
-const BG_GREEN_SOFT: D2D1_COLOR_F = rgba(0x23, 0xA5, 0x5A, 0.16);
-const BG_GLASS: D2D1_COLOR_F = rgba(0x11, 0x12, 0x14, 0.78);
-const BG_BLURPLE_SOFT: D2D1_COLOR_F = rgba(0x58, 0x65, 0xF2, 0.24);
-const BG_BLURPLE_GLASS: D2D1_COLOR_F = rgba(0x58, 0x65, 0xF2, 0.88);
-const BORDER_SUBTLE: D2D1_COLOR_F = rgb(0x38, 0x3A, 0x40);
-const BORDER_CARD: D2D1_COLOR_F = rgb(0x3A, 0x3D, 0x45);
-const BORDER_CARD_HOVER: D2D1_COLOR_F = rgba(0x58, 0x65, 0xF2, 0.58);
-const BORDER_BUTTON: D2D1_COLOR_F = rgb(0x4E, 0x50, 0x58);
-const ACCENT: D2D1_COLOR_F = rgb(0x58, 0x65, 0xF2);
-const ACCENT_HOVER: D2D1_COLOR_F = rgb(0x47, 0x52, 0xC4);
-const ACCENT_ACTIVE: D2D1_COLOR_F = rgb(0x3C, 0x45, 0xA5);
-const ACCENT_DISABLED: D2D1_COLOR_F = rgb(0x3A, 0x3D, 0x4A);
-const ACCENT_TEXT_SOFT: D2D1_COLOR_F = rgb(0xDE, 0xE0, 0xFC);
+// Direct2D consumes straight, normalized RGBA. Media uploads keep their own format.
+const BG_CHROME: D2D1_COLOR_F = solid(theme::SHELL);
+const BG_BODY: D2D1_COLOR_F = solid(theme::WORK_AREA);
+const BG_WELL: D2D1_COLOR_F = solid(theme::WELL);
+const BG_PILL: D2D1_COLOR_F = solid(theme::CONTROL);
+const BG_HOVER: D2D1_COLOR_F = solid(theme::HOVER);
+const BG_SELECTED: D2D1_COLOR_F = solid(theme::SELECTED);
+const BG_GREEN_SOFT: D2D1_COLOR_F = rgba([0x23, 0xA5, 0x5A], 0.16);
+const BG_GLASS: D2D1_COLOR_F = rgba(theme::WELL, 0.88);
+const BORDER: D2D1_COLOR_F = solid(theme::BORDER);
+const BORDER_CARD_HOVER: D2D1_COLOR_F = rgba(theme::ACCENT, 0.58);
+const ACCENT: D2D1_COLOR_F = solid(theme::ACCENT);
+const BG_START: D2D1_COLOR_F = rgb(53, 77, 105);
+const BG_START_HOVER: D2D1_COLOR_F = rgb(60, 85, 114);
+const BG_START_PRESSED: D2D1_COLOR_F = rgb(44, 64, 87);
 const GREEN: D2D1_COLOR_F = rgb(0x23, 0xA5, 0x5A);
 const GREEN_TEXT: D2D1_COLOR_F = rgb(0x7D, 0xE2, 0xA4);
-const TEXT_PRIMARY: D2D1_COLOR_F = rgb(0xF2, 0xF3, 0xF5);
-const TEXT_SECONDARY: D2D1_COLOR_F = rgb(0xB5, 0xBA, 0xC1);
-const TEXT_MUTED: D2D1_COLOR_F = rgb(0x80, 0x84, 0x8E);
-const TEXT_DISABLED: D2D1_COLOR_F = rgb(0x6D, 0x6F, 0x78);
-const WHITE: D2D1_COLOR_F = rgb(0xFF, 0xFF, 0xFF);
-const SCROLL_TRACK: D2D1_COLOR_F = rgba(0xFF, 0xFF, 0xFF, 0.04);
-const SCROLL_THUMB: D2D1_COLOR_F = rgb(0x4E, 0x50, 0x58);
-const SCROLL_THUMB_HOVER: D2D1_COLOR_F = rgb(0x6D, 0x6F, 0x78);
-const FOCUS_RING: D2D1_COLOR_F = rgb(0x94, 0x9C, 0xF7);
+const TEXT_PRIMARY: D2D1_COLOR_F = solid(theme::TEXT);
+const TEXT_SECONDARY: D2D1_COLOR_F = solid(theme::MUTED);
+const TEXT_DISABLED: D2D1_COLOR_F = solid(theme::DISABLED);
+const SCROLL_TRACK: D2D1_COLOR_F = rgba(theme::TEXT, 0.04);
+const SCROLL_THUMB: D2D1_COLOR_F = rgba(theme::MUTED, 0.58);
+const FOCUS_RING: D2D1_COLOR_F = solid(theme::FOCUS);
 
 const fn rgb(r: u8, g: u8, b: u8) -> D2D1_COLOR_F {
-    rgba(r, g, b, 1.0)
+    solid([r, g, b])
 }
 
-const fn rgba(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
+const fn solid(rgb: theme::Rgb) -> D2D1_COLOR_F {
+    rgba(rgb, 1.0)
+}
+
+const fn rgba([r, g, b]: theme::Rgb, a: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F { r: r as f32 / 255.0, g: g as f32 / 255.0, b: b as f32 / 255.0, a }
 }
 
@@ -454,7 +445,7 @@ impl Renderer {
                 &D2D1_ELLIPSE { point: pt(cx, cy), radiusX: 11.0, radiusY: 11.0 },
                 &self.brush,
             );
-            self.draw_checkmark(cx, cy, 4.5, WHITE, 2.0);
+            self.draw_checkmark(cx, cy, 4.5, BG_WELL, 2.0);
         }
     }
 
@@ -495,7 +486,7 @@ impl Renderer {
             // Bottom hairline divider across tab bar.
             self.fill_rect(
                 RectF::xywh(0.0, layout.tab_bar_rect.bottom - 1.0, layout.width, 1.0),
-                BORDER_SUBTLE,
+                BORDER,
             );
 
             for &(tab, rect, count) in &layout.tabs {
@@ -511,10 +502,8 @@ impl Renderer {
                     );
                 }
 
-                let text_color = if active {
+                let text_color = if active || hovered {
                     TEXT_PRIMARY
-                } else if hovered {
-                    rgb(0xDB, 0xDE, 0xE1)
                 } else {
                     TEXT_SECONDARY
                 };
@@ -529,12 +518,12 @@ impl Renderer {
                 let count_str = count.to_string();
                 let count_w = if count >= 10 { 26.0 } else { 22.0 };
                 let count_rect = RectF::xywh(rect.right - count_w - 8.0, icon_cy - 9.0, count_w, 18.0);
-                self.fill_round(count_rect, 9.0, if active { BG_BLURPLE_SOFT } else { BG_PILL });
+                self.fill_round(count_rect, 9.0, if active { BG_SELECTED } else { BG_PILL });
                 self.draw_text(
                     &count_str,
                     &self.fonts.badge,
                     count_rect,
-                    if active { ACCENT_TEXT_SOFT } else { TEXT_MUTED },
+                    if active { ACCENT } else { TEXT_SECONDARY },
                 );
 
                 if active {
@@ -629,7 +618,7 @@ impl Renderer {
                     SetupTab::Applications => "No open application windows found",
                     SetupTab::Audio => "No audio-only sources available",
                 };
-                self.draw_text(empty_msg, &self.fonts.center_muted, layout.viewport_rect, TEXT_MUTED);
+                self.draw_text(empty_msg, &self.fonts.center_muted, layout.viewport_rect, TEXT_SECONDARY);
             } else {
                 for card in &layout.cards {
                     if !card.rect.intersects(layout.viewport_rect) {
@@ -661,7 +650,7 @@ impl Renderer {
                     state.hover,
                     Some(HitTarget::ScrollbarThumb | HitTarget::ScrollbarTrack)
                 ) || state.pressed == Some(HitTarget::ScrollbarThumb);
-                self.fill_round(thumb, 4.0, if active { SCROLL_THUMB_HOVER } else { SCROLL_THUMB });
+                self.fill_round(thumb, 4.0, if active { TEXT_SECONDARY } else { SCROLL_THUMB });
             }
 
             self.ctx.PopAxisAlignedClip();
@@ -681,18 +670,18 @@ impl Renderer {
         icon: Option<&ID2D1Bitmap1>,
     ) {
         let bg = if selected {
-            BG_CARD_SELECTED
+            BG_SELECTED
         } else if hovered {
-            BG_CARD_HOVER
+            BG_PILL
         } else {
-            BG_CARD
+            BG_CHROME
         };
         let border = if selected {
             ACCENT
         } else if hovered {
             BORDER_CARD_HOVER
         } else {
-            BORDER_CARD
+            BORDER
         };
 
         unsafe {
@@ -707,7 +696,7 @@ impl Renderer {
                 card.thumb_rect.bottom - 2.0,
             );
             let has_live_image = bitmap.is_some();
-            self.fill_round(well, 7.0, if has_live_image { BG_WELL } else { BG_WELL_EMPTY });
+            self.fill_round(well, 7.0, BG_WELL);
 
             if let Some(bmp) = bitmap {
                 let bmp_size = bmp.GetPixelSize();
@@ -796,8 +785,8 @@ impl Renderer {
             let badge_y = well.top + 8.0;
             if matches!(source.kind, SourceKind::Monitor { primary: true }) {
                 let p_rect = RectF::xywh(badge_x, badge_y, 62.0, 20.0);
-                self.fill_round(p_rect, 6.0, BG_BLURPLE_GLASS);
-                self.draw_text("PRIMARY", &self.fonts.badge, p_rect, WHITE);
+                self.fill_round(p_rect, 6.0, BG_GLASS);
+                self.draw_text("PRIMARY", &self.fonts.badge, p_rect, TEXT_PRIMARY);
                 badge_x += 68.0;
             }
             if has_live_image {
@@ -839,7 +828,7 @@ impl Renderer {
                     SetupTab::of_source(source),
                     icon_box.left + 14.0,
                     icon_box.top + 14.0,
-                    if selected { ACCENT_TEXT_SOFT } else { TEXT_SECONDARY },
+                    if selected { ACCENT } else { TEXT_SECONDARY },
                 );
             }
 
@@ -877,18 +866,18 @@ impl Renderer {
             AudioOnlyMode::System => ("System Audio", "Record desktop & app audio\nwithout your microphone"),
         };
         let bg = if selected {
-            BG_CARD_SELECTED
+            BG_SELECTED
         } else if hovered {
-            BG_CARD_HOVER
+            BG_PILL
         } else {
-            BG_CARD
+            BG_CHROME
         };
         let border = if selected {
             ACCENT
         } else if hovered {
             BORDER_CARD_HOVER
         } else {
-            BORDER_CARD
+            BORDER
         };
 
         unsafe {
@@ -900,12 +889,12 @@ impl Renderer {
 
             let cx = card.rect.left + card.rect.width() * 0.5;
             let icon_cy = card.rect.top + 64.0;
-            self.set_color(if selected { BG_BLURPLE_SOFT } else { BG_PILL });
+            self.set_color(if selected { BG_CHROME } else { BG_PILL });
             self.ctx.FillEllipse(
                 &D2D1_ELLIPSE { point: pt(cx, icon_cy), radiusX: 30.0, radiusY: 30.0 },
                 &self.brush,
             );
-            let icon_color = if selected { ACCENT_TEXT_SOFT } else { TEXT_PRIMARY };
+            let icon_color = if selected { ACCENT } else { TEXT_PRIMARY };
             match mode {
                 AudioOnlyMode::Microphone => self.draw_mic_icon(cx, icon_cy, icon_color),
                 AudioOnlyMode::MicrophoneAndSystem => {
@@ -1040,7 +1029,7 @@ impl Renderer {
             self.fill_rect(layout.options_band, BG_CHROME);
             self.fill_rect(
                 RectF::xywh(0.0, layout.options_band.top, layout.width, 1.0),
-                BORDER_SUBTLE,
+                BORDER,
             );
 
             // Row 1: Quality segmented control (Screens / Applications) OR audio-only info strip.
@@ -1049,13 +1038,14 @@ impl Renderer {
             {
                 self.draw_text("Quality", &self.fonts.label_right, q_label, TEXT_SECONDARY);
                 self.fill_round(q_group, 8.0, BG_WELL);
-                self.stroke_round(q_group, 8.0, 1.0, BORDER_SUBTLE);
+                self.stroke_round(q_group, 8.0, 1.0, BORDER);
                 for (quality, rect) in pills {
                     let active = state.quality == quality;
                     let hovered = state.hover == Some(HitTarget::Quality(quality));
                     let focused = state.focus == FocusTarget::Quality(quality);
                     if active {
-                        self.fill_round(rect, 6.0, ACCENT);
+                        self.fill_round(rect, 6.0, BG_SELECTED);
+                        self.stroke_round(rect, 6.0, 1.0, ACCENT);
                     } else if hovered {
                         self.fill_round(rect, 6.0, BG_PILL);
                     }
@@ -1068,7 +1058,7 @@ impl Renderer {
                         label,
                         &self.fonts.button,
                         rect,
-                        if active { WHITE } else { TEXT_SECONDARY },
+                        if active { TEXT_PRIMARY } else { TEXT_SECONDARY },
                     );
                     if focused {
                         self.stroke_round(rect, 6.0, 1.5, FOCUS_RING);
@@ -1102,20 +1092,14 @@ impl Renderer {
             for chip in &layout.option_chips {
                 let hovered = state.hover == Some(HitTarget::Option(chip.control));
                 let focused = state.focus == FocusTarget::Option(chip.control);
-                let bg = if chip.checked {
-                    if hovered { BG_CHIP_ON_HOVER } else { BG_CHIP_ON }
-                } else if hovered {
-                    BG_PILL_HOVER
+                let bg = if hovered {
+                    BG_HOVER
+                } else if chip.checked {
+                    BG_SELECTED
                 } else {
                     BG_PILL
                 };
-                let border = if chip.checked {
-                    ACCENT
-                } else if hovered {
-                    BORDER_BUTTON
-                } else {
-                    BORDER_SUBTLE
-                };
+                let border = if chip.checked { ACCENT } else { BORDER };
                 self.fill_round(chip.rect, 8.0, bg);
                 self.stroke_round(chip.rect, 8.0, 1.0, border);
 
@@ -1128,9 +1112,9 @@ impl Renderer {
                         &D2D1_ELLIPSE { point: pt(dot_cx, dot_cy), radiusX: 7.5, radiusY: 7.5 },
                         &self.brush,
                     );
-                    self.draw_checkmark(dot_cx, dot_cy, 3.2, WHITE, 1.6);
+                    self.draw_checkmark(dot_cx, dot_cy, 3.2, BG_WELL, 1.6);
                 } else {
-                    self.set_color(TEXT_MUTED);
+                    self.set_color(TEXT_SECONDARY);
                     self.ctx.DrawEllipse(
                         &D2D1_ELLIPSE { point: pt(dot_cx, dot_cy), radiusX: 7.0, radiusY: 7.0 },
                         &self.brush,
@@ -1152,10 +1136,10 @@ impl Renderer {
                 }
             }
 
-            self.fill_rect(layout.action_band, BG_ACTION_BAR);
+            self.fill_rect(layout.action_band, BG_WELL);
             self.fill_rect(
                 RectF::xywh(0.0, layout.action_band.top, layout.width, 1.0),
-                BORDER_SUBTLE,
+                BORDER,
             );
 
             let summary = match state.selected_source(sources) {
@@ -1181,9 +1165,9 @@ impl Renderer {
             self.fill_round(
                 layout.cancel_rect,
                 8.0,
-                if cancel_hover { BG_PILL_HOVER } else { BG_PILL },
+                if cancel_hover { BG_HOVER } else { BG_PILL },
             );
-            self.stroke_round(layout.cancel_rect, 8.0, 1.0, BORDER_BUTTON);
+            self.stroke_round(layout.cancel_rect, 8.0, 1.0, BORDER);
             self.draw_text("Cancel", &self.fonts.button, layout.cancel_rect, TEXT_PRIMARY);
             if state.focus == FocusTarget::Cancel {
                 self.draw_focus_ring(layout.cancel_rect, 2.0, 9.5);
@@ -1193,13 +1177,13 @@ impl Renderer {
             let start_hover = can_start && state.hover == Some(HitTarget::Start);
             let start_pressed = can_start && state.pressed == Some(HitTarget::Start);
             let start_bg = if !can_start {
-                ACCENT_DISABLED
+                BG_PILL
             } else if start_pressed {
-                ACCENT_ACTIVE
+                BG_START_PRESSED
             } else if start_hover {
-                ACCENT_HOVER
+                BG_START_HOVER
             } else {
-                ACCENT
+                BG_START
             };
             self.fill_round(layout.start_rect, 8.0, start_bg);
             self.set_color(if can_start { rgb(0xFF, 0x5C, 0x5C) } else { TEXT_DISABLED });
@@ -1224,7 +1208,7 @@ impl Renderer {
                 "Start Recording",
                 &self.fonts.button,
                 start_label,
-                if can_start { WHITE } else { TEXT_DISABLED },
+                if can_start { TEXT_PRIMARY } else { TEXT_DISABLED },
             );
             if state.focus == FocusTarget::Start {
                 self.draw_focus_ring(layout.start_rect, 2.0, 9.5);

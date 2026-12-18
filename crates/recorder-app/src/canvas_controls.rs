@@ -3,6 +3,7 @@
 use recorder_interaction::{Color, FramePoint, Mark, PixelRect, PreviewPoint, RgbaLayer, Size, render_marks};
 
 use crate::canvas::{Brush, PALETTE, ToolKind};
+use crate::theme;
 use crate::config::Config;
 use crate::pixels::blend_over;
 use crate::sources::ScreenRect;
@@ -231,24 +232,29 @@ impl PanelGrid {
         let logical = Self { compact: false, ..self };
         let size = Size::new(logical.width(), logical.height(view.menu)).expect("non-empty");
         let stride = size.width() as usize;
+        // Compact panels sample past the first logical pixel on the top and left.
+        let outline = if self.compact { 2 } else { 1 };
         let mut pixels = Vec::with_capacity(stride * size.height() as usize * 4);
         for y in 0..size.height() {
             for x in 0..size.width() {
-                let edge = x == 0 || y == 0 || x + 1 == size.width() || y + 1 == size.height();
-                pixels.extend_from_slice(if edge { &[82, 82, 91, 255] } else { &[24, 24, 27, 255] });
+                let edge = x < outline || y < outline || x + outline >= size.width() || y + outline >= size.height();
+                pixels.extend_from_slice(&theme::rgba(if edge { theme::BORDER } else { theme::SHELL }, 255));
             }
         }
         let mut icons = Vec::new();
         for (item, rect) in logical.items(view) {
             let enabled = view.enabled(item);
-            let fill = if view.selected(item) { [60, 67, 83, 255] }
-                else if view.hovered == Some(item) && enabled { [63, 63, 70, 255] }
-                else { [39, 39, 42, 255] };
+            let selected = view.selected(item);
+            let fill = theme::rgba(if !enabled { theme::SHELL }
+                else if view.hovered == Some(item) { theme::HOVER }
+                else if selected { theme::SELECTED }
+                else { theme::CONTROL }, 255);
             for y in 0..BUTTON {
                 for x in 0..BUTTON {
-                    let edge = x == 0 || y == 0 || x + 1 == BUTTON || y + 1 == BUTTON;
+                    let edge = x < outline || y < outline || x + outline >= BUTTON || y + outline >= BUTTON;
                     let pixel = ((rect.y + y) as usize * stride + (rect.x + x) as usize) * 4;
-                    let rgba = if edge && view.focused == Some(item) { [211, 224, 252, 255] }
+                    let rgba = if edge && view.focused == Some(item) { theme::rgba(theme::FOCUS, 255) }
+                        else if edge && selected { theme::rgba(theme::ACCENT, 255) }
                         else if let PaletteItem::Channel(channel) = item {
                             slider_pixel(channel, view.brush.color(), x, y).unwrap_or(fill)
                         } else { fill };
@@ -261,7 +267,7 @@ impl PanelGrid {
             icons.extend(icon(item, rect.x, rect.y, &view, enabled));
             if !item.options().is_empty() {
                 let at = |x, y| FramePoint { x: rect.x + x, y: rect.y + y };
-                icons.push(Mark::Pen { color: Color { r: 181, g: 181, b: 193 }, width: 1,
+                icons.push(Mark::Pen { color: theme::ink(theme::MUTED), width: 1,
                     points: vec![at(27, 27), at(30, 30), at(33, 27)] });
             }
         }
@@ -338,7 +344,7 @@ fn slider_value(x: u32, width: u32, inset: u32) -> u8 {
 fn slider_pixel(channel: RgbChannel, color: Color, x: u32, y: u32) -> Option<[u8; 4]> {
     let thumb = TRACK_INSET + (u32::from(channel.value(color)) * (BUTTON - 2 * TRACK_INSET - 1) + 127) / 255;
     if (12..24).contains(&y) && x.abs_diff(thumb) <= 1 {
-        Some([244, 244, 245, 255])
+        Some(theme::rgba(theme::TEXT, 255))
     } else if (16..20).contains(&y) && (TRACK_INSET..BUTTON - TRACK_INSET).contains(&x) {
         let tone = channel.with_value(Color { r: 24, g: 24, b: 24 }, slider_value(x, BUTTON, TRACK_INSET).max(64));
         Some([tone.r, tone.g, tone.b, 255])
@@ -357,7 +363,7 @@ pub(crate) fn pencil(x: u32, y: u32, color: Color) -> [Mark; 2] {
 }
 
 fn icon(item: PaletteItem, left: u32, top: u32, view: &PanelView, enabled: bool) -> Vec<Mark> {
-    let white = if enabled { Color { r: 255, g: 255, b: 255 } } else { Color { r: 105, g: 105, b: 110 } };
+    let white = theme::ink(if enabled { theme::TEXT } else { theme::DISABLED });
     let at = |x: u32, y: u32| FramePoint { x: left + x, y: top + y };
     let c = BUTTON / 2;
     let m = c;
@@ -436,7 +442,7 @@ const DIGITS: [[u8; 5]; 10] = [
     [0b111, 0b101, 0b111, 0b001, 0b111],
 ];
 
-/// Draws `value` in white, doubled glyphs, centred in the button at `left`.
+/// Draws `value` in doubled glyphs, centred in the button at `left`.
 fn draw_number(pixels: &mut [u8], stride: usize, left: u32, top: u32, value: u32) {
     const SCALE: u32 = 2;
     let text = value.to_string();
@@ -455,7 +461,7 @@ fn draw_number(pixels: &mut [u8], stride: usize, left: u32, top: u32, value: u32
                         let x = start + n as u32 * advance + col * SCALE + dx;
                         let y = top + row as u32 * SCALE + dy;
                         let i = (y as usize * stride + x as usize) * 4;
-                        pixels[i..i + 4].copy_from_slice(&[255; 4]);
+                        pixels[i..i + 4].copy_from_slice(&theme::rgba(theme::TEXT, 255));
                     }
                 }
             }

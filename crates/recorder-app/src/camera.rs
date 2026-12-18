@@ -4,6 +4,7 @@
 use recorder_interaction::{RgbaLayer, Size};
 
 use crate::mapping::SourceMapping;
+use crate::theme;
 use crate::sources::ScreenRect;
 
 /// Initial PiP box dimensions (16:9).
@@ -437,12 +438,12 @@ pub fn render_camera_window_into(
     assert_eq!(out.len(), w as usize * h as usize * 4, "camera window buffer size");
     let radius = if fullscreen { 0 } else { PIP_CORNER_RADIUS };
     let border_px = if fullscreen { 0 } else { 2 };
-    let border_bgra: [u8; 4] = if hovered.is_some_and(CameraHit::is_resize) {
-        [248, 189, 56, 255] // sky-400 accent when hovering a resize edge/corner
+    let border_bgra = if hovered.is_some_and(CameraHit::is_resize) {
+        theme::bgra(theme::FOCUS, 255)
     } else if hovered.is_some() {
-        [240, 232, 226, 235]
+        theme::bgra(theme::TEXT, 235)
     } else {
-        [210, 200, 195, 190]
+        theme::bgra(theme::MUTED, 190)
     };
     let premul_border = [
         ((u32::from(border_bgra[0]) * u32::from(border_bgra[3]) + 127) / 255) as u8,
@@ -484,7 +485,7 @@ pub fn render_camera_window_into(
         }
     } else {
         // Warmup card before the first camera frame arrives.
-        let card: [u8; 4] = [34, 24, 20, 235];
+        let card = theme::bgra(theme::WORK_AREA, 235);
         let premul_card = [
             ((u32::from(card[0]) * u32::from(card[3]) + 127) / 255) as u8,
             ((u32::from(card[1]) * u32::from(card[3]) + 127) / 255) as u8,
@@ -510,7 +511,7 @@ pub fn render_camera_window_into(
                 let dy = y as i32 - my;
                 let dist_sq = dx * dx + dy * dy;
                 if dist_sq <= ring_outer_sq && dist_sq >= ring_inner_sq {
-                    out[d..d + 4].copy_from_slice(&[200, 175, 145, 255]);
+                    out[d..d + 4].copy_from_slice(&theme::bgra(theme::MUTED, 255));
                 } else {
                     out[d..d + 4].copy_from_slice(&premul_card);
                 }
@@ -672,4 +673,24 @@ fn composite_camera(
 
     let painted = Painted { x0: clip_x0, y0: clip_y0, x1: clip_x1, y1: clip_y1 };
     RgbaLayer::from_pixels(mapping.frame(), pixels).map(|layer| (layer, painted))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn camera_visual_identity_leaves_frame_pixels_unchanged() {
+        let size = Size::new(64, 48).unwrap();
+        let top = size.width() as usize / 2 * 4;
+        let center = (size.width() as usize * (size.height() as usize / 2) + size.width() as usize / 2) * 4;
+        let warmup = render_camera_window(None, size, false, None);
+        assert_eq!(&warmup[center..center + 4], &[45, 38, 33, 235], "premultiplied BGRA");
+        let frame = CameraFrame { width: 1, height: 1, rgba: vec![11, 59, 201, 255] };
+        let pip = render_camera_window(Some(&frame), size, false, None);
+        let full = render_camera_window(Some(&frame), size, true, None);
+        assert_eq!(&pip[top..top + 4], &[137, 133, 131, 190]);
+        assert_eq!(&pip[center..center + 4], &[201, 59, 11, 255]);
+        assert!(full.chunks_exact(4).all(|p| p == [201, 59, 11, 255]));
+    }
 }
