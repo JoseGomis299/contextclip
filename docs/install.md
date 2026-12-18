@@ -2,7 +2,21 @@
 
 `scripts/install.ps1` installs Video Prompting for the current Windows user and registers it with the AI clients it finds. It runs on Windows PowerShell 5.1 and PowerShell 7+.
 
-## One command
+## One command (no clone)
+
+The installer script itself ships in every GitHub release. This downloads the latest release installer and runs it; the installer then downloads the matching `video-prompting-windows-x64.zip` and verifies its SHA-256:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -Command "& ([scriptblock]::Create((irm https://github.com/JoseGomis299/video-prompting/releases/latest/download/install.ps1)))"
+```
+
+Add installer options after the closing parentheses, for example `-Whisper`:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -Command "& ([scriptblock]::Create((irm https://github.com/JoseGomis299/video-prompting/releases/latest/download/install.ps1))) -Whisper"
+```
+
+`https://raw.githubusercontent.com/JoseGomis299/video-prompting/main/scripts/install.ps1` serves the same script from `main` if you prefer the repository copy.
 
 From a clone (builds with Rust):
 
@@ -10,20 +24,24 @@ From a clone (builds with Rust):
 powershell -ExecutionPolicy Bypass -File scripts\install.ps1
 ```
 
-Without a clone, once a GitHub release with the asset below has been published:
+Add `-Whisper` for local transcription, `-Update` to install the latest release instead of building, or `-WhatIf` to see the plan without changing anything. Restart your AI clients afterwards.
+
+## Update
+
+Rerun the same one-command installer. Every clone-less run downloads the latest GitHub release, verifies the SHA-256, and updates only the files and client registrations that changed. Inside a clone, pass `-Update` to force the same release path and skip `cargo build`:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -Command "& ([scriptblock]::Create((irm https://raw.githubusercontent.com/JoseGomis299/video-prompting/main/scripts/install.ps1)))"
+powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -Update
 ```
 
-Add `-Whisper` for local transcription, or `-WhatIf` to see the plan without changing anything. Restart your AI clients afterwards.
+`-Update` uses the latest release unless `-Version <tag>` or `-ReleaseDir <folder>` is given, and cannot be combined with `-Source build`. Release installs store `release.json` in the install root and report both versions (`Updating installed release 0.0.1 -> 0.1.0`). Rerunning the same version reports every item as `unchanged` and leaves files, client configs and backups untouched.
 
 ## What it does
 
 1. **Binaries.**
-   - **From a clone** (`scripts\install.ps1` next to `Cargo.toml`): runs `cargo build --workspace --release` and uses `target\release`. `-NoBuild` reuses an existing build.
+   - **From a clone** (`scripts\install.ps1` next to `Cargo.toml`): runs `cargo build --workspace --release` and uses `target\release`. `-NoBuild` reuses an existing build, and `-Update` skips the build and uses the release assets instead.
    - **Otherwise**: downloads `video-prompting-windows-x64.zip` and `video-prompting-windows-x64.zip.sha256` from the GitHub release (`-Version latest` by default). It verifies the SHA-256 before extracting and refuses to install on a mismatch.
-2. **Install.** Copies `video-prompting.exe` and `video-prompting-mcp.exe` to `%LOCALAPPDATA%\video-prompting\bin`. The Pi extension (without tests) goes to `...\extensions\pi-video-prompting` and the `interpret-recordings` skill to `...\skills\interpret-recordings`. Identical files are not copied again. If a binary is in use, close Video Prompting from the tray and rerun.
+2. **Install.** Copies `video-prompting.exe` and `video-prompting-mcp.exe` to `%LOCALAPPDATA%\video-prompting\bin`. The Pi extension (without tests) goes to `...\extensions\pi-video-prompting` and the `interpret-recordings` skill to `...\skills\interpret-recordings`; release installs also copy `release.json` to the install root. Identical files are not copied again. If a binary is in use, close Video Prompting from the tray and rerun.
 3. **Whisper (optional, `-Whisper`).** Runs the existing [`scripts/install-whisper.ps1`](../scripts/install-whisper.ps1) with `-Model <-WhisperModel>` and `-Backend <-WhisperBackend>` (defaults `tiny`, `auto`). See the README's Whisper section.
 4. **Clients.** Registers the stdio MCP server `video-prompting` → `%LOCALAPPDATA%\video-prompting\bin\video-prompting-mcp.exe` with every detected client, and installs the skill where the client supports skills. The MCP server finds `video-prompting.exe` next to itself, so no environment variables are written.
 
@@ -35,6 +53,7 @@ The installer prints a summary table (client, item, status, detail). Status is o
 |---|---|
 | `-Clients auto\|all\|none\|<list>` | `auto` (default) = every detected client; list from `pi`, `opencode`, `codex`, `antigravity`, `claude` (aliases `gentle-shell`, `agy`, `claude-code`), e.g. `-Clients claude,codex`. |
 | `-Source auto\|build\|release` | `auto`: build from a clone, otherwise download. |
+| `-Update` | Force the release path (latest by default) even inside a clone; equivalent to `-Source release` and incompatible with `-Source build`. |
 | `-Version <tag>` / `-Repository owner/name` | Release to download (default `latest` from `JoseGomis299/video-prompting`). |
 | `-ReleaseDir <folder>` | Use a local copy of the zip (+ `.sha256`) instead of downloading. |
 | `-Sha256 <hex>` | Pin the expected zip hash. This overrides the `.sha256` file. |
@@ -42,7 +61,7 @@ The installer prints a summary table (client, item, status, detail). Status is o
 | `-NoBuild` | From a clone, skip `cargo build` and use `target\release` as is. |
 | `-Whisper`, `-WhisperModel tiny\|small\|turbo`, `-WhisperBackend auto\|cpu\|cuda` | Also run `install-whisper.ps1`. |
 | `-WhatIf` | Print the plan; build, download, write and client CLIs are all skipped. |
-| `-Uninstall` | Remove the registrations, the skill copies that still match the installed copy, and the exact files and folders the installer copied (`bin\video-prompting.exe`, `bin\video-prompting-mcp.exe`, `extensions\pi-video-prompting`, `skills\interpret-recordings`). `bin`, `extensions` and `skills` are deleted only when nothing else is left in them, so a custom `-InstallDir` keeps your own files. The `whisper` folder and backups are kept. |
+| `-Uninstall` | Remove the registrations, the skill copies that still match the installed copy, and the exact files and folders the installer copied (`bin\video-prompting.exe`, `bin\video-prompting-mcp.exe`, `extensions\pi-video-prompting`, `skills\interpret-recordings`, `release.json`). `bin`, `extensions` and `skills` are deleted only when nothing else is left in them, so a custom `-InstallDir` keeps your own files. The `whisper` folder and backups are kept. |
 
 **Safety**
 
@@ -80,9 +99,16 @@ Notes:
 ```text
 target\package\video-prompting-windows-x64.zip
 target\package\video-prompting-windows-x64.zip.sha256   # "<sha256>  video-prompting-windows-x64.zip"
+target\package\install.ps1                              # copy of scripts\install.ps1
 ```
 
-Zip layout: `bin\video-prompting.exe`, `bin\video-prompting-mcp.exe`, `extensions\pi-video-prompting\*` (no tests), `skills\interpret-recordings\*`, `scripts\install-whisper.ps1`, `release.json`. The script does not publish. To publish, upload both files to a GitHub release yourself, for example with `gh release upload <tag> target\package\video-prompting-windows-x64.zip target\package\video-prompting-windows-x64.zip.sha256`. The installer's default `-Version latest` downloads from `releases/latest/download/`.
+Zip layout: `bin\video-prompting.exe`, `bin\video-prompting-mcp.exe`, `extensions\pi-video-prompting\*` (no tests), `skills\interpret-recordings\*`, `scripts\install-whisper.ps1`, `release.json`. The script does not publish. To publish, upload all three files to a GitHub release yourself, for example:
+
+```powershell
+gh release create v0.1.0 target\package\video-prompting-windows-x64.zip target\package\video-prompting-windows-x64.zip.sha256 target\package\install.ps1 --title "Video Prompting v0.1.0" --notes "Initial Windows release"
+```
+
+The installer's default `-Version latest` and the one-command URL both read from `releases/latest/download/`.
 
 ## Tests
 
