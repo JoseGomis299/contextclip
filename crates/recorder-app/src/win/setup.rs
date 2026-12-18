@@ -31,6 +31,7 @@ use crate::control::Decision;
 use crate::remote_setup::{SetupAnswer, SetupChecks};
 use crate::setup_ui::{
     DEFAULT_HEIGHT, DEFAULT_WIDTH, SetupEffects, SetupEvent, SetupKey, SetupOutcome, SetupSession,
+    camera_preview_shown,
 };
 use crate::sources::{ScreenRect, Source};
 use crate::theme;
@@ -96,17 +97,11 @@ impl<'a> Modal<'a> {
         let (Some(renderer), Some(pool)) = (renderer_guard.as_mut(), preview_guard.as_ref()) else {
             return;
         };
-        let camera = session.camera_preview_source().map(|(index, source)| {
-            let frame_size = match pool.card(index) {
-                Some(preview::CardPreview::Image { frame, .. }) =>
-                    Size::new(frame.source_size.Width as u32, frame.source_size.Height as u32),
-                _ => None,
-            };
-            let bounds = desktop::current_bounds(source, frame_size);
+        let camera = self.camera_pip(Some(pool)).map(|(bounds, rect)| {
             let frame = self.camera_capture.borrow().as_ref()
                 .and_then(|capture| capture.as_ref().ok())
                 .and_then(|capture| capture.latest_frame().1);
-            render::CameraPip { bounds, rect: (self.camera.placement)(bounds), frame }
+            render::CameraPip { bounds, rect, frame }
         });
         if renderer
             .draw(self.sources, session.state(), session.layout(), pool, camera)
@@ -124,10 +119,27 @@ impl<'a> Modal<'a> {
         }
     }
 
+    /// Source bounds and PiP rectangle when the selected preview draws the camera.
+    fn camera_pip(&self, pool: Option<&preview::PreviewPool>) -> Option<(ScreenRect, ScreenRect)> {
+        let session = self.session.borrow();
+        let (index, source) = session.camera_preview_source()?;
+        let frame_size = match pool.and_then(|pool| pool.card(index)) {
+            Some(preview::CardPreview::Image { frame, .. }) =>
+                Size::new(frame.source_size.Width as u32, frame.source_size.Height as u32),
+            _ => None,
+        };
+        let bounds = desktop::current_bounds(source, frame_size);
+        let rect = (self.camera.placement)(bounds);
+        camera_preview_shown(bounds, rect).then_some((bounds, rect))
+    }
+
+    /// Owns the webcam only while the PiP is drawn on the selected source.
     fn sync_camera(&self, hwnd: HWND) {
-        let wanted = self.session.borrow().camera_preview_source().is_some()
-            // SAFETY: this is the current modal on its UI thread.
-            && unsafe { IsWindowVisible(hwnd).as_bool() };
+        // SAFETY: this is the current modal on its UI thread.
+        let wanted = unsafe { IsWindowVisible(hwnd).as_bool() } && {
+            let preview = self.preview.try_borrow().ok();
+            self.camera_pip(preview.as_ref().and_then(|preview| preview.as_ref())).is_some()
+        };
         let mut capture = self.camera_capture.borrow_mut();
         if wanted {
             if capture.is_none() {
@@ -214,7 +226,7 @@ impl<'a> Modal<'a> {
 
     fn close(&self, hwnd: HWND) {
         self.tooltip.borrow_mut().hide();
-        // Join the capture thread before handing Start back to the recorder.
+        // Stop the preview camera; the recording camera waits for its release.
         self.camera_capture.borrow_mut().take();
         if let Ok(preview) = self.preview.try_borrow()
             && let Some(pool) = preview.as_ref()
@@ -557,6 +569,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             }
             WM_TIMER if wparam.0 == TIMER => {
                 modal.dispatch(hwnd, SetupEvent::TimerTick);
+                if modal.is_running() {
+                    // A moved source window can bring the PiP onto or off it.
+                    modal.sync_camera(hwnd);
+                }
                 modal.poll_camera();
                 if modal.is_running()
                     && let Some(pool) = modal.preview.borrow_mut().as_mut()
@@ -750,7 +766,11 @@ mod tests {
             dpi: Cell::new(96.0),
             renderer: RefCell::new(None),
             tooltip: RefCell::default(),
-            camera: PreviewCamera { device: None, placement: &|bounds| bounds },
+            // Overlaps the 1920x1080 display, not the 1280x720 app windows.
+            camera: PreviewCamera {
+                device: None,
+                placement: &|_| ScreenRect { x: 1576, y: 836, width: 320, height: 180 },
+            },
             camera_capture: RefCell::default(),
             camera_sequence: Cell::new(0),
             preview: RefCell::new(None),
@@ -811,9 +831,22 @@ mod tests {
         send_click(hwnd.0, cam_rect);
         assert!(modal.session.borrow().state().checks.camera, "camera click must toggle");
 
+        // The sentinel stands in for an open webcam so no hardware is touched.
+        modal.camera_capture.replace(Some(Err("test sentinel".into())));
+        unsafe {
+            let _ = SetWindowPos(hwnd.0, None, -32000, -32000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            let _ = ShowWindow(hwnd.0, SW_SHOWNOACTIVATE);
+        }
+        modal.sync_camera(hwnd.0);
+        assert!(modal.camera_capture.borrow().is_some(), "display overlaps PiP");
+
         let apps_tab_rect = modal.session.borrow().layout().tabs[SetupTab::Applications.index()].1;
         send_click(hwnd.0, apps_tab_rect);
         assert_eq!(modal.session.borrow().state().tab, SetupTab::Applications, "tab click must switch to Applications");
+        assert!(modal.camera_capture.borrow().is_none(), "app window hides PiP");
+        unsafe {
+            let _ = ShowWindow(hwnd.0, SW_HIDE);
+        }
 
         let second_win_rect = modal
             .session

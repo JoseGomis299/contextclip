@@ -119,6 +119,12 @@ pub fn camera_preview_rect(source: ScreenRect, image: RectF, pip: ScreenRect) ->
     rect.intersects(image).then_some(rect)
 }
 
+/// Whether the source's preview draws the PiP at all, so setup needs the webcam.
+pub fn camera_preview_shown(source: ScreenRect, pip: ScreenRect) -> bool {
+    let image = RectF::xywh(0.0, 0.0, source.width as f32, source.height as f32);
+    camera_preview_rect(source, image, pip).is_some()
+}
+
 /// Bottom-dock toggle buttons.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum OptionControl {
@@ -187,7 +193,7 @@ pub struct SetupLayout {
     pub height: f32,
     pub header_rect: RectF,
     pub tab_bar_rect: RectF,
-    pub tabs: [(SetupTab, RectF, usize); 3],
+    pub tabs: [(SetupTab, RectF); 3],
     pub viewport_rect: RectF,
     pub cards: Vec<CardLayout>,
     pub columns: usize,
@@ -219,7 +225,7 @@ impl SetupLayout {
         if self.cancel_rect.contains(x, y) {
             return Some(HitTarget::Cancel);
         }
-        for &(tab, rect, _) in &self.tabs {
+        for &(tab, rect) in &self.tabs {
             if rect.contains(x, y) {
                 return Some(HitTarget::Tab(tab));
             }
@@ -804,17 +810,12 @@ fn compute_layout(sources: &[Source], state: &SetupUiState, width: f32, height: 
     let tab_bar_rect = RectF::xywh(0.0, HEADER_H, width, TAB_BAR_H);
 
     // 3 Discord-style tabs across the top bar (Screens, Applications, Audio).
-    let tab_counts = [
-        sources.iter().filter(|s| SetupTab::Screens.matches(s)).count(),
-        sources.iter().filter(|s| SetupTab::Applications.matches(s)).count(),
-        sources.iter().filter(|s| SetupTab::Audio.matches(s)).count(),
-    ];
-    let tab_widths = [132.0_f32, 162.0_f32, 122.0_f32];
+    let tab_widths = [106.0_f32, 136.0_f32, 96.0_f32];
     let mut tab_x = pad;
-    let mut tabs = [(SetupTab::Screens, RectF::default(), 0); 3];
+    let mut tabs = [(SetupTab::Screens, RectF::default()); 3];
     for (i, tab) in SetupTab::ALL.into_iter().enumerate() {
         let w = tab_widths[i];
-        tabs[i] = (tab, RectF::xywh(tab_x, HEADER_H + 4.0, w, TAB_BAR_H - 4.0), tab_counts[i]);
+        tabs[i] = (tab, RectF::xywh(tab_x, HEADER_H + 4.0, w, TAB_BAR_H - 4.0));
         tab_x += w + 12.0;
     }
 
@@ -1189,6 +1190,15 @@ mod tests {
 
         let default = crate::camera::CameraOverlayState::new(source).rect();
         assert_eq!(camera_preview_rect(source, image, default), Some(RectF::xywh(334.0, 214.0, 80.0, 45.0)));
+    }
+
+    #[test]
+    fn camera_preview_is_shown_only_where_the_pip_lands_on_the_source() {
+        let pip = ScreenRect { x: 1576, y: 836, width: 320, height: 180 };
+        assert!(camera_preview_shown(ScreenRect { x: 0, y: 0, width: 1920, height: 1080 }, pip));
+        assert!(!camera_preview_shown(ScreenRect { x: 0, y: 0, width: 1280, height: 720 }, pip));
+        assert!(!camera_preview_shown(ScreenRect { x: 1896, y: 0, width: 800, height: 1080 }, pip));
+        assert!(!camera_preview_shown(ScreenRect { x: 0, y: 0, width: 0, height: 0 }, pip));
     }
 
     #[test]

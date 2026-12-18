@@ -478,7 +478,7 @@ impl Renderer {
                 BORDER,
             );
 
-            for &(tab, rect, count) in &layout.tabs {
+            for &(tab, rect) in &layout.tabs {
                 let active = state.tab == tab;
                 let hovered = state.hover == Some(HitTarget::Tab(tab));
                 let focused = state.focus == FocusTarget::Tab(tab);
@@ -501,19 +501,8 @@ impl Renderer {
                 let icon_cy = rect.top + (rect.height() - 4.0) * 0.5;
                 self.draw_tab_icon(tab, icon_cx, icon_cy, if active { ACCENT } else { text_color });
 
-                let label_rect = RectF::new(rect.left + 32.0, rect.top, rect.right - 34.0, rect.bottom - 4.0);
+                let label_rect = RectF::new(rect.left + 32.0, rect.top, rect.right - 8.0, rect.bottom - 4.0);
                 self.draw_text(tab.label(), &self.fonts.tab, label_rect, text_color);
-
-                let count_str = count.to_string();
-                let count_w = if count >= 10 { 26.0 } else { 22.0 };
-                let count_rect = RectF::xywh(rect.right - count_w - 8.0, icon_cy - 9.0, count_w, 18.0);
-                self.fill_round(count_rect, 9.0, if active { BG_SELECTED } else { BG_PILL });
-                self.draw_text(
-                    &count_str,
-                    &self.fonts.badge,
-                    count_rect,
-                    if active { ACCENT } else { TEXT_SECONDARY },
-                );
 
                 if active {
                     self.fill_round(
@@ -703,7 +692,8 @@ impl Renderer {
             });
 
             if bitmap.is_none() {
-                // Clean placeholder with app/monitor icon + subtle status pill.
+                // Placeholder with the app/monitor icon; a pill only when the
+                // source cannot be previewed.
                 let cx = well.left + well.width() * 0.5;
                 let cy = well.top + well.height() * 0.44;
                 if let Some(app_icon) = icon {
@@ -726,15 +716,12 @@ impl Renderer {
                     self.draw_tab_icon(tab_kind, cx, cy, TEXT_SECONDARY);
                 }
 
-                let status_text = match preview {
-                    Some(CardPreview::Status(PreviewStatus::Minimized)) => "Minimized",
-                    Some(CardPreview::Status(PreviewStatus::Unavailable)) => "Preview unavailable",
-                    _ => "Loading preview...",
-                };
-                let pill_w = (status_text.chars().count() as f32 * 6.4 + 20.0).clamp(80.0, well.width() - 20.0);
-                let pill = RectF::xywh(cx - pill_w * 0.5, cy + 26.0, pill_w, 20.0);
-                self.fill_round(pill, 10.0, BG_PILL);
-                self.draw_text(status_text, &self.fonts.badge, pill, TEXT_SECONDARY);
+                if let Some(status_text) = preview_status_label(preview) {
+                    let pill_w = (status_text.chars().count() as f32 * 6.4 + 20.0).clamp(80.0, well.width() - 20.0);
+                    let pill = RectF::xywh(cx - pill_w * 0.5, cy + 26.0, pill_w, 20.0);
+                    self.fill_round(pill, 10.0, BG_PILL);
+                    self.draw_text(status_text, &self.fonts.badge, pill, TEXT_SECONDARY);
+                }
             }
 
             if let Some(image) = image {
@@ -1114,6 +1101,15 @@ impl Renderer {
     }
 }
 
+/// Card status worth showing: why a source cannot be previewed, never loading.
+fn preview_status_label(preview: Option<&CardPreview>) -> Option<&'static str> {
+    match preview {
+        Some(CardPreview::Status(PreviewStatus::Minimized)) => Some("Minimized"),
+        Some(CardPreview::Status(PreviewStatus::Unavailable)) => Some("Preview unavailable"),
+        _ => None,
+    }
+}
+
 fn card_labels(source: &Source) -> (String, String) {
     match &source.kind {
         SourceKind::Monitor { primary } => {
@@ -1329,5 +1325,21 @@ unsafe fn rasterize_hicon(icon: HICON, w: i32, h: i32) -> Option<Vec<u8>> {
             }
         }
         Some(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_cards_label_only_states_that_matter_for_choosing() {
+        assert_eq!(preview_status_label(None), None);
+        assert_eq!(preview_status_label(Some(&CardPreview::Status(PreviewStatus::Pending))), None);
+        assert_eq!(preview_status_label(Some(&CardPreview::Status(PreviewStatus::Minimized))), Some("Minimized"));
+        assert_eq!(
+            preview_status_label(Some(&CardPreview::Status(PreviewStatus::Unavailable))),
+            Some("Preview unavailable"),
+        );
     }
 }

@@ -100,8 +100,9 @@ decider); the pipe and dialogs in `src/win/control.rs`.
   Visible display and window cards show local previews when Windows permits it;
   previews are never saved or shared. With **Camera** on, the selected video
   preview shows the PiP at its recording position, or a placeholder while the
-  camera starts or is unavailable. The setup camera is released on exit, before
-  the recording camera opens. **Save transcript** runs local Whisper
+  camera starts, ends or is unavailable. Setup opens the camera only while that
+  PiP lands on the selected source and stops it on exit; the recording camera
+  waits for that release before opening. **Save transcript** runs local Whisper
   after Stop. When off, recording and audio are still saved, no
   `transcript.json` is written, and processing reports `transcript_off`.
   If the MP4 encoder drops audio, the Stop notice reports the missing duration;
