@@ -2,11 +2,11 @@
 //!
 //! Opens a webcam ONLY while recording with the camera toggle enabled or while
 //! capture setup shows the camera PiP, decodes frames to `MFVideoFormat_RGB32`
-//! on a dedicated background thread, and shuts down the `IMFMediaSource` when
-//! that thread exits after `Drop` so the hardware LED turns off.
+//! on a dedicated background thread, and shuts down the `IMFMediaSource` cleanly
+//! on `Drop` so the hardware LED turns off.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -216,17 +216,21 @@ impl CameraCapture {
     /// first available camera if `None`). Fails immediately if no camera can be
     /// opened.
     pub fn start(symbolic_link: Option<String>) -> Result<Self, String> {
-        let (capture, ready) = Self::spawn(symbolic_link)?;
+        let (mut capture, ready) = Self::spawn(symbolic_link)?;
         match ready.recv_timeout(Duration::from_secs(5)) {
             Ok(Ok(())) => Ok(capture),
             Ok(Err(message)) => Err(message),
-            // Dropping `capture` stops its worker without waiting for it.
-            Err(_) => Err("camera took too long to start".into()),
+            Err(_) => {
+                // Preserve the recording camera's bounded startup wait.
+                capture.stop.store(true, Ordering::Relaxed);
+                capture.thread.take();
+                Err("camera took too long to start".into())
+            }
         }
     }
 
     /// Open on the capture thread so setup can paint its warmup placeholder
-    /// and respond to input while the device starts.
+    /// and respond to input while the device starts. Drop joins the worker.
     pub(super) fn start_preview(symbolic_link: Option<String>) -> Result<Self, String> {
         Self::spawn(symbolic_link).map(|(capture, _ready)| capture)
     }
@@ -268,46 +272,8 @@ impl Drop for CameraCapture {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(handle) = self.thread.take() {
-            // The worker may be blocked in Media Foundation, so never join on
-            // the UI thread; its guards shut the device down when it exits.
-            let releasing = Releasing::begin();
-            let _ = std::thread::Builder::new().name("camera-release".into()).spawn(move || {
-                let _ = handle.join();
-                drop(releasing);
-            });
+            let _ = handle.join();
         }
-    }
-}
-
-/// Number of dropped capture workers that may still hold a camera.
-static RELEASING: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
-
-struct Releasing;
-
-impl Releasing {
-    fn begin() -> Self {
-        *RELEASING.0.lock().unwrap_or_else(PoisonError::into_inner) += 1;
-        Self
-    }
-}
-
-impl Drop for Releasing {
-    fn drop(&mut self) {
-        *RELEASING.0.lock().unwrap_or_else(PoisonError::into_inner) -= 1;
-        RELEASING.1.notify_all();
-    }
-}
-
-/// Holds a starting worker (never the UI thread) until every dropped worker has
-/// released its device, so recording does not open a camera setup still holds.
-fn wait_for_released_cameras(stop: &AtomicBool) {
-    let mut pending = RELEASING.0.lock().unwrap_or_else(PoisonError::into_inner);
-    while *pending > 0 && !stop.load(Ordering::Relaxed) {
-        // Wake periodically to honour `stop` from a timed-out start.
-        pending = RELEASING.1
-            .wait_timeout(pending, Duration::from_millis(50))
-            .unwrap_or_else(PoisonError::into_inner)
-            .0;
     }
 }
 
@@ -345,7 +311,6 @@ fn run_capture_thread(
             })
             .unwrap_or(&activates[0]);
 
-        wait_for_released_cameras(&stop);
         if stop.load(Ordering::Relaxed) {
             return Err("camera startup cancelled".into());
         }
@@ -443,9 +408,8 @@ fn run_capture_thread(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64};
     use std::sync::{Arc, Mutex, mpsc};
-    use std::time::Duration;
 
     use super::*;
 
@@ -464,50 +428,6 @@ mod tests {
             thread: Some(thread),
         };
         (capture, release)
-    }
-
-    #[test]
-    fn dropping_a_capture_signals_stop_without_waiting_for_a_stuck_worker() {
-        let (capture, release) = stuck_capture();
-        let stop = Arc::clone(&capture.stop);
-        let (dropped_tx, dropped) = mpsc::channel();
-        std::thread::spawn(move || {
-            drop(capture);
-            let _ = dropped_tx.send(());
-        });
-        let returned = dropped.recv_timeout(Duration::from_secs(2));
-        let _ = release.send(());
-        assert!(returned.is_ok(), "drop must not join a stuck worker");
-        assert!(stop.load(Ordering::Relaxed), "drop must signal the worker to stop");
-    }
-
-    #[test]
-    fn opening_waits_until_a_dropped_worker_has_released_the_camera() {
-        let (capture, release) = stuck_capture();
-        drop(capture);
-        let (opened_tx, opened) = mpsc::channel();
-        std::thread::spawn(move || {
-            wait_for_released_cameras(&AtomicBool::new(false));
-            let _ = opened_tx.send(());
-        });
-        let early = opened.recv_timeout(Duration::from_millis(200));
-        let _ = release.send(());
-        assert!(early.is_err(), "open must wait while a dropped worker still holds the camera");
-        opened.recv_timeout(Duration::from_secs(5)).expect("open proceeds once the worker exits");
-    }
-
-    #[test]
-    fn a_cancelled_open_stops_waiting_for_the_release() {
-        let (capture, release) = stuck_capture();
-        drop(capture);
-        let (opened_tx, opened) = mpsc::channel();
-        std::thread::spawn(move || {
-            wait_for_released_cameras(&AtomicBool::new(true));
-            let _ = opened_tx.send(());
-        });
-        let returned = opened.recv_timeout(Duration::from_secs(2));
-        let _ = release.send(());
-        assert!(returned.is_ok(), "a stopped worker must not keep waiting");
     }
 
     #[test]
