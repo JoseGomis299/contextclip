@@ -11,9 +11,12 @@
          - Otherwise: downloads the GitHub release asset video-prompting-windows-x64.zip and
            its video-prompting-windows-x64.zip.sha256, and refuses to install unless the
            SHA-256 matches. Use -ReleaseDir for an offline copy and -Sha256 to pin a hash.
+           -Update forces this release path (latest by default) even inside a clone, so a
+           rerun updates the installed copy in place.
       2. Installs video-prompting.exe and video-prompting-mcp.exe in
          %LOCALAPPDATA%\video-prompting\bin, plus the Pi extension and the
-         interpret-recordings skill next to them.
+         interpret-recordings skill next to them. Release installs also store
+         release.json in the install root for version reporting.
       3. Optionally (-Whisper) runs scripts\install-whisper.ps1 for local transcription.
       4. Detects installed clients and registers the MCP server (and the skill / Pi extension):
          Pi and Gentle Shell, OpenCode, Codex, Antigravity and Claude Code. Each client's own CLI
@@ -34,6 +37,10 @@
 
 .PARAMETER Version
     Release tag to download (default 'latest').
+
+.PARAMETER Update
+    Update the installed copy from a GitHub release (latest by default) even when run from a
+    clone. Equivalent to -Source release, and cannot be combined with -Source build.
 
 .PARAMETER Repository
     GitHub repository that publishes the release (default JoseGomis299/video-prompting).
@@ -71,6 +78,8 @@ param(
 
     [string]$Version = 'latest',
 
+    [switch]$Update,
+
     [string]$Repository = 'JoseGomis299/video-prompting',
 
     [string]$ReleaseDir,
@@ -105,6 +114,8 @@ $script:ScriptRoot = $PSScriptRoot
 $script:Cmdlet = $PSCmdlet
 $script:Results = New-Object System.Collections.Generic.List[object]
 $script:Stamp = (Get-Date).ToString('yyyyMMdd-HHmmss')
+$script:UpdateRequested = [bool]$Update
+$script:SourceExplicit = $PSBoundParameters.ContainsKey('Source')
 
 # ---------------------------------------------------------------- general helpers
 
@@ -528,7 +539,7 @@ function Expand-SafeZip {
 }
 
 function New-Payload {
-    param([string]$Mode, [string]$Root, [string]$BinDir, [string]$VersionLabel)
+    param([string]$Mode, [string]$Root, [string]$BinDir, [string]$VersionLabel, [string]$MetaPath = '', [string]$VersionNumber = '')
     return [pscustomobject]@{
         Mode          = $Mode
         BinDir        = $BinDir
@@ -536,7 +547,16 @@ function New-Payload {
         SkillDir      = Join-Path $Root "skills\$($script:SkillName)"
         WhisperScript = Join-Path $Root 'scripts\install-whisper.ps1'
         Version       = $VersionLabel
+        MetaPath      = $MetaPath
+        VersionNumber = $VersionNumber
     }
+}
+
+function Get-InstalledVersion {
+    param([string]$Root)
+    $meta = Join-Path $Root 'release.json'
+    if (-not (Test-Path -LiteralPath $meta -PathType Leaf)) { return $null }
+    try { return [string]((Get-Content -Raw -LiteralPath $meta | ConvertFrom-Json).version) } catch { return $null }
 }
 
 function Assert-Payload {
@@ -583,11 +603,15 @@ function Get-ReleasePayload {
     $payloadRoot = Join-Path $StagingDir 'payload'
     Expand-SafeZip -ZipPath $zip -Destination $payloadRoot
     $label = 'release'
+    $versionNumber = ''
     $meta = Join-Path $payloadRoot 'release.json'
     if (Test-Path -LiteralPath $meta -PathType Leaf) {
-        try { $label = 'release ' + [string]((Get-Content -Raw -LiteralPath $meta | ConvertFrom-Json).version) } catch {}
+        try {
+            $versionNumber = [string]((Get-Content -Raw -LiteralPath $meta | ConvertFrom-Json).version)
+            $label = 'release ' + $versionNumber
+        } catch {}
     }
-    $payload = New-Payload -Mode 'release' -Root $payloadRoot -BinDir (Join-Path $payloadRoot 'bin') -VersionLabel "$label from $origin"
+    $payload = New-Payload -Mode 'release' -Root $payloadRoot -BinDir (Join-Path $payloadRoot 'bin') -VersionLabel "$label from $origin" -MetaPath $meta -VersionNumber $versionNumber
     Assert-Payload $payload
     return $payload
 }
@@ -642,6 +666,21 @@ function Install-Payload {
         try { Copy-Item -LiteralPath $src -Destination $dst -Force -WhatIf:$false }
         catch { throw "Could not replace '$dst' ($($_.Exception.Message)). Close Video Prompting (tray icon > Exit) and rerun." }
         Add-Result 'install' $exe $status $dst
+    }
+    if ($Payload.MetaPath -and (Test-Path -LiteralPath $Payload.MetaPath -PathType Leaf)) {
+        $dstMeta = Join-Path $Root 'release.json'
+        if ((Test-Path -LiteralPath $dstMeta -PathType Leaf) -and (Get-Sha256Lower $dstMeta) -eq (Get-Sha256Lower $Payload.MetaPath)) {
+            Add-Result 'install' 'release.json' 'unchanged' $dstMeta
+        }
+        else {
+            $metaStatus = if (Test-Path -LiteralPath $dstMeta) { 'updated' } else { 'added' }
+            if (-not (Confirm-Change $dstMeta 'install release.json')) { Add-Result 'install' 'release.json' (Get-WouldStatus $metaStatus) $dstMeta }
+            else {
+                New-Item -ItemType Directory -Path $Root -Force -WhatIf:$false | Out-Null
+                Copy-Item -LiteralPath $Payload.MetaPath -Destination $dstMeta -Force -WhatIf:$false
+                Add-Result 'install' 'release.json' $metaStatus $dstMeta
+            }
+        }
     }
     Sync-ManagedDirectory -Client 'install' -Item 'Pi extension' -Source $Payload.ExtensionDir -Target (Join-Path $Root "extensions\$($script:ExtensionName)") -ExcludePattern '*.test.ts'
     Sync-ManagedDirectory -Client 'install' -Item 'skill' -Source $Payload.SkillDir -Target (Join-Path $Root "skills\$($script:SkillName)")
@@ -1057,6 +1096,7 @@ function Remove-InstalledPayload {
     }
     Remove-OwnedItem -Path (Join-Path $Root "extensions\$($script:ExtensionName)") -Item 'Pi extension'
     Remove-OwnedItem -Path (Join-Path $Root "skills\$($script:SkillName)") -Item 'skill'
+    Remove-OwnedItem -Path (Join-Path $Root 'release.json') -Item 'release.json'
     foreach ($sub in @('bin', 'extensions', 'skills')) {
         Remove-EmptyFolder -Path (Join-Path $Root $sub) -Item $sub
     }
@@ -1078,7 +1118,13 @@ function Invoke-VideoPromptingInstall {
     $selected = @(Resolve-ClientSelection $Clients)
     $repoRoot = Get-RepoRoot
     $mode = $Source
-    if ($mode -eq 'auto') { $mode = if ($repoRoot) { 'build' } else { 'release' } }
+    if ($script:UpdateRequested) {
+        if ($script:SourceExplicit -and $Source -eq 'build') {
+            throw '-Update downloads a release; it cannot be combined with -Source build.'
+        }
+        $mode = 'release'
+    }
+    elseif ($mode -eq 'auto') { $mode = if ($repoRoot) { 'build' } else { 'release' } }
     if ($mode -eq 'build' -and -not $repoRoot) { throw '-Source build needs this script to run from a clone (scripts\install.ps1 next to Cargo.toml).' }
 
     Write-Host 'Video Prompting installer'
@@ -1110,6 +1156,18 @@ function Invoke-VideoPromptingInstall {
                 $payload = Get-ReleasePayload -StagingDir $staging
             }
             # Under -WhatIf a clone that is already built still reports what would be copied.
+            if (-not $WhatIfPreference -and $mode -eq 'release' -and $null -ne $payload -and $payload.VersionNumber) {
+                $installedVersion = Get-InstalledVersion $root
+                if ($installedVersion -and $installedVersion -ne $payload.VersionNumber) {
+                    Write-Host "Updating installed release $installedVersion -> $($payload.VersionNumber)"
+                }
+                elseif ($installedVersion -eq $payload.VersionNumber) {
+                    Write-Host "Installed release is already $($payload.VersionNumber); checking files."
+                }
+                else {
+                    Write-Host "Installing release $($payload.VersionNumber)."
+                }
+            }
             if ($null -ne $payload -and (-not $WhatIfPreference -or (Test-Path -LiteralPath (Join-Path $payload.BinDir 'video-prompting.exe')))) {
                 Install-Payload -Payload $payload -Root $root
             }

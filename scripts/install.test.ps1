@@ -422,6 +422,7 @@ try {
         $zip = Join-Path $out 'video-prompting-windows-x64.zip'
         $sum = Read-Text "$zip.sha256"
         Assert-Equal $sum "$(Get-Sha $zip)  video-prompting-windows-x64.zip`n" 'sha256 file format'
+        Assert-Equal (Get-Sha (Join-Path $out 'install.ps1')) (Get-Sha (Join-Path $w.Repo 'scripts\install.ps1')) 'install.ps1 copied next to the zip'
         $archive = [System.IO.Compression.ZipFile]::OpenRead($zip)
         try { $names = @($archive.Entries | ForEach-Object { $_.FullName }) } finally { $archive.Dispose() }
         foreach ($n in @('bin/video-prompting.exe', 'bin/video-prompting-mcp.exe', 'extensions/pi-video-prompting/index.ts', 'skills/interpret-recordings/SKILL.md', 'skills/interpret-recordings/references/recording-format.md', 'scripts/install-whisper.ps1', 'release.json')) {
@@ -451,6 +452,42 @@ try {
         $r3 = Invoke-World $w2 (Join-Path $w2.Root 'install.ps1') @('-ReleaseDir', $out, '-Sha256', ('a' * 64), '-Clients', 'none')
         Assert-True ($r3.ExitCode -ne 0 -and $r3.Combined -match 'SHA-256 mismatch') 'pinned -Sha256 mismatch rejected'
         Assert-Equal (Get-TreeSnapshot $w2.Home) $before 'nothing installed after pinned mismatch'
+    }
+
+    Invoke-TestCase '-Update forces the release path in a clone and updates an older install idempotently' {
+        $w = New-World -Repo -Built
+        $out = Join-Path $w.Root 'dist'
+        $p = Invoke-World $w (Join-Path $w.Repo 'scripts\package-release.ps1') @('-NoBuild', '-OutputDir', $out)
+        Assert-Exit0 $p 'package for update'
+
+        $installer = Join-Path $w.Repo 'scripts\install.ps1'
+        Assert-Exit0 (Invoke-World $w $installer @('-NoBuild', '-Clients', 'none')) 'seed clone install'
+        $vpRoot = Join-Path $w.Local 'video-prompting'
+        Write-Text (Join-Path $vpRoot 'bin\video-prompting.exe') 'old exe'
+        Write-Text (Join-Path $vpRoot 'release.json') '{"name":"video-prompting","version":"0.0.1","asset":"video-prompting-windows-x64.zip"}'
+        $cargoLog = @(Get-LogLines $w 'cargo')
+
+        $r = Invoke-World $w $installer @('-Update', '-ReleaseDir', $out, '-Clients', 'none')
+        Assert-Exit0 $r 'update from release'
+        Assert-Equal (@(Get-LogLines $w 'cargo') -join '|') ($cargoLog -join '|') 'cargo is not run by -Update inside a clone'
+        Assert-Equal (Read-Text (Join-Path $vpRoot 'bin\video-prompting.exe')) 'prebuilt app' 'release binary replaced the old install'
+        $meta = Read-Json (Join-Path $vpRoot 'release.json')
+        Assert-Equal ([string]$meta.version) '9.9.9' 'release.json installed in the install root'
+        Assert-True ($r.Combined -match 'Updating installed release 0\.0\.1 -> 9\.9\.9') "version transition reported:`n$($r.Combined)"
+
+        $before = Get-TreeSnapshot $w.Home
+        $r2 = Invoke-World $w $installer @('-Update', '-ReleaseDir', $out, '-Clients', 'none')
+        Assert-Exit0 $r2 'idempotent update'
+        Assert-Equal (Get-TreeSnapshot $w.Home) $before 'update rerun leaves the home tree unchanged'
+        Assert-True ($r2.Combined -match 'already 9\.9\.9') "same-version message:`n$($r2.Combined)"
+        Assert-True (-not ($r2.Combined -match '\badded\b|\bupdated\b')) "update rerun reports only unchanged:`n$($r2.Combined)"
+
+        $conflict = Invoke-World $w $installer @('-Update', '-Source', 'build', '-Clients', 'none')
+        Assert-True ($conflict.ExitCode -ne 0 -and $conflict.Combined -match 'cannot be combined with -Source build') "-Update -Source build rejected:`n$($conflict.Combined)"
+
+        $u = Invoke-World $w $installer @('-Uninstall', '-Clients', 'none')
+        Assert-Exit0 $u 'uninstall after update'
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $vpRoot 'release.json'))) 'release.json removed on uninstall'
     }
 
     Invoke-TestCase 'Unsafe install paths are refused before anything is written' {

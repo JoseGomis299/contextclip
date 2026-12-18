@@ -7,6 +7,7 @@
 
       <OutputDir>\video-prompting-windows-x64.zip
       <OutputDir>\video-prompting-windows-x64.zip.sha256   ("<sha256>  video-prompting-windows-x64.zip")
+      <OutputDir>\install.ps1                              (copy of scripts\install.ps1)
 
     Zip layout:
       bin\video-prompting.exe, bin\video-prompting-mcp.exe
@@ -15,8 +16,9 @@
       scripts\install-whisper.ps1
       release.json                      ({ "name", "version", "asset" })
 
-    It only creates local files. Publishing (for example `gh release upload <tag> <zip> <zip>.sha256`)
-    stays a manual decision.
+    It only creates local files. Publishing (for example `gh release upload <tag> <zip> <zip>.sha256 install.ps1`)
+    stays a manual decision; `install.ps1` is copied next to the zip so the one-command clone-less
+    install/update URL can use `releases/latest/download/install.ps1`.
 
 .PARAMETER OutputDir
     Output folder (default <repo>\target\package).
@@ -111,9 +113,12 @@ finally {
 
 $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $zipPath).Hash.ToLowerInvariant()
 [System.IO.File]::WriteAllText($sumPath, "$hash  $assetName`n", (New-Object System.Text.UTF8Encoding($false)))
+$installerOut = Join-Path $OutputDir 'install.ps1'
+Copy-Item -LiteralPath (Join-Path $repoRoot 'scripts\install.ps1') -Destination $installerOut -Force
 
 Write-Host "Packaged video-prompting $version"
 Write-Host "  $zipPath"
 Write-Host "  $sumPath"
+Write-Host "  $installerOut"
 Write-Host "  SHA-256 $hash"
-Write-Host 'Upload both files to a GitHub release when you decide to publish (not done by this script).'
+Write-Host 'Upload all three files to a GitHub release when you decide to publish (not done by this script).'
