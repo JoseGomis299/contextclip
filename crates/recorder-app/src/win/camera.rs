@@ -230,7 +230,8 @@ fn await_startup(ready: &mpsc::Receiver<Startup>, release_wait: Duration, open_t
     let mut timeout = open_timeout;
     loop {
         match ready.recv_timeout(timeout) {
-            Ok(Startup::Waiting) => timeout = release_wait,
+            // The worker spends `release_wait` itself; keep room to hear its verdict.
+            Ok(Startup::Waiting) => timeout = release_wait + open_timeout,
             Ok(Startup::Opening) => timeout = open_timeout,
             Ok(Startup::Done(result)) => return result,
             Err(_) => return Err("camera took too long to start".into()),
@@ -591,7 +592,7 @@ mod tests {
     fn exceeding_the_release_wait_reports_the_camera_in_use_not_a_startup_timeout() {
         let (_capture, release) = stuck_capture("budget");
         let opening = open("budget", Arc::default(), Duration::from_millis(400), Duration::ZERO);
-        let result = await_startup(&opening, Duration::from_secs(2), Duration::from_millis(300));
+        let result = await_startup(&opening, Duration::from_millis(400), Duration::from_millis(300));
         let _ = release.send(());
         assert_eq!(result, Err(IN_USE.to_owned()));
     }
@@ -602,7 +603,12 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let opening = open("cancel", Arc::clone(&stop), Duration::from_secs(10), Duration::ZERO);
         stop.store(true, Ordering::Relaxed);
-        let result = opening.iter().find(|stage| !matches!(stage, Startup::Waiting)).ok_or(());
+        let result = loop {
+            match opening.recv_timeout(Duration::from_secs(2)) {
+                Ok(Startup::Waiting) => continue,
+                other => break other,
+            }
+        };
         let _ = release.send(());
         assert!(matches!(result, Ok(Startup::Done(Err(e))) if e == "camera startup cancelled"));
     }
