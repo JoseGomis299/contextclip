@@ -41,6 +41,7 @@ function writeRecording(
 		screenshot?: boolean;
 		events?: boolean;
 		finalizedAt?: number;
+		keyframes?: "pending" | "ready" | "failed" | "skipped";
 	} = {},
 ) {
 	const dir = path.join(root, id);
@@ -60,6 +61,7 @@ function writeRecording(
 			encoder: opts.encoder ?? "hardware: Quick Sync",
 			frames_written: opts.video === false ? 0 : 450,
 			frames_dropped: 0,
+			keyframes: opts.keyframes && { status: opts.keyframes, count: 0, pages: 0 },
 		}),
 	);
 	if (opts.video !== false) fs.writeFileSync(path.join(dir, "video.mp4"), Buffer.from("mp4"));
@@ -94,6 +96,26 @@ function writeRecording(
 			JSON.stringify({ number: 1, media_time_ms: 15_000, region: { x: 10, y: 20, width: 100, height: 80 } }),
 		);
 	}
+}
+
+// Grid bytes are opaque to Pi; the attachment must carry these exact bytes.
+const gridBytes = (page: number) => Buffer.from([0xff, 0xd8, page, 0xff, 0xd9]);
+const gridImage = (page: number): ImageAttachment => ({
+	type: "image", data: gridBytes(page).toString("base64"), mimeType: "image/jpeg",
+});
+
+function writeOverview(dir: string, pageNumbers: number[]) {
+	const overview = path.join(dir, "overview");
+	fs.mkdirSync(overview, { recursive: true });
+	const pages = pageNumbers.map((page) => {
+		fs.writeFileSync(path.join(overview, `${page}.jpg`), gridBytes(page));
+		return {
+			page, file: `overview/${page}.jpg`, keyframes: [page],
+			from_ms: (page - 1) * 30_000, to_ms: page * 30_000 - 1_000,
+		};
+	});
+	fs.writeFileSync(path.join(overview, "index.json"), JSON.stringify({ version: 1, pages }));
+	return pages;
 }
 
 test("library ignores unfinalized folders and detects newly finalized recording + late transcript", async () => {
@@ -581,7 +603,7 @@ test("ready skips the transcript wait and a live watch blocks another start", as
 	assert.deepEqual(rec.notifications, [
 		["Recording started — stop it when ready and results will be staged into your chat box.", "info"],
 		["Already waiting for an active recording. Stop it in Video Prompting, or run /rec clear.", "warning"],
-		["Attaching recording immediately without waiting longer for Whisper.", "info"],
+		["Attaching recording immediately. Missing: transcript and overview grids.", "info"],
 		['Attached "No transcript yet" — press Enter to send or /rec clear to detach.', "info"],
 	]);
 	assert.equal(rec.status(), undefined);
@@ -664,6 +686,7 @@ for (const view of ["click", "alt+w", "show"]) {
 		const dir = path.join(rec.root, recordingId);
 		const attachment = [
 			`<video-prompting-recording id="${recordingId}" media="video" title="Checkout bug" duration="00:15">`,
+			"Interpret this recording with the interpret-recordings skill.",
 			'target: monitor "Monitor 1" (1920x1080)',
 			`video: ${path.join(dir, "video.mp4")}`,
 			`narration_wav: ${path.join(dir, "narration.wav")}`,
@@ -678,7 +701,7 @@ for (const view of ["click", "alt+w", "show"]) {
 		].join("\n");
 		assert.deepEqual(rec.previews, [[
 			"Attached Video Prompting recording (preview only; edits are discarded)",
-			`${attachment}\n\nAudio sources: microphone, system\nAttached screenshots: 1\n${path.join(dir, "screenshots", "1.png")}`,
+			`${attachment}\n\nAudio sources: microphone, system\nAttached screenshots: 1\n${path.join(dir, "screenshots", "1.png")}\nAttached overview grids: 0`,
 		]]);
 		assert.deepEqual(Array.from(rec.widgets.entries()), initialWidgets);
 		assert.equal(rec.status(), undefined);
@@ -689,6 +712,81 @@ for (const view of ["click", "alt+w", "show"]) {
 			images: [{ type: "image", data: PNG_1X1.toString("base64"), mimeType: "image/png" }],
 		});
 		assert.equal(rec.widgets.size, 0);
+	});
+}
+
+test("/rec stages up to three ordered JPEG grids with six screenshots, and View lists their ranges", async (t) => {
+	const rec = mountRec(t, {});
+	writeRecording(rec.root, recordingId, { keyframes: "ready", screenshot: true });
+	const dir = path.join(rec.root, recordingId);
+	writeOverview(dir, [4, 2, 1, 3]);
+	const shots = path.join(dir, "screenshots");
+	for (let n = 2; n <= 7; n++) {
+		fs.writeFileSync(path.join(shots, `${n}.png`), PNG_1X1);
+		fs.writeFileSync(path.join(shots, `${n}.json`), JSON.stringify({
+			number: n, media_time_ms: n * 1_000, region: { x: 10, y: 20, width: 100, height: 80 },
+		}));
+	}
+	fs.mkdirSync(path.join(dir, "keyframes"));
+	fs.writeFileSync(path.join(dir, "keyframes", "1.jpg"), gridBytes(99));
+
+	await rec.run("attach");
+	clickStagedAction(rec, "[View]");
+	await nextTurn();
+	const ranges = "page 1: 00:00–00:29; page 2: 00:30–00:59; page 3: 01:00–01:29";
+	assert.ok(rec.previews[0]?.[1].includes(`\nAttached overview grids: 3 (${ranges})`));
+	assert.ok(rec.previews[0]?.[1].includes("\nAttached screenshots: 6\n"));
+	assert.match(String(rec.widgets.get("video-prompting")), /6 screenshots/);
+	const input = rec.input() as { action: string; text: string; images?: ImageAttachment[] };
+	assert.equal(input.action, "transform");
+	assert.deepEqual(input.images, [
+		...Array(6).fill({ type: "image", data: PNG_1X1.toString("base64"), mimeType: "image/png" }),
+		gridImage(1), gridImage(2), gridImage(3),
+	]);
+	assert.ok(input.text.includes(`\nOverview grids (tiles labelled mm:ss): ${ranges}\n`));
+	assert.ok(input.text.includes("\nAttached 3 of 4 indexed overview pages; request other pages with get_overview(id, page).\n"));
+	assert.match(input.text, /For details, use get_frames or get_clip\./);
+	assert.doesNotMatch(input.text, /#7 @|page 4:|keyframes\//);
+});
+
+test("/rec context names the shared interpretation skill exactly once for video and audio", async (t) => {
+	const rec = mountRec(t, {});
+	for (const video of [true, false]) {
+		writeRecording(rec.root, recordingId, { video, source: video ? "monitor" : "audio only" });
+		await rec.run("attach");
+		const input = rec.input() as { action: string; text: string };
+		assert.equal(input.action, "transform");
+		assert.deepEqual(input.text.split("\n").filter((line) => line.includes("interpret-recordings")), [
+			"Interpret this recording with the interpret-recordings skill.",
+		]);
+	}
+});
+
+for (const indexCase of ["invalid JSON", "invalid schema", "file traversal", "outside overview directory"]) {
+	test(`/rec attach ignores ${indexCase} in overview data`, async (t) => {
+		const rec = mountRec(t, {});
+		writeRecording(rec.root, recordingId, { keyframes: "ready" });
+		const dir = path.join(rec.root, recordingId);
+		if (indexCase === "outside overview directory") {
+			const outside = path.join(rec.root, "outside");
+			writeOverview(outside, [1]);
+			fs.symlinkSync(path.join(outside, "overview"), path.join(dir, "overview"), "junction");
+		} else {
+			const [page] = writeOverview(dir, [1]);
+			fs.writeFileSync(path.join(rec.root, "outside.jpg"), gridBytes(99));
+			const content = indexCase === "invalid JSON" ? "{"
+				: indexCase === "invalid schema" ? '{"version":1,"pages":null}'
+				: JSON.stringify({ version: 1, pages: [{ ...page, file: "../../outside.jpg" }] });
+			fs.writeFileSync(path.join(dir, "overview", "index.json"), content);
+		}
+		await rec.run("attach");
+		const input = rec.input() as { action: string; text: string; images?: ImageAttachment[] };
+		assert.equal(input.action, "transform");
+		assert.equal(input.images, undefined);
+		assert.deepEqual(input.text.split("\n").filter((line) => /overview/i.test(line)), [
+			indexCase.startsWith("invalid") ? "Overview grids unavailable: invalid overview index."
+				: "No overview grids could be attached.",
+		]);
 	});
 }
 
@@ -753,6 +851,7 @@ for (const source of ["system", "application"]) {
 			text: [
 				"draft\n",
 				`<video-prompting-recording id="${recordingId}" media="${media}" title="Demo" duration="00:15">`,
+				"Interpret this recording with the interpret-recordings skill.",
 				`target: ${target}`,
 				video ? `video: ${path.join(dir, "video.mp4")}` : `system_wav: ${path.join(dir, "system.wav")}`,
 				"transcript:",
@@ -822,7 +921,7 @@ for (const exit of ["ready", "timeout", "no audio file"]) {
 		assert.equal(rec.status(), undefined);
 		assert.equal(rec.editor(), "draft");
 		assert.deepEqual(rec.notifications.slice(1), [
-			...(exit === "ready" ? [["Attaching recording immediately without waiting longer for Whisper.", "info"]] : []),
+			...(exit === "ready" ? [["Attaching recording immediately. Missing: transcript and overview grids.", "info"]] : []),
 			['Attached "Demo" — press Enter to send or /rec clear to detach.', "info"],
 		]);
 		assert.deepEqual(rec.widgets.get("video-prompting"), [
@@ -916,6 +1015,105 @@ async function advance(t: TestContext, ms: number, step = 250) {
 		t.mock.timers.tick(Math.min(step, ms - elapsed));
 		await nextTurn();
 	}
+}
+
+for (const exit of ["ready", "failed", "skipped", undefined] as const) {
+	test(`/rec waits for pending grids independently of the transcript and stages when status becomes ${exit}`, async (t) => {
+		t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+		const rec = mountRec(t, {
+			requestRecording: async () => ({ id: "1", approved: true }),
+			transcriptWaitMs: 250,
+		});
+		writeRecording(rec.root, recordingId, { state: "recording" });
+		await rec.run("video");
+		writeRecording(rec.root, recordingId, { keyframes: "pending", transcriptText: "Narration already done" });
+		await advance(t, 750);
+		assert.equal(rec.status(), "⏳ Video Prompting: Waiting for overview grids (/rec ready to skip)…");
+		assert.deepEqual(rec.input(), { action: "continue" });
+		assert.equal(rec.widgets.size, 0);
+
+		// App terminal status does not supersede explicit pending grid metadata.
+		writeStatus(rec.root, { state: "done" });
+		await advance(t, 250);
+		assert.deepEqual(rec.input(), { action: "continue" });
+		assert.equal(rec.editor(), "draft");
+
+		if (exit !== undefined) writeOverview(path.join(rec.root, recordingId), [1]);
+		writeRecording(rec.root, recordingId, { keyframes: exit, transcriptText: "Narration already done" });
+		await advance(t, 250);
+		assert.equal(rec.status(), undefined);
+		assert.equal(rec.editor(), "draft Narration already done");
+		const input = rec.input() as { action: string; text: string; images?: ImageAttachment[] };
+		assert.equal(input.action, "transform");
+		assert.deepEqual(input.images, exit === "ready" ? [gridImage(1)] : undefined);
+		assert.match(input.text, /\n\[00:00 microphone\] Narration already done\n/);
+		const gridLines = input.text.split("\n").filter((line) => line.startsWith("Overview grids"));
+		assert.deepEqual(gridLines, exit === "ready" ? ["Overview grids (tiles labelled mm:ss): page 1: 00:00–00:29"]
+			: exit ? [`Overview grids unavailable: extraction ${exit}.`] : []);
+	});
+}
+
+test("/rec still waits for a transcript if the overview finishes first", async (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+	const rec = mountRec(t, { requestRecording: async () => ({ id: "1", approved: true }) });
+	writeRecording(rec.root, recordingId, { state: "recording" });
+	await rec.run("video");
+	writeRecording(rec.root, recordingId, { keyframes: "pending" });
+	await advance(t, 500);
+
+	writeOverview(path.join(rec.root, recordingId), [1]);
+	writeRecording(rec.root, recordingId, { keyframes: "ready" });
+	await advance(t, 250);
+	assert.equal(rec.status(), whisperStatus);
+	assert.deepEqual(rec.input(), { action: "continue" });
+	assert.equal(rec.widgets.size, 0);
+	assert.equal(rec.editor(), "draft");
+
+	writeRecording(rec.root, recordingId, { keyframes: "ready", transcriptText: "Transcript done" });
+	await advance(t, 250);
+	assert.equal(rec.status(), undefined);
+	assert.equal(rec.editor(), "draft Transcript done");
+	const input = rec.input() as { action: string; text: string; images?: ImageAttachment[] };
+	assert.equal(input.action, "transform");
+	assert.match(input.text, /\n\[00:00 microphone\] Transcript done\n/);
+	assert.deepEqual(input.images, [gridImage(1)]);
+});
+
+for (const missing of ["transcript and overview grids", "overview grids", "transcript"]) {
+	test(`/rec ready immediately stages what exists and reports missing ${missing}`, async (t) => {
+		t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+		const rec = mountRec(t, { requestRecording: async () => ({ id: "1", approved: true }) });
+		writeRecording(rec.root, recordingId, { state: "recording" });
+		await rec.run("video");
+		writeRecording(rec.root, recordingId, {
+			keyframes: "pending",
+			transcriptText: missing === "overview grids" ? "Already transcribed" : undefined,
+			screenshot: true,
+		});
+		writeStatus(rec.root, { state: "processing", step: "Extracting overview" });
+		await advance(t, 500);
+		assert.equal(rec.status(), "⏳ Video Prompting: Extracting overview (/rec ready to skip)…");
+		assert.deepEqual(rec.input(), { action: "continue" });
+		// A grid published just before the command must be picked up on its final refresh.
+		if (missing === "transcript") writeOverview(path.join(rec.root, recordingId), [1]);
+		await rec.run("ready");
+		await nextTurn();
+		assert.equal(rec.status(), undefined);
+		assert.deepEqual(rec.notifications.slice(1), [
+			[`Attaching recording immediately. Missing: ${missing}.`, "info"],
+			[missing === "overview grids"
+				? 'Attached "Demo" — transcript pasted into chat (not sent).'
+				: 'Attached "Demo" — press Enter to send or /rec clear to detach.', "info"],
+		]);
+		assert.equal(rec.editor(), missing === "overview grids" ? "draft Already transcribed" : "draft");
+		const input = rec.input() as { action: string; text: string; images?: ImageAttachment[] };
+		assert.equal(input.action, "transform");
+		assert.deepEqual(input.images, [
+			{ type: "image", data: PNG_1X1.toString("base64"), mimeType: "image/png" },
+			...(missing === "transcript" ? [gridImage(1)] : []),
+		]);
+		assert.equal(rec.widgets.size, 0);
+	});
 }
 
 test("status parsing ignores legacy live_text", (t) => {
@@ -1041,7 +1239,7 @@ for (const exit of ["done", "failed", "ready"]) {
 		assert.equal(rec.status(), undefined);
 		assert.equal(rec.editor(), transcript ? "draft Arregla el login" : "draft");
 		assert.deepEqual(rec.notifications.slice(1), [
-			...(exit === "ready" ? [["Attaching recording immediately without waiting longer for Whisper.", "info"]] : []),
+			...(exit === "ready" ? [["Attaching recording immediately. Missing: overview grids.", "info"]] : []),
 			transcript
 				? ['Attached "Demo" — transcript pasted into chat (not sent).', "info"]
 				: ['Attached "Demo" — press Enter to send or /rec clear to detach.', "info"],

@@ -23,7 +23,7 @@ import { clearAttachmentWidget, setAttachmentWidget } from "./widget.ts";
 
 const STATUS_KEY = "video-prompting";
 const WHISPER_STATUS = "⏳ Waiting for Whisper transcript (/rec ready to skip)…";
-/** Safety timeout used only while the app status file does not describe the recording (older app). */
+/** Safety timeout for legacy transcript waiting without a matching app status. */
 const DEFAULT_TRANSCRIPT_WAIT_MS = 60_000;
 const STATUS_POLL_MS = 250;
 const STEP_MAX_CHARS = 120;
@@ -73,7 +73,7 @@ export function createVideoPromptingExtension(deps: PluginDeps = {}) {
 	return function videoPromptingExtension(pi: ExtensionAPI) {
 		let staged: StagedRecording | undefined;
 		let activeWatch: AbortController | undefined;
-		let transcriptSkip: AbortController | undefined;
+		let processingSkip: AbortController | undefined;
 		let requesting: AbortController | undefined;
 		let pruning: AbortController | undefined;
 
@@ -126,10 +126,20 @@ export function createVideoPromptingExtension(deps: PluginDeps = {}) {
 			}
 		}
 
-		function stageRecording(ctx: ExtensionContext, rec: LoadedRecording) {
+		function stageRecording(ctx: ExtensionContext, rec: LoadedRecording, skippedWait = false) {
 			const current = buildStagedRecording(rec);
 			staged = current;
 			if (!ctx.hasUI) return;
+			if (skippedWait) {
+				const missing: string[] = [];
+				if (!rec.transcript) missing.push("transcript");
+				if (rec.media === "video" && current.overviewPages.length === 0) missing.push("overview grids");
+				ctx.ui.notify(
+					missing.length ? `Attaching recording immediately. Missing: ${missing.join(" and ")}.`
+						: "Attaching recording immediately with available results.",
+					"info",
+				);
+			}
 			ctx.ui.setStatus(STATUS_KEY, undefined);
 			setAttachmentWidget(ctx, current, {
 				detach: () => { if (staged === current) detachRecording(ctx); },
@@ -156,8 +166,8 @@ export function createVideoPromptingExtension(deps: PluginDeps = {}) {
 			requesting?.abort();
 			activeWatch?.abort();
 			activeWatch = undefined;
-			transcriptSkip?.abort();
-			transcriptSkip = undefined;
+			processingSkip?.abort();
+			processingSkip = undefined;
 		}
 
 		async function pruneFlow(ctx: ExtensionContext) {
@@ -222,12 +232,8 @@ export function createVideoPromptingExtension(deps: PluginDeps = {}) {
 			}
 
 			if (sub === "ready") {
-				if (transcriptSkip) {
-					transcriptSkip.abort();
-					ctx.ui.notify("Attaching recording immediately without waiting longer for Whisper.", "info");
-				} else {
-					ctx.ui.notify("No pending Whisper wait.", "info");
-				}
+				if (processingSkip) processingSkip.abort();
+				else ctx.ui.notify("No pending recording processing wait.", "info");
 				return;
 			}
 
@@ -304,41 +310,42 @@ export function createVideoPromptingExtension(deps: PluginDeps = {}) {
 					if (!finished || watchController.signal.aborted) return;
 
 					let finalRec = finished;
+					let skippedWait = false;
 					const current = readAppStatus(root);
 					const processing = current?.recordingId === finished.id && current.state === "processing";
-					if (processing || shouldWaitForTranscript(finished, transcriptWaitMs)) {
-						let shownStatus = processing ? processingStatus(current?.step ?? null, true) : WHISPER_STATUS;
-						ctx.ui.setStatus(STATUS_KEY, shownStatus);
+					if (processing || finished.metadata.keyframes?.status === "pending" || shouldWaitForTranscript(finished, transcriptWaitMs)) {
+						let shownStatus: string | undefined;
 						const skipCtrl = new AbortController();
-						transcriptSkip = skipCtrl;
+						processingSkip = skipCtrl;
 						const combined = AbortSignal.any([watchController.signal, skipCtrl.signal]);
 						finalRec = await waitForProcessing(root, finished, transcriptWaitMs, {
 							signal: combined,
 							detachSignal: watchController.signal,
 							pollMs: STATUS_POLL_MS,
-							onProcessing: (status) => {
-								const text = processingStatus(status.step, true);
+							onWait: (status) => {
+								const text = status === "transcript" ? WHISPER_STATUS
+									: processingStatus(status === "overview" ? "Waiting for overview grids" : status.step, true);
 								if (combined.aborted || text === shownStatus) return;
 								shownStatus = text;
 								ctx.ui.setStatus(STATUS_KEY, text);
 							},
 						});
-						transcriptSkip = undefined;
+						skippedWait = skipCtrl.signal.aborted;
 					}
 					if (watchController.signal.aborted) return;
-					stageRecording(ctx, finalRec);
+					stageRecording(ctx, finalRec, skippedWait);
 				} finally {
 					follow.abort();
 					if (activeWatch === watchController) {
 						activeWatch = undefined;
+						processingSkip = undefined;
 					}
-					transcriptSkip = undefined;
 				}
 			})();
 		}
 
 		pi.registerCommand("rec", {
-			description: "Open Video Prompting recording setup, or use /rec with a direct mode, attach, show (preview), ready, clear, or prune (with desktop confirmation).",
+			description: "Open Video Prompting recording setup, or use /rec with a direct mode, attach, show (preview), ready (attach without waiting for processing), clear, or prune (with desktop confirmation).",
 			handler: async (args, ctx) => {
 				await startFlow(ctx, args);
 			},
