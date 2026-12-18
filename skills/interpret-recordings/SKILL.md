@@ -24,8 +24,9 @@ Interpret local screen and audio-only recordings made with Video Prompting. Appl
 ## Interpretation method
 
 1. Note the recording's `media` (`video` or `audio`), duration, title/target, audio sources/files, screenshots, transcript and event availability, and review count when available.
-2. Build a timeline from narration, events, deliberate screenshots and timestamped overview grids. Match spoken cues to clicks, shortcuts and visible changes. Separate what the user wants from what merely appears on screen.
-3. Inspect detail only to resolve a gap or doubt that affects the answer. State what could not be verified.
+2. Before interpreting, check suspect transcript passages only if they affect the answer. Transcripts can mishear, omit, or invent words. Cross-check the relevant `mm:ss` against surrounding speech, events, or visible evidence. If the exact wording matters, use the audio decision gate below. Label a likely reading as an inference, not a quotation. If the evidence is insufficient, mark the passage unclear and move on. Keep the stored transcript unchanged.
+3. Build a timeline from narration, events, deliberate screenshots and timestamped overview grids. Match spoken cues to clicks, shortcuts and visible changes. Separate what the user wants from what merely appears on screen.
+4. Inspect detail only to resolve a gap or doubt that affects the answer. State what could not be verified.
 
 Example: At `00:12` the user says “Save should close this dialog.” The click coordinates land on Save in the screenshot; the next overview tile still shows the dialog. Inspect a short range after the click only if you need to tell whether it closed and reopened. If you cannot, report that distinction as unverified.
 
