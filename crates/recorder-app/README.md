@@ -61,6 +61,11 @@ Windows tray shell (`video-prompting.exe`) wired to the real pipeline:
   current step and the outcome without taking focus or appearing in captures.
   If Whisper is unavailable or fails, the recording is kept and a tray notice
   says why.
+- Visual artifacts (video only): after Stop, scene scanning runs in parallel
+  with Whisper. The app selects the final key moments after the transcription
+  attempt ends, using narration cues if a transcript was saved. If transcription
+  is off or there is no audio, visual processing does not wait. `keyframes/`
+  and `overview/` become ready together once both have been written and indexed.
 
 ## AI control channel (MCP)
 

@@ -3,7 +3,8 @@
 //!
 //! [`RecordingSession`] owns both the recording package lifecycle (create
 //! package, start capture, save events, finalize immediately so video is
-//! visible, then transcribe in the background) and the shell state machine
+//! visible, then transcribe and extract key frames in the background) and
+//! the shell state machine
 //! (idle/recording/paused phases, overlay layer stack, and one-shot
 //! [`StartPlan`] overrides with automatic restore on stop).
 
@@ -18,14 +19,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use recorder_audio::CaptureSource;
 use recorder_interaction::{ComposedFrame, RegionCapture, RgbaLayer, Size};
 use recorder_library::{
-    AudioSource, Finalization, InputEvent, InputEventKind, InputLog, Library, NewRecording, PixelRegion,
-    PruneOutcome, PrunePlan, RecordingId, RecordingPackage, Transcript,
+    AudioSource, Finalization, InputEvent, InputEventKind, InputLog, KeyframesStatus, Library, NewRecording,
+    PixelRegion, PruneOutcome, PrunePlan, RecordingId, RecordingPackage, Transcript,
 };
 pub use recorder_transcribe::TranscriptionStep;
 use recorder_transcribe::WhisperEngine;
 
 use crate::config::VideoSettings;
 use crate::control::{Decision, PruneResult};
+use crate::keyframes::FrameBackend;
 use crate::pixels::{blend_stack, crop_bgra};
 use crate::sources::{AudioSettings, Source, audio_plan};
 use crate::status::{STEP_FINALIZE_FAILED, STEP_FINALIZING, StatusState, StatusWriter};
@@ -33,6 +35,9 @@ use crate::transcription::TranscriptionCoordinator;
 
 /// Upper bound on structured input events stored per recording in `events.json`.
 const MAX_RECORDED_EVENTS: usize = 50_000;
+
+/// Canvas mark changes closer than this form one burst, kept at its end.
+const CANVAS_BURST_MS: u64 = 1_000;
 
 /// A composed frame whose image is BGRA8, row-major, `width * 4` bytes per
 /// row. An empty image means the capture pipeline had no pixels to offer.
@@ -287,8 +292,11 @@ pub trait Transcriber: Send + Sync + 'static {
     }
 }
 
-/// Processing milestones after Stop. `Completed`, `SkippedNoAudio`,
-/// `TranscriptOff`, `Unavailable`, and `Failed` are terminal.
+/// Processing milestones after Stop, on two tracks that run in parallel.
+/// Transcription: `Completed`, `SkippedNoAudio`, `TranscriptOff`,
+/// `Unavailable`, and `Failed` are terminal. Key frames (video recordings
+/// only): `ExtractingKeyframes` until `KeyframesReady` or `KeyframesFailed`.
+/// A recording is fully processed when both tracks ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProcessingStage {
     Finalized,
@@ -300,6 +308,10 @@ pub enum ProcessingStage {
     TranscriptOff,
     Unavailable(String),
     Failed(String),
+    ExtractingKeyframes,
+    KeyframesReady { count: u32, pages: u32 },
+    /// Non-fatal: the recording is kept without key frames.
+    KeyframesFailed(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -318,6 +330,8 @@ struct Active<S> {
     package: RecordingPackage,
     session: S,
     events: Vec<InputEvent>,
+    /// Media times the frozen canvas opened or its marks changed (burst ends).
+    canvas_ms: Vec<u64>,
     save_transcript: bool,
     restore_source: Option<Option<Source>>,
     restore_camera: Option<bool>,
@@ -374,6 +388,12 @@ impl<M: Media> RecordingSession<M> {
             coordinator,
             status,
         }
+    }
+
+    /// Extracts key frames and overview grids of video recordings after Stop.
+    pub fn with_frame_backend(mut self, frames: Arc<dyn FrameBackend>) -> Self {
+        self.coordinator.set_frame_backend(frames);
+        self
     }
 
     pub fn with_screen(mut self, screen: Size) -> Self {
@@ -501,6 +521,18 @@ impl<M: Media> RecordingSession<M> {
         self.report_status_failure(self.status.idle());
     }
 
+    /// Marks `failed` the key frames a previous run left `pending` (the app
+    /// closed mid-extraction), so readers waiting on them never wait forever.
+    /// Call once at start-up, before recording.
+    pub fn recover_interrupted_keyframes(&mut self) {
+        if self.active.is_some() || self.coordinator.has_in_flight() {
+            return;
+        }
+        if let Err(error) = self.library.resolve_interrupted_keyframes() {
+            self.notify(format!("Unfinished key frames could not be marked failed: {error}"));
+        }
+    }
+
     fn report_status_failure(&self, failure: Option<String>) {
         if let Some(message) = failure {
             self.notify(message);
@@ -513,7 +545,7 @@ impl<M: Media> RecordingSession<M> {
         self.coordinator.subscribe()
     }
 
-    /// Waits for every background transcription started so far.
+    /// Waits for every background transcription and key-frame extraction started so far.
     pub fn wait_for_transcriptions(&mut self) {
         self.coordinator.wait_all();
     }
@@ -582,6 +614,7 @@ impl<M: Media> RecordingSession<M> {
                 let frame = self.frame_now();
                 self.active_session_mut()?.freeze().map_err(Refusal::Failed)?;
                 self.state.frozen = true;
+                self.note_canvas_change();
                 Ok(Outcome::Frozen(frame))
             }
         }
@@ -664,6 +697,7 @@ impl<M: Media> RecordingSession<M> {
             package,
             session: started.session,
             events: Vec::new(),
+            canvas_ms: Vec::new(),
             save_transcript: plan.save_transcript,
             restore_source,
             restore_camera,
@@ -674,8 +708,17 @@ impl<M: Media> RecordingSession<M> {
     /// Ends the recording whatever happens: a session that fails to stop or
     /// finalize is reported as a notice, and the shell returns to idle.
     fn stop(&mut self) -> Result<Outcome, Refusal> {
-        let Active { package, mut session, events, save_transcript, restore_source, restore_camera } =
+        let Active { package, mut session, events, canvas_ms, save_transcript, restore_source, restore_camera } =
             self.active.take().ok_or(Refusal::NotRecording)?;
+        // Key frames are planned in the finalizing write itself, so `pending`
+        // is visible as soon as the recording is.
+        let extracts = self.coordinator.extracts_keyframes();
+        let video = !self.state.audio_only;
+        let keyframes = match (extracts, video) {
+            (false, _) => None,
+            (true, true) => Some(KeyframesStatus::pending()),
+            (true, false) => Some(KeyframesStatus::skipped()),
+        };
         if self.state.frozen {
             session.unfreeze();
             self.state.frozen = false;
@@ -695,12 +738,14 @@ impl<M: Media> RecordingSession<M> {
         {
             self.notify(format!("Input events not saved: {error}"));
         }
-        let finalized = stopped
-            .and_then(|report| self.library.finalize(package.id(), report).map_err(|error| error.to_string()));
+        let finalized = stopped.and_then(|report| {
+            self.library.finalize_with_keyframes(package.id(), report, keyframes).map_err(|error| error.to_string())
+        });
         match finalized {
             Ok(metadata) => {
+                let extraction = (extracts && video).then_some(canvas_ms);
                 self.coordinator
-                    .finish_recording(save_transcript, self.library.clone(), package, metadata.audio);
+                    .finish_recording(save_transcript, self.library.clone(), package, metadata.audio, extraction);
             }
             Err(error) => {
                 self.notify(format!("Recording could not be finalized: {error}"));
@@ -751,6 +796,9 @@ impl<M: Media> RecordingSession<M> {
 
     /// Replaces the canvas layer sent to the video.
     pub fn update_marks(&mut self, marks: Option<RgbaLayer>) {
+        if self.state.frozen && marks.is_some() {
+            self.note_canvas_change();
+        }
         let changed = self.marks.is_some() || marks.is_some();
         self.marks = marks.map(Arc::new);
         self.layer_changed(changed);
@@ -810,6 +858,18 @@ impl<M: Media> RecordingSession<M> {
             }
         }
         std::mem::take(&mut *self.notices.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))
+    }
+
+    /// Remembers a frozen-canvas change for key frames: a change within
+    /// [`CANVAS_BURST_MS`] of the last one moves it, so each burst of drawing
+    /// is kept once, at its end.
+    fn note_canvas_change(&mut self) {
+        let Some(active) = self.active.as_mut() else { return };
+        let at_ms = u64::try_from(active.session.position().as_millis()).unwrap_or(u64::MAX);
+        match active.canvas_ms.last_mut() {
+            Some(last) if at_ms.saturating_sub(*last) < CANVAS_BURST_MS => *last = at_ms,
+            _ => active.canvas_ms.push(at_ms),
+        }
     }
 
     fn unfreeze(&mut self) {

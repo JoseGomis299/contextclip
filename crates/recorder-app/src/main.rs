@@ -6,6 +6,7 @@ fn main() {
     use std::sync::Arc;
 
     use recorder_app::control::PIPE_NAME;
+    use recorder_app::keyframes::MediaFoundationFrames;
     use recorder_app::media::WindowsMedia;
     use recorder_app::session::{RecordingSession, library_root_from_env};
     use recorder_app::transcription::WhisperTranscriber;
@@ -36,10 +37,13 @@ fn main() {
         }
     };
     win::log(&format!("library: {}", root.display()));
-    let mut session = RecordingSession::new(library, WindowsMedia, Arc::new(WhisperTranscriber::from_env()));
+    let mut session = RecordingSession::new(library, WindowsMedia, Arc::new(WhisperTranscriber::from_env()))
+        .with_frame_backend(Arc::new(MediaFoundationFrames));
     let processing = session.subscribe_to_processing();
     // Replaces whatever status a previous run left for Pi (see `recorder_app::status`).
     session.publish_idle_status();
+    // Key frames a previous run left `pending` would keep `/rec` waiting.
+    session.recover_interrupted_keyframes();
     if let Err(error) = win::run(session, control, processing) {
         win::log(&format!("shell failed: {error}"));
         std::process::exit(1);

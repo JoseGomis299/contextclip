@@ -1,8 +1,10 @@
 //! Local Whisper transcription coordination behind the [`Transcriber`] seam.
 //!
-//! [`TranscriptionCoordinator`] owns the entire transcription lifecycle for a
-//! recording: acquiring a refcounted [`WhisperEngine`] lease for post-Stop
-//! transcription and running that pass off the UI thread.
+//! [`TranscriptionCoordinator`] owns the entire post-Stop processing of a
+//! recording: acquiring a refcounted [`WhisperEngine`] lease for the final
+//! transcription pass and running it off the UI thread, and extracting key
+//! frames and overview grids on a worker of their own. Scene scanning runs
+//! in parallel with Whisper; moment selection uses the saved transcript.
 //!
 //! [`WhisperTranscriber`] shares one warm model across overlapping final passes,
 //! shutting down when the last active lease drops.
@@ -13,12 +15,13 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use recorder_library::{AudioSource, Library, RecordingId, RecordingPackage};
+use recorder_library::{AudioSource, KeyframesStatus, Library, RecordingId, RecordingPackage};
 use recorder_transcribe::{
     EngineNotice, TranscriptionRequest, TranscriptionStatus, Unavailable,
     WhisperConfig, WhisperEngine,
 };
 
+use crate::keyframes::{FrameBackend, extract_keyframes};
 use crate::session::{ProcessingStage, ProcessingUpdate, TranscriptOutcome, Transcriber, TranscriberSession, TranscriptionStep};
 use crate::status::StatusWriter;
 
@@ -79,9 +82,12 @@ fn drain_engine_notice(engine: &WhisperEngine, notices: &Mutex<Vec<String>>) {
     }
 }
 
-/// Runs post-Stop transcription and reaps completed workers.
+/// Runs post-Stop transcription and key-frame extraction and reaps
+/// completed workers.
 pub struct TranscriptionCoordinator {
     transcriber: Arc<dyn Transcriber>,
+    /// Key frames are extracted only with a backend.
+    frames: Option<Arc<dyn FrameBackend>>,
     status: Arc<StatusWriter>,
     notices: Arc<Mutex<Vec<String>>>,
     processing: Option<Sender<ProcessingUpdate>>,
@@ -96,11 +102,21 @@ impl TranscriptionCoordinator {
     ) -> Self {
         Self {
             transcriber,
+            frames: None,
             status,
             notices,
             processing: None,
             workers: Vec::new(),
         }
+    }
+
+    pub fn set_frame_backend(&mut self, frames: Arc<dyn FrameBackend>) {
+        self.frames = Some(frames);
+    }
+
+    /// Whether video recordings get key frames after Stop.
+    pub fn extracts_keyframes(&self) -> bool {
+        self.frames.is_some()
     }
 
     pub fn subscribe(&mut self) -> Receiver<ProcessingUpdate> {
@@ -117,18 +133,36 @@ impl TranscriptionCoordinator {
         drain_transcriber_notices(self.transcriber.as_ref(), &self.notices);
     }
 
-    /// Runs post-Stop transcription off the UI thread.
+    /// Runs post-Stop transcription off the UI thread and, with
+    /// `keyframes` (the frozen-canvas changes seen while recording; the
+    /// recording's `keyframes` status must already be `pending`), key-frame
+    /// extraction on its own worker in parallel.
     pub fn finish_recording(
         &mut self,
         save_transcript: bool,
         library: Library,
         package: RecordingPackage,
         audio: Vec<AudioSource>,
+        keyframes: Option<Vec<u64>>,
     ) {
         self.reap_finished();
         let id = package.id();
         let report = self.stage_reporter(id);
         report(ProcessingStage::Finalized);
+        // Reported before any transcription outcome, so the recording never
+        // looks fully processed while extraction is still to run.
+        let transcription_finished = if let (Some(canvas), Some(frames)) = (keyframes, self.frames.clone()) {
+            let (sender, receiver) = if save_transcript && !audio.is_empty() {
+                let (sender, receiver) = mpsc::channel();
+                (Some(sender), Some(receiver))
+            } else {
+                (None, None)
+            };
+            self.start_extraction(frames, library.clone(), id, canvas, receiver, report.clone());
+            sender
+        } else {
+            None
+        };
         if audio.is_empty() {
             report(ProcessingStage::SkippedNoAudio);
             return;
@@ -165,6 +199,9 @@ impl TranscriptionCoordinator {
                 push_notice(&notices, message.clone());
             }
             report_worker(terminal);
+            if let Some(finished) = transcription_finished {
+                let _ = finished.send(());
+            }
         });
         match spawned {
             Ok(handle) => self.workers.push(handle),
@@ -174,6 +211,32 @@ impl TranscriptionCoordinator {
                 push_notice(&self.notices, message.clone());
                 report(ProcessingStage::Failed(message));
             }
+        }
+    }
+
+    fn start_extraction(
+        &mut self,
+        frames: Arc<dyn FrameBackend>,
+        library: Library,
+        id: RecordingId,
+        canvas: Vec<u64>,
+        transcription_finished: Option<Receiver<()>>,
+        report: impl Fn(ProcessingStage) + Clone + Send + 'static,
+    ) {
+        report(ProcessingStage::ExtractingKeyframes);
+        let notices = Arc::clone(&self.notices);
+        let (worker_library, worker_notices, worker_report) = (library.clone(), Arc::clone(&notices), report.clone());
+        let spawned = std::thread::Builder::new().name("keyframes".into()).spawn(move || {
+            // A panic must still resolve `pending`: readers wait on it.
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                extract_keyframes(frames.as_ref(), &worker_library, id, &canvas, transcription_finished)
+            }))
+            .unwrap_or_else(|panic| Err(format!("extraction stopped unexpectedly: {}", panic_message(panic.as_ref()))));
+            finish_extraction(outcome, &worker_library, id, &worker_notices, &worker_report);
+        });
+        match spawned {
+            Ok(handle) => self.workers.push(handle),
+            Err(error) => finish_extraction(Err(format!("cannot start: {error}")), &library, id, &notices, &report),
         }
     }
 
@@ -214,6 +277,36 @@ impl Drop for TranscriptionCoordinator {
     fn drop(&mut self) {
         self.wait_all();
     }
+}
+
+/// Publishes the extraction outcome; a failure is non-fatal: the recording
+/// keeps its video and metadata, and `keyframes` becomes `failed`.
+fn finish_extraction(
+    outcome: Result<KeyframesStatus, String>,
+    library: &Library,
+    id: RecordingId,
+    notices: &Mutex<Vec<String>>,
+    report: &impl Fn(ProcessingStage),
+) {
+    match outcome {
+        Ok(status) => report(ProcessingStage::KeyframesReady { count: status.count, pages: status.pages }),
+        Err(why) => {
+            let message = format!("Key frames not extracted: {why}");
+            if let Err(error) = library.set_keyframes_status(id, KeyframesStatus::failed(why)) {
+                push_notice(notices, format!("Key frame status not saved: {error}"));
+            }
+            push_notice(notices, message.clone());
+            report(ProcessingStage::KeyframesFailed(message));
+        }
+    }
+}
+
+fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
+    panic
+        .downcast_ref::<&str>()
+        .map(|text| (*text).to_string())
+        .or_else(|| panic.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "unknown panic".into())
 }
 
 fn drain_transcriber_notices(transcriber: &dyn Transcriber, notices: &Mutex<Vec<String>>) {
