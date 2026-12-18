@@ -2,12 +2,13 @@
 
 use crate::RpcError;
 use crate::audio::{MAX_INLINE_AUDIO_MS, TrackError, WavTrack, clip_wav_len};
+use crate::clip::{ClipPlan, MAX_CLIP_MS};
 use crate::control::AppControl;
 use crate::control::{ControlRequest, ShareContent};
-use crate::frames::{FrameFormat, extract_frames_with_format, plan_frames};
+use crate::frames::{FrameFormat, MAX_FRAMES, MAX_HIGH_FRAMES, MAX_LOW_FRAME_WIDTH, plan_frames, sample_frames};
 use recorder_library::{
-    HitKind, InvalidRecordingId, KeyMoment, Library, LibraryError, NewReview, RecordingDetails, RecordingId,
-    TranscriptSegment,
+    HitKind, InvalidRecordingId, KEYFRAMES_VERSION, KeyMoment, KeyframesState, Library, LibraryError, NewReview,
+    RecordingDetails, RecordingId, TranscriptSegment,
 };
 use serde_json::{Value, json};
 use std::cell::RefCell;
@@ -75,9 +76,11 @@ pub(crate) fn definitions() -> Value {
         tool("get_transcript", "Transcript segments overlapping [from_ms, to_ms). Needs the user's approval in the app for each call. Long ranges are cut; page with next_from_ms.", json!({"id": id, "from_ms": ms("Start, default 0"), "to_ms": ms("End (exclusive), default end of recording")}), &["id"]),
         tool("get_events", "Structured mouse clicks (button, x, y in source pixels) and pressed keys/shortcuts recorded during [from_ms, to_ms) on the pause-excluded media timeline (only recorded while input overlay is enabled; may omit intervals hidden for privacy). Needs the user's approval in the app for each call; page with next_from_ms.", json!({"id": id, "from_ms": ms("Start, default 0"), "to_ms": ms("End (exclusive), default end of recording")}), &["id"]),
         tool("get_screenshot", "One saved screenshot as a PNG image. Needs the user's approval in the app.", json!({"id": id, "number": {"type": "integer", "minimum": 1}}), &["id", "number"]),
-        tool("get_frames", "Up to 8 still frames evenly spread over [from_ms, to_ms) of the video, as PNG (default) or JPEG images (max 1280 px wide). Pass format=\"jpeg\" for lighter/faster payloads (typically 5-10x smaller than PNG). Visual cues in frames: cyan/orange/violet rings = left/right/middle clicks, bottom chips = pressed keys/shortcuts, yellow line = cursor trail, static base + marks = frozen canvas. Needs the user's approval in the app.", json!({"id": id, "from_ms": ms("Start"), "to_ms": ms("End (exclusive)"), "count": {"type": "integer", "minimum": 1, "maximum": 8, "description": "Default 4"}, "format": {"type": "string", "enum": ["png", "jpeg"], "description": "Output image format: \"png\" (default, lossless) or \"jpeg\" (smaller/faster, ~5-10x lighter)"}}), &["id", "from_ms", "to_ms"]),
+        tool("get_overview", "One JPEG overview grid of up to 16 timestamped key moments, with the grid's media range and moment metadata. Page 1 by default. Needs the user's approval in the app for each page.", json!({"id": id, "page": {"type": "integer", "minimum": 1, "description": "Default 1"}}), &["id"]),
+        tool("get_frames", "Up to 32 still frames over [from_ms, to_ms), with near-duplicates dropped. Defaults to JPEG (up to 768 px wide). Use detail=\"high\" only when you need to read detail; it returns PNG (up to 1280 px wide, max 8 frames). Explicit format=\"png\" and format=\"jpeg\" remain supported. Visual cues: coloured rings = mouse clicks, bottom chips = keys, yellow line = cursor trail, static base + marks = frozen canvas. Needs the user's approval in the app.", json!({"id": id, "from_ms": ms("Start"), "to_ms": ms("End (exclusive)"), "count": {"type": "integer", "minimum": 1, "maximum": MAX_FRAMES, "description": "Default 4; maximum 8 with PNG or high detail"}, "format": {"type": "string", "enum": ["png", "jpeg"], "description": "Output format, defaults to jpeg unless detail is high"}, "detail": {"type": "string", "enum": ["high"], "description": "PNG at up to 1280 px wide, maximum 8 frames"}}), &["id", "from_ms", "to_ms"]),
+        tool("get_clip", "An MP4 clip of [from_ms, to_ms) as an embedded video/mp4 resource (MCP resource block) plus its disk path. Starts at the preceding keyframe and lasts at most 60 s. For models that accept video input; otherwise use get_frames. Needs the user's approval in the app.", json!({"id": id, "from_ms": ms("Start; the clip starts at the preceding keyframe"), "to_ms": ms("End (exclusive); at most 60000 ms after from_ms")}), &["id", "from_ms", "to_ms"]),
         tool("get_video", "A file link to the recording's video.mp4 (never inline; unavailable for audio-only recordings). Needs the user's approval in the app.", json!({"id": id}), &["id"]),
-        tool("get_audio", "A recording's WAV audio track (narration.wav for microphone or system.wav for system capture). delivery=\"link\" (default) returns a file link to the whole track. delivery=\"inline\" returns [from_ms, to_ms) as a 16 kHz mono 16-bit WAV MCP audio block (at most 60 s per call); request inline only if you can listen to audio input, otherwise use get_transcript. delivery=\"auto\" inlines for clients known to pass audio to the model (Gemini CLI) when from_ms/to_ms span at most 60 s, and links otherwise. Needs the user's approval in the app.", json!({"id": id, "track": {"type": "string", "enum": ["microphone", "system"], "description": "Optional track to open; defaults to microphone (narration.wav) if present, else system (system.wav)"}, "from_ms": ms("Clip start for inline delivery, default 0"), "to_ms": ms("Clip end (exclusive) for inline delivery, default end of recording; at most 60000 ms after from_ms"), "delivery": {"type": "string", "enum": ["link", "inline", "auto"], "description": "\"link\" (default): file link to the whole track. \"inline\": base64 16 kHz mono WAV clip of the range, only if you can listen to audio. \"auto\": inline for audio-capable clients (Gemini CLI) given a range of at most 60 s, else link"}}), &["id"]),
+        tool("get_audio", "A recording's WAV audio track (narration.wav for microphone or system.wav for system capture). delivery=\"link\" (default) or \"auto\" returns a file link to the whole track. delivery=\"inline\" returns [from_ms, to_ms) as a 16 kHz mono 16-bit WAV MCP audio block (at most 60 s per call); request inline only if you can listen to audio input, otherwise use get_transcript. Needs the user's approval in the app.", json!({"id": id, "track": {"type": "string", "enum": ["microphone", "system"], "description": "Optional track to open; defaults to microphone (narration.wav) if present, else system (system.wav)"}, "from_ms": ms("Clip start for inline delivery, default 0"), "to_ms": ms("Clip end (exclusive) for inline delivery, default end of recording; at most 60000 ms after from_ms"), "delivery": {"type": "string", "enum": ["link", "inline", "auto"], "description": "\"link\" (default) or \"auto\": file link to the whole track. \"inline\": base64 16 kHz mono WAV clip of the range, only if you can listen to audio."}}), &["id"]),
         tool("start_recording", "Ask the user, in the app, to start a new recording. Returns whether they accepted; capture never starts without their confirmation.", json!({"description": {"type": "string", "description": "What to record and why, shown to the user"}}), &["description"]),
         tool("save_review", "Append your completed review of a recording: a short summary and key moments. Call once per review; this is the only way a review is saved.", json!({"id": id, "summary": {"type": "string"}, "key_moments": {"type": "array", "items": {"type": "object", "properties": {"at_ms": ms("Media time"), "note": {"type": "string"}}, "required": ["at_ms", "note"], "additionalProperties": false}}}), &["id", "summary"]),
     ])
@@ -106,7 +109,9 @@ pub(crate) fn call<C: AppControl>(cx: &Context<C>, params: &Value) -> Result<Val
         "get_transcript" => get_transcript(cx, args),
         "get_events" => get_events(cx, args),
         "get_screenshot" => get_screenshot(cx, args),
+        "get_overview" => get_overview(cx, args),
         "get_frames" => get_frames(cx, args),
+        "get_clip" => get_clip(cx, args),
         "get_video" => get_video(cx, args),
         "get_audio" => get_audio(cx, args),
         "start_recording" => start_recording(cx, args),
@@ -574,20 +579,67 @@ fn get_screenshot<C: AppControl>(cx: &Context<C>, args: &Value) -> Outcome {
     ]))
 }
 
+fn get_overview<C: AppControl>(cx: &Context<C>, args: &Value) -> Outcome {
+    let id = recording_id(args)?;
+    let page = match args.get("page") {
+        None => 1,
+        Some(value) => value.as_u64().and_then(|n| u32::try_from(n).ok()).filter(|&n| n != 0)
+            .ok_or("`page` must be a positive integer")?,
+    };
+    let (library, details) = details(cx, id)?;
+    let unavailable = || format!("Overview page {page} is unavailable for this recording.");
+    if !keyframes_ready(&details) {
+        return Err(unavailable());
+    }
+    let index = library.overview(id).map_err(library_error)?
+        .filter(|index| index.version == KEYFRAMES_VERSION).ok_or_else(unavailable)?;
+    let grid = index.pages.iter().find(|grid| grid.page == page && (1..=16).contains(&grid.keyframes.len()))
+        .ok_or_else(unavailable)?;
+    authorize(cx, &details, ShareContent::Frames, format!("overview page {page} of \"{}\"", details.metadata.title))?;
+
+    let frames = library.keyframes(id).map_err(library_error)?
+        .filter(|index| index.version == KEYFRAMES_VERSION).ok_or_else(unavailable)?;
+    let moments = grid.keyframes.iter().map(|number| {
+        let frame = frames.frames.iter().find(|frame| frame.number == *number).ok_or_else(unavailable)?;
+        Ok(json!({"number": frame.number, "media_time_ms": frame.media_time_ms, "reasons": frame.reasons}))
+    }).collect::<Result<Vec<_>, String>>()?;
+    let jpeg = library.overview_jpeg(id, page).map_err(library_error)?;
+    let facts = json!({
+        "page": page, "pages": index.pages.len(), "from_ms": grid.from_ms, "to_ms": grid.to_ms,
+        "keyframes": moments, "dropped_near_duplicates": frames.dropped_near_duplicates,
+    });
+    let mut result = content_result(vec![text(facts.to_string()), encoded_image(&jpeg, FrameFormat::Jpeg)]);
+    result["structuredContent"] = facts;
+    Ok(result)
+}
+
+fn keyframes_ready(details: &RecordingDetails) -> bool {
+    details.metadata.keyframes.as_ref().is_some_and(|k| k.status == KeyframesState::Ready)
+}
+
 fn get_frames<C: AppControl>(cx: &Context<C>, args: &Value) -> Outcome {
     let id = recording_id(args)?;
     let (from, to) = (required_ms(args, "from_ms")?, required_ms(args, "to_ms")?);
     let count = match args.get("count") {
         None | Some(Value::Null) => 4,
-        Some(count) => count.as_u64().ok_or("`count` must be an integer from 1 to 8")?,
+        Some(count) => count.as_u64().ok_or("`count` must be an integer from 1 to 32")?,
+    };
+    let high = match args.get("detail") {
+        None => false,
+        Some(Value::String(s)) if s == "high" => true,
+        Some(_) => return Err("`detail` must be \"high\"".into()),
     };
     let format = match args.get("format") {
-        None => FrameFormat::Png,
+        None if high => FrameFormat::Png,
+        None => FrameFormat::Jpeg,
         Some(Value::String(s)) if s == "png" => FrameFormat::Png,
         Some(Value::String(s)) if s == "jpeg" => FrameFormat::Jpeg,
         Some(_) => return Err("`format` must be \"png\" or \"jpeg\"".into()),
     };
-    let (_, details) = details(cx, id)?;
+    if high && format != FrameFormat::Png {
+        return Err("`detail: \"high\"` requires PNG".into());
+    }
+    let (library, details) = details(cx, id)?;
     if !details.has_video {
         return Err(if is_audio_only(&details) {
             format!("Recording {id} is audio-only and has no video file.")
@@ -597,18 +649,138 @@ fn get_frames<C: AppControl>(cx: &Context<C>, args: &Value) -> Outcome {
     }
     let duration = details.metadata.duration_ms.unwrap_or(0);
     let times = plan_frames(from, to, count, duration)?;
-    let scope = format!("{} frame(s) between {} and {}", times.len(), clock(from), clock(to));
-    authorize(cx, &details, ShareContent::Frames, format!("{scope} of \"{}\"", details.metadata.title))?;
-    let frames = extract_frames_with_format(&details.video, &times, format).map_err(|e| {
-        eprintln!("video-prompting-mcp: {e}");
-        "the frames could not be extracted; details are in the server log".to_string()
-    })?;
-    let mut content = Vec::with_capacity(frames.len() * 2);
-    for (time, bytes) in times.iter().zip(&frames) {
-        content.push(text(format!("Frame at {} ({time} ms)", clock(*time))));
-        content.push(encoded_image(bytes, format));
+    if count > MAX_HIGH_FRAMES && format == FrameFormat::Png {
+        let option = if high { "`detail: \"high\"`" } else { "`format: \"png\"`" };
+        return Err(format!("`count` must be from 1 to {MAX_HIGH_FRAMES} with {option}"));
     }
-    Ok(content_result(content))
+
+    let scope = format!("{count} frame(s) between {} and {}", clock(from), clock(to));
+    authorize(cx, &details, ShareContent::Frames, format!("{scope} of \"{}\"", details.metadata.title))?;
+    let mut frames = Vec::new();
+    let mut dropped = 0;
+    let mut persisted = false;
+    let mut candidates = times;
+    if keyframes_ready(&details)
+        && let Some(index) = library.keyframes(id).map_err(library_error)?.filter(|i| i.version == KEYFRAMES_VERSION)
+    {
+        let mut moments: Vec<_> = index.frames.iter().filter(|frame| (from..to).contains(&frame.media_time_ms)).collect();
+        moments.sort_by_key(|frame| frame.media_time_ms);
+        if !moments.is_empty() && moments.len() <= count as usize && format == FrameFormat::Jpeg
+            && moments.iter().all(|frame| frame.width <= MAX_LOW_FRAME_WIDTH)
+        {
+            for frame in moments {
+                frames.push((frame.media_time_ms, library.keyframe_jpeg(id, frame.number).map_err(library_error)?));
+            }
+            dropped = index.dropped_near_duplicates;
+            persisted = true;
+        } else if !moments.is_empty() {
+            if moments.len() > count as usize {
+                let picks = plan_frames(0, moments.len() as u64, count, moments.len() as u64)?;
+                candidates = picks.into_iter().map(|i| moments[i as usize].media_time_ms).collect();
+            } else {
+                candidates = moments.into_iter().map(|frame| frame.media_time_ms).collect();
+            }
+        }
+    }
+    if !persisted {
+        (frames, dropped) = sample_frames(&details.video, &candidates, format).map_err(|e| {
+            eprintln!("video-prompting-mcp: {e}");
+            "the frames could not be extracted; details are in the server log".to_string()
+        })?;
+    }
+
+    let mut content = Vec::with_capacity(frames.len() * 2 + 1);
+    let mut media_times_ms = Vec::with_capacity(frames.len());
+    for (time, bytes) in frames {
+        media_times_ms.push(time);
+        let label = if persisted { "Frame at" } else { "Frame shown at" };
+        content.push(text(format!("{label} {} ({time} ms)", clock(time))));
+        content.push(encoded_image(&bytes, format));
+    }
+    let scope = if persisted { "recording-wide key-frame extraction" } else { "this frame request" };
+    content.push(text(format!("Near-duplicates dropped during {scope}: {dropped}.")));
+    let mut result = content_result(content);
+    result["structuredContent"] = json!({"media_times_ms": media_times_ms, "dropped_near_duplicates": dropped});
+    Ok(result)
+}
+
+fn get_clip<C: AppControl>(cx: &Context<C>, args: &Value) -> Outcome {
+    let id = recording_id(args)?;
+    let (from, to) = (required_ms(args, "from_ms")?, required_ms(args, "to_ms")?);
+    if to <= from {
+        return Err("`to_ms` must be greater than `from_ms`".into());
+    }
+    let span = to - from;
+    if span > MAX_CLIP_MS {
+        return Err(format!(
+            "Video clips are limited to {MAX_CLIP_MS} ms per call; {} to {} is {span} ms. \
+             Pass `from_ms`/`to_ms` spanning at most {MAX_CLIP_MS} ms, or use get_frames.",
+            clock(from),
+            clock(to)
+        ));
+    }
+    let (_, details) = details(cx, id)?;
+    if !details.has_video {
+        return Err(if is_audio_only(&details) {
+            format!("Recording {id} is audio-only and has no video file.")
+        } else {
+            format!("Recording {id} has no video file.")
+        });
+    }
+    let duration = details.metadata.duration_ms.unwrap_or(0);
+    check_range(from, Some(to), duration)?;
+    let plan = ClipPlan::plan(&details.video, from, to).map_err(|error| {
+        eprintln!("video-prompting-mcp: cannot cut a clip of {id}: {error}");
+        "The video clip could not be extracted; details are in the server log.".to_string()
+    })?;
+    let title = &details.metadata.title;
+    let range = format!("from {} to {}", clock(plan.from_ms), clock(plan.to_ms));
+    let kb = plan.bytes.div_ceil(1024);
+    authorize(
+        cx,
+        &details,
+        ShareContent::Video,
+        format!(
+            "video clip of \"{title}\" {range} ({} ms, about {kb} KB, embedded MP4)",
+            plan.duration_ms
+        ),
+    )?;
+    let mp4 = plan.build().map_err(|error| {
+        eprintln!("video-prompting-mcp: cannot build a clip of {id}: {error}");
+        "The video clip could not be extracted; details are in the server log.".to_string()
+    })?;
+    let dir = std::env::temp_dir().join("video-prompting-clips").join(std::process::id().to_string());
+    fs::create_dir_all(&dir).map_err(|error| {
+        eprintln!("video-prompting-mcp: cannot create {}: {error}", dir.display());
+        "The video clip could not be saved; details are in the server log.".to_string()
+    })?;
+    let path = dir.join(format!("{id}-{from}-{to}.mp4"));
+    fs::write(&path, &mp4).map_err(|error| {
+        eprintln!("video-prompting-mcp: cannot write {}: {error}", path.display());
+        "The video clip could not be saved; details are in the server log.".to_string()
+    })?;
+    let bytes = mp4.len();
+    let path_text = path.to_string_lossy().into_owned();
+    let uri = file_uri(&path);
+    let caption = format!(
+        "Video clip of \"{title}\" (recording {id}) {range} ({} ms, {bytes} bytes): {path_text}",
+        plan.duration_ms
+    );
+    let mut result = content_result(vec![
+        text(caption),
+        json!({
+            "type": "resource",
+            "resource": {"uri": uri, "mimeType": "video/mp4", "blob": base64(&mp4)},
+        }),
+    ]);
+    result["structuredContent"] = json!({
+        "path": path_text,
+        "from_ms": plan.from_ms,
+        "to_ms": plan.to_ms,
+        "duration_ms": plan.duration_ms,
+        "bytes": bytes,
+    });
+    Ok(result)
 }
 
 fn get_video<C: AppControl>(cx: &Context<C>, args: &Value) -> Outcome {
@@ -644,14 +816,6 @@ fn get_video<C: AppControl>(cx: &Context<C>, args: &Value) -> Outcome {
     ]))
 }
 
-/// Clients known to hand MCP `audio` blocks to the model, for
-/// `delivery: "auto"`. Gemini CLI connects as `gemini-cli-mcp-client`
-/// (google-gemini/gemini-cli packages/core/src/tools/mcp-client.ts,
-/// `connectToMcpServer`, commit 47337ee) and its mcp-tool.ts forwards audio
-/// content as Gemini `inlineData`. No MCP capability advertises this, so the
-/// match is on `clientInfo.name` (initialize or per-request `_meta`).
-const INLINE_AUDIO_CLIENTS: &[&str] = &["gemini-cli-mcp-client"];
-
 fn get_audio<C: AppControl>(cx: &Context<C>, args: &Value) -> Outcome {
     let id = recording_id(args)?;
     let track = match args.get("track") {
@@ -661,14 +825,12 @@ fn get_audio<C: AppControl>(cx: &Context<C>, args: &Value) -> Outcome {
         Some(_) => return Err("`track` must be \"microphone\" or \"system\"".into()),
     };
     let (from, to) = (optional_ms(args, "from_ms")?, optional_ms(args, "to_ms")?);
-    // `auto` is best effort: inline only for a listening client and a range
-    // that fits the cap; otherwise the link plus a hint.
-    let (inline, best_effort) = match args.get("delivery") {
-        None => (false, false),
-        Some(Value::String(s)) if s == "link" => (false, false),
-        Some(Value::String(s)) if s == "inline" => (true, false),
-        Some(Value::String(s)) if s == "auto" => (INLINE_AUDIO_CLIENTS.contains(&cx.client), true),
-        Some(_) => return Err("`delivery` must be \"link\", \"inline\" or \"auto\"".into()),
+    // The model's explicit delivery choice is the only audio capability signal.
+    let inline = match args.get("delivery").and_then(Value::as_str) {
+        Some("inline") => true,
+        Some("link" | "auto") => false,
+        None if args.get("delivery").is_none() => false,
+        _ => return Err("`delivery` must be \"link\", \"inline\" or \"auto\"".into()),
     };
     if let (Some(from), Some(to)) = (from, to)
         && to <= from
@@ -704,16 +866,8 @@ fn get_audio<C: AppControl>(cx: &Context<C>, args: &Value) -> Outcome {
     if ranged && let Some(duration) = details.metadata.duration_ms {
         check_range(from.unwrap_or(0), to, duration)?;
     }
-    let mut hint = false;
     if inline {
-        if best_effort && !ranged {
-            hint = true;
-        } else {
-            match inline_audio(cx, &details, label, path, from.unwrap_or(0), to, best_effort)? {
-                Some(result) => return Ok(result),
-                None => hint = true,
-            }
-        }
+        return inline_audio(cx, &details, label, path, from.unwrap_or(0), to);
     }
     authorize(cx, &details, ShareContent::Audio, format!("{label} audio file of \"{title}\""))?;
     let uri = file_uri(path);
@@ -724,12 +878,6 @@ fn get_audio<C: AppControl>(cx: &Context<C>, args: &Value) -> Outcome {
         caption.push_str(&format!(
             " The link covers the whole track; the requested range is {} to {end}.",
             clock(from.unwrap_or(0))
-        ));
-    }
-    if hint {
-        caption.push_str(&format!(
-            " For inline audio, pass `from_ms`/`to_ms` spanning at most {} s.",
-            MAX_INLINE_AUDIO_MS / 1000
         ));
     }
     Ok(content_result(vec![
@@ -746,9 +894,8 @@ fn get_audio<C: AppControl>(cx: &Context<C>, args: &Value) -> Outcome {
     ]))
 }
 
-/// One bounded range of a track as an MCP `audio` block. Every check runs
-/// before the user is asked; the approval names track, range and size.
-/// With `best_effort`, a range over the cap is `Ok(None)` (caller links).
+/// One bounded range of a track as an MCP `audio` block. Header/range checks
+/// precede approval; sample reads and resampling happen only after approval.
 fn inline_audio<C: AppControl>(
     cx: &Context<C>,
     details: &RecordingDetails,
@@ -756,8 +903,7 @@ fn inline_audio<C: AppControl>(
     path: &Path,
     from: u64,
     to: Option<u64>,
-    best_effort: bool,
-) -> Result<Option<Value>, String> {
+) -> Outcome {
     let track = WavTrack::open(path).map_err(|error| match error {
         TrackError::Unsupported(why) => {
             eprintln!("video-prompting-mcp: cannot cut {why}");
@@ -772,9 +918,6 @@ fn inline_audio<C: AppControl>(
     check_range(from, to, end)?;
     let to = to.unwrap_or(end);
     let ms = to - from;
-    if ms > MAX_INLINE_AUDIO_MS && best_effort {
-        return Ok(None);
-    }
     if ms > MAX_INLINE_AUDIO_MS {
         return Err(format!(
             "Inline audio is limited to {MAX_INLINE_AUDIO_MS} ms per call; {} to {} is {ms} ms. \
@@ -796,13 +939,13 @@ fn inline_audio<C: AppControl>(
         format!("the {label} audio file could not be read; details are in the server log")
     })?;
     let id = details.metadata.id;
-    Ok(Some(content_result(vec![
+    Ok(content_result(vec![
         text(format!(
             "Audio clip ({label}) of \"{title}\" (recording {id}) {range} ({ms} ms): 16 kHz mono 16-bit WAV, {} bytes.",
             wav.len()
         )),
         json!({"type": "audio", "data": base64(&wav), "mimeType": "audio/wav"}),
-    ])))
+    ]))
 }
 
 fn start_recording<C: AppControl>(cx: &Context<C>, args: &Value) -> Outcome {

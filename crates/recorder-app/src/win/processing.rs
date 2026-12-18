@@ -13,6 +13,8 @@ use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Error, PCWSTR, Result, w};
 
+use recorder_library::RecordingId;
+
 use crate::session::{ProcessingStage, ProcessingUpdate};
 use crate::theme;
 
@@ -22,33 +24,90 @@ const RESULT_DISPLAY: Duration = Duration::from_secs(5);
 // STATIC control styles SS_CENTER and SS_CENTERIMAGE (WinUser.h).
 const CENTERED_STATIC: WINDOW_STYLE = WINDOW_STYLE(0x0001 | 0x0200);
 
+/// One processing track of a recording: `Active` while it runs, `Done` with
+/// its outcome label once it ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Track {
+    Idle,
+    Active(ProcessingStage),
+    Done(&'static str),
+}
+
+/// A recording whose transcription or key-frame extraction still runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Pending {
+    id: RecordingId,
+    transcription: Track,
+    keyframes: Track,
+}
+
+impl Pending {
+    fn running(&self) -> bool {
+        matches!(self.transcription, Track::Active(_)) || matches!(self.keyframes, Track::Active(_))
+    }
+
+    /// Both running steps, transcription first.
+    fn label(&self) -> String {
+        match (&self.transcription, &self.keyframes) {
+            (Track::Active(stage), Track::Active(_)) => format!("{} · {KEYFRAMES_ACTIVE}", active_label(stage)),
+            (Track::Active(stage), _) => active_label(stage).to_string(),
+            _ => format!("Processing recording — {KEYFRAMES_ACTIVE}"),
+        }
+    }
+
+    /// Both outcomes once neither runs.
+    fn result(&self) -> String {
+        let transcription = match self.transcription {
+            Track::Done(label) => label,
+            _ => "Recording saved",
+        };
+        match self.keyframes {
+            Track::Done(label) => format!("{transcription} · {label}"),
+            _ => transcription.to_string(),
+        }
+    }
+}
+
+const KEYFRAMES_ACTIVE: &str = "extracting key frames";
+
 #[derive(Default)]
 pub(super) struct ProcessingOverlay {
-    pending: Vec<ProcessingUpdate>,
-    result: Option<(Instant, &'static str)>,
+    pending: Vec<Pending>,
+    result: Option<(Instant, String)>,
     window: Option<StatusWindow>,
-    shown: Option<&'static str>,
+    shown: Option<String>,
 }
 
 impl ProcessingOverlay {
     pub(super) fn update(&mut self, update: ProcessingUpdate, now: Instant) {
-        if let Some(index) = self.pending.iter().position(|item| item.id == update.id) {
-            self.pending.remove(index);
-        }
-        if let Some(message) = terminal_label(&update.stage) {
-            self.result = Some((now + RESULT_DISPLAY, message));
+        let mut item = match self.pending.iter().position(|item| item.id == update.id) {
+            Some(index) => self.pending.remove(index),
+            None => Pending { id: update.id, transcription: Track::Idle, keyframes: Track::Idle },
+        };
+        let track = match update.stage {
+            ProcessingStage::ExtractingKeyframes
+            | ProcessingStage::KeyframesReady { .. }
+            | ProcessingStage::KeyframesFailed(_) => &mut item.keyframes,
+            _ => &mut item.transcription,
+        };
+        *track = match terminal_label(&update.stage) {
+            Some(label) => Track::Done(label),
+            None => Track::Active(update.stage),
+        };
+        if item.running() {
+            self.pending.push(item);
         } else {
-            self.pending.push(update);
+            self.result = Some((now + RESULT_DISPLAY, item.result()));
         }
     }
 
-    fn label(&self) -> Option<&'static str> {
-        self.pending.last().map(|item| active_label(&item.stage))
-            .or_else(|| self.result.map(|(_, message)| message))
+    fn label(&self) -> Option<String> {
+        self.pending.last().map(Pending::label)
+            .or_else(|| self.result.as_ref().map(|(_, message)| message.clone()))
     }
 
     pub(super) fn sync(&mut self, owner: HWND, now: Instant) {
-        if self.result.is_some_and(|(expiry, _)| now >= expiry) {
+        if self.result.as_ref().is_some_and(|(expiry, _)| now >= *expiry) {
             self.result = None;
         }
         let next = self.label();
@@ -56,7 +115,7 @@ impl ProcessingOverlay {
             return;
         }
         self.shown = next;
-        let Some(message) = next else {
+        let Some(message) = self.shown.as_deref() else {
             self.window = None;
             return;
         };
@@ -78,6 +137,8 @@ fn terminal_label(stage: &ProcessingStage) -> Option<&'static str> {
         ProcessingStage::TranscriptOff => Some("Recording saved — transcript off"),
         ProcessingStage::Unavailable(_) => Some("Recording saved — Whisper unavailable"),
         ProcessingStage::Failed(_) => Some("Recording saved — transcription failed"),
+        ProcessingStage::KeyframesReady { .. } => Some("key frames ready"),
+        ProcessingStage::KeyframesFailed(_) => Some("key frames failed"),
         _ => None,
     }
 }
@@ -198,10 +259,47 @@ mod tests {
         overlay.update(ProcessingUpdate { id: first, stage: ProcessingStage::Completed { has_segments: false } }, now);
         assert_eq!(overlay.pending.len(), 1);
         assert_eq!(overlay.pending[0].id, second);
-        assert_eq!(active_label(&overlay.pending[0].stage), "Processing recording — transcribing with Whisper");
-        assert_eq!(overlay.result, Some((now + RESULT_DISPLAY, "Recording saved — no transcript text found")));
-        assert_eq!(overlay.label(), Some("Processing recording — transcribing with Whisper"));
+        assert_eq!(overlay.pending[0].label(), "Processing recording — transcribing with Whisper");
+        let result = |text: &str| Some((now + RESULT_DISPLAY, text.to_string()));
+        assert_eq!(overlay.result, result("Recording saved — no transcript text found"));
+        assert_eq!(overlay.label().as_deref(), Some("Processing recording — transcribing with Whisper"));
         assert_eq!(ProcessingOverlay::default().label(), None);
+    }
+
+    #[test]
+    fn key_frames_show_alongside_transcription_and_finish_the_recording_last() {
+        let now = Instant::now();
+        let id = "00000000000000000000000000000004".parse().unwrap();
+        let mut overlay = ProcessingOverlay::default();
+        let mut update = |stage| overlay.update(ProcessingUpdate { id, stage }, now);
+        update(ProcessingStage::Finalized);
+        update(ProcessingStage::ExtractingKeyframes);
+        update(ProcessingStage::Transcribing {
+            source: AudioSource::Microphone, step: TranscriptionStep::RunningWhisper,
+        });
+        assert_eq!(
+            overlay.label().as_deref(),
+            Some("Processing recording — transcribing with Whisper · extracting key frames"),
+        );
+        overlay.update(ProcessingUpdate { id, stage: ProcessingStage::Completed { has_segments: true } }, now);
+        assert_eq!(overlay.result, None, "not done while key frames run");
+        assert_eq!(overlay.label().as_deref(), Some("Processing recording — extracting key frames"));
+        overlay.update(ProcessingUpdate { id, stage: ProcessingStage::KeyframesFailed("x".into()) }, now);
+        assert!(overlay.pending.is_empty());
+        assert_eq!(
+            overlay.label().as_deref(),
+            Some("Recording saved — transcript ready · key frames failed"),
+        );
+
+        // Key frames finishing first leave transcription on its own.
+        let mut overlay = ProcessingOverlay::default();
+        for stage in [ProcessingStage::Finalized, ProcessingStage::ExtractingKeyframes,
+            ProcessingStage::KeyframesReady { count: 3, pages: 1 }] {
+            overlay.update(ProcessingUpdate { id, stage }, now);
+        }
+        assert_eq!(overlay.label().as_deref(), Some("Processing recording — recording saved"));
+        overlay.update(ProcessingUpdate { id, stage: ProcessingStage::SkippedNoAudio }, now);
+        assert_eq!(overlay.label().as_deref(), Some("Recording saved — no audio to transcribe · key frames ready"));
     }
 
     #[test]
@@ -212,8 +310,8 @@ mod tests {
         overlay.update(ProcessingUpdate { id, stage: ProcessingStage::Finalized }, now);
         overlay.update(ProcessingUpdate { id, stage: ProcessingStage::TranscriptOff }, now);
         assert!(overlay.pending.is_empty());
-        assert_eq!(overlay.result, Some((now + RESULT_DISPLAY, "Recording saved — transcript off")));
-        assert_eq!(overlay.label(), Some("Recording saved — transcript off"));
+        assert_eq!(overlay.result, Some((now + RESULT_DISPLAY, "Recording saved — transcript off".to_string())));
+        assert_eq!(overlay.label().as_deref(), Some("Recording saved — transcript off"));
     }
 
     #[test]

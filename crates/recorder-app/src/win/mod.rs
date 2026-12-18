@@ -1785,11 +1785,11 @@ impl App {
                 drop(overlay);
                 self.focus_canvas();
                 match self.session.save_screenshot_with_pixels(capture) {
-                    Ok((size, pixels)) => {
+                    Ok((size, pixels, number)) => {
                         log("screenshot saved");
                         let source = self.mapping().bounds();
                         let area = self.work_area_for(source.x + source.width as i32 / 2, source.y + source.height as i32 / 2);
-                        self.screenshot_notice = match ScreenshotNotice::show(area, size, &pixels) {
+                        self.screenshot_notice = match ScreenshotNotice::show(area, size, &pixels, number) {
                             Ok(notice) => notice,
                             Err(error) => {
                                 log(&format!("cannot show saved screenshot notice: {error}"));

@@ -3,6 +3,7 @@ members = [
     "crates/recorder-app",
     "crates/recorder-audio",
     "crates/recorder-capture",
+    "crates/recorder-frames",
     "crates/recorder-interaction",
     "crates/recorder-library",
     "crates/recorder-mcp",

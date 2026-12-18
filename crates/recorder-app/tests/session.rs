@@ -5,7 +5,7 @@
 use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::rc::Rc;
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -18,6 +18,8 @@ use recorder_app::session::{
 use recorder_app::sources::{AudioSettings, ScreenRect, Source, SourceKind};
 use recorder_app::transcription::WhisperTranscriber;
 use recorder_audio::CaptureSource;
+use recorder_frames::Image;
+use recorder_frames::similarity::Fingerprint;
 use recorder_interaction::{ComposedFrame, PixelRect, RegionCapture, RgbaLayer, Size};
 use recorder_library::{
     AudioSource, Finalization, Library, NewRecording, RecordingPackage, RecordingState, Transcript, TranscriptSegment,
@@ -559,7 +561,8 @@ fn screenshot_preview_exposes_the_single_saved_crop() {
     rig.backend.handle(Request::ToggleRecording).unwrap();
     let Ok(Outcome::PickRegion(frame)) = rig.backend.handle(Request::Screenshot) else { panic!("no frame") };
     let region = PixelRect { x: 1, y: 0, width: 3, height: 2 };
-    let (size, pixels) = rig.backend.save_screenshot_with_pixels(RegionCapture { frame, region }).unwrap();
+    let (size, pixels, number) = rig.backend.save_screenshot_with_pixels(RegionCapture { frame, region }).unwrap();
+    assert_eq!(number, 1);
     assert_eq!(size, Size::new(3, 2).unwrap());
     assert_eq!(pixels, [1, 0, 9, 255, 2, 0, 9, 255, 3, 0, 9, 255, 1, 1, 9, 255, 2, 1, 9, 255, 3, 1, 9, 255]);
     rig.backend.handle(Request::ToggleRecording).unwrap();
@@ -1655,4 +1658,266 @@ fn video_settings_are_forwarded_into_media_start_requests() {
     backend.handle(Request::ToggleRecording).unwrap();
 
     assert_eq!(*video_requests.borrow(), [VideoSettings::default(), custom]);
+}
+
+/// Frame backend that can signal when the scene fingerprints are computed,
+/// wait on a gate, fail, or panic.
+#[derive(Default)]
+struct FakeFrames {
+    gate: Mutex<Option<Receiver<()>>>,
+    scene_scanned: Option<Sender<()>>,
+    fail: Option<String>,
+    panic: bool,
+}
+
+impl recorder_app::keyframes::FrameBackend for FakeFrames {
+    fn fingerprints(&self, _: &Path, times: &[u64]) -> Result<Vec<Fingerprint>, String> {
+        if let Some(gate) = self.gate.lock().unwrap().take() {
+            gate.recv_timeout(Duration::from_secs(10)).expect("extraction released");
+        }
+        let fingerprints = times.iter().map(|_| Fingerprint::of(&Image::filled(64, 36, [0; 3]))).collect();
+        if let Some(scene_scanned) = &self.scene_scanned {
+            scene_scanned.send(()).unwrap();
+        }
+        Ok(fingerprints)
+    }
+    fn frames(&self, _: &Path, times: &[u64], _: u32) -> Result<Vec<Image>, String> {
+        if self.panic {
+            panic!("decoder bug");
+        }
+        if let Some(why) = &self.fail {
+            return Err(why.clone());
+        }
+        Ok(times.iter().map(|&t| Image::filled(768, 432, [(t / 100 % 256) as u8; 3])).collect())
+    }
+    fn encode_jpeg(&self, _: &Image, _: f32) -> Result<Vec<u8>, String> {
+        Ok(b"\xFF\xD8\xFF".to_vec())
+    }
+}
+
+fn keyframes_of(library: &Library, id: recorder_library::RecordingId) -> serde_json::Value {
+    let metadata = library.root().join(id.to_string()).join("metadata.json");
+    serde_json::from_slice::<serde_json::Value>(&std::fs::read(metadata).unwrap()).unwrap()["keyframes"].clone()
+}
+
+#[test]
+fn video_recordings_get_keyframes_in_parallel_and_finish_when_both_tracks_end() {
+    use recorder_library::{InputEventKind, KeyframeReason, MouseButtonKind};
+
+    let Rig { _dir, library, transcriber, backend, .. } =
+        rig(recorded_mic(), TranscriptOutcome::Completed(transcript()));
+    let frames = Arc::new(FakeFrames::default());
+    let (release_frames, frames_gate) = mpsc::channel();
+    *frames.gate.lock().unwrap() = Some(frames_gate);
+    let (release_whisper, whisper_gate) = mpsc::channel();
+    *transcriber.gate.lock().unwrap() = Some(whisper_gate);
+    let mut backend = backend.with_frame_backend(frames);
+    let updates = backend.subscribe_to_processing();
+    backend.publish_idle_status();
+
+    backend.handle(Request::ToggleRecording).unwrap();
+    backend.record_input_event(InputEventKind::Click { button: MouseButtonKind::Left, x: 1, y: 1 });
+    backend.handle(Request::ToggleFreeze).unwrap();
+    backend.update_marks(Some(RgbaLayer::new(Size::new(4, 2).unwrap())));
+    backend.handle(Request::ToggleRecording).unwrap();
+
+    let id = library.latest().unwrap().expect("visible before processing").id;
+    let text = id.to_string();
+    assert_eq!(keyframes_of(&library, id), serde_json::json!({"status": "pending", "count": 0, "pages": 0}));
+    assert_eq!(status(&library), expected_status(Some(&text), "processing", Some("recording_saved, extracting_keyframes")));
+
+    release_whisper.send(()).unwrap();
+    let step = || {
+        // Read without `status`'s temp-file check: the app may be mid-replace.
+        std::fs::read(library.root().join(".status").join("current.json")).ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .map(|value| value["step"].clone())
+    };
+    wait_until("transcription ends first", || step() == Some(serde_json::json!("extracting_keyframes")));
+    assert_eq!(status(&library)["state"], "processing", "not done while key frames run");
+    assert_eq!(library.transcript(id).unwrap(), Some(transcript()));
+
+    release_frames.send(()).unwrap();
+    backend.wait_for_transcriptions();
+    assert_eq!(status(&library), expected_status(Some(&text), "done", Some("transcript_ready")));
+    let index = library.keyframes(id).unwrap().expect("keyframes/index.json");
+    assert!(index.frames[0].reasons.contains(&KeyframeReason::Canvas), "{:?}", index.frames[0]);
+    assert!(index.frames[0].reasons.contains(&KeyframeReason::Click), "events.json clicks are moments");
+    let pages = library.overview(id).unwrap().unwrap().pages.len();
+    assert_eq!(
+        keyframes_of(&library, id),
+        serde_json::json!({"status": "ready", "count": index.frames.len(), "pages": pages}),
+    );
+    let stages: Vec<ProcessingStage> = updates.try_iter().map(|update| update.stage).collect();
+    assert_eq!(&stages[..2], [ProcessingStage::Finalized, ProcessingStage::ExtractingKeyframes]);
+    assert_eq!(
+        stages.last(),
+        Some(&ProcessingStage::KeyframesReady { count: index.frames.len() as u32, pages: pages as u32 }),
+    );
+    assert!(stages.contains(&ProcessingStage::Completed { has_segments: true }));
+    assert!(backend.take_notices().is_empty());
+}
+
+#[test]
+fn keyframes_include_narration_when_scene_scan_finishes_before_whisper() {
+    use recorder_library::KeyframeReason;
+
+    let Rig { _dir, library, transcriber, backend, .. } =
+        rig(recorded_mic(), TranscriptOutcome::Completed(transcript()));
+    let (scene_scanned, scan) = mpsc::channel();
+    let (release_whisper, whisper_gate) = mpsc::channel();
+    *transcriber.gate.lock().unwrap() = Some(whisper_gate);
+    let mut backend = backend.with_frame_backend(Arc::new(FakeFrames {
+        scene_scanned: Some(scene_scanned),
+        ..FakeFrames::default()
+    }));
+    let updates = backend.subscribe_to_processing();
+    backend.handle(Request::ToggleRecording).unwrap();
+    backend.handle(Request::ToggleRecording).unwrap();
+
+    scan.recv_timeout(Duration::from_secs(2)).expect("scene scan runs with Whisper held");
+    let id = library.latest().unwrap().unwrap().id;
+    assert_eq!(library.transcript(id).unwrap(), None);
+    for stage in [ProcessingStage::Finalized, ProcessingStage::ExtractingKeyframes] {
+        assert_eq!(updates.try_recv().unwrap().stage, stage);
+    }
+    // Give an incorrectly ungated worker a chance to publish. The gate, not
+    // timing, ensures any stage received here is definitely before Whisper.
+    let premature = updates.recv_timeout(Duration::from_secs(1));
+    let pending = keyframes_of(&library, id);
+    release_whisper.send(()).unwrap();
+    backend.wait_for_transcriptions();
+
+    assert_eq!(library.transcript(id).unwrap(), Some(transcript()));
+    let index = library.keyframes(id).unwrap().unwrap();
+    assert_eq!(index.frames[0].media_time_ms, 1_000, "the late narration provides the first moment");
+    assert_eq!(index.frames[0].reasons, [KeyframeReason::Narration]);
+    assert!(matches!(premature, Err(mpsc::RecvTimeoutError::Timeout)), "premature: {premature:?}");
+    assert_eq!(pending, serde_json::json!({"status": "pending", "count": 0, "pages": 0}));
+    let pages = library.overview(id).unwrap().unwrap().pages;
+    assert_eq!(pages[0].keyframes[0], index.frames[0].number);
+    assert_eq!(keyframes_of(&library, id), serde_json::json!({"status": "ready", "count": index.frames.len(), "pages": pages.len()}));
+    let stages: Vec<_> = updates.try_iter().map(|update| update.stage).collect();
+    assert_eq!(stages[0], ProcessingStage::SavingTranscript);
+    assert_eq!(stages[1], ProcessingStage::Completed { has_segments: true });
+    assert_eq!(stages[2], ProcessingStage::KeyframesReady { count: index.frames.len() as u32, pages: pages.len() as u32 });
+    assert_eq!(status(&library), expected_status(Some(&id.to_string()), "done", Some("transcript_ready")));
+}
+
+#[test]
+fn keyframes_finish_without_a_transcript_when_whisper_is_skipped_or_fails() {
+    for (script, save_transcript, outcome, state, step) in [
+        (Script::default(), true, TranscriptOutcome::Completed(transcript()), "done", "no_audio"),
+        (recorded_mic(), false, TranscriptOutcome::Completed(transcript()), "done", "transcript_off"),
+        (recorded_mic(), true, TranscriptOutcome::Unavailable("no whisper".into()), "failed", "whisper_unavailable"),
+        (recorded_mic(), true, TranscriptOutcome::Failed("exit 3".into()), "failed", "transcription_failed"),
+    ] {
+        let Rig { _dir, library, transcriber, backend, .. } = rig(script, outcome);
+        let mut backend = backend.with_frame_backend(Arc::new(FakeFrames::default()));
+        backend.start_with_plan(StartPlan { save_transcript, ..StartPlan::default() }).unwrap();
+        backend.handle(Request::ToggleRecording).unwrap();
+        backend.wait_for_transcriptions();
+
+        let id = library.latest().unwrap().unwrap().id;
+        let index = library.keyframes(id).unwrap().unwrap();
+        let pages = library.overview(id).unwrap().unwrap().pages;
+        assert_eq!(keyframes_of(&library, id), serde_json::json!({"status": "ready", "count": index.frames.len(), "pages": pages.len()}));
+        assert_eq!(library.transcript(id).unwrap(), None);
+        assert_eq!(status(&library), expected_status(Some(&id.to_string()), state, Some(step)));
+        assert_eq!(*transcriber.seen.lock().unwrap(), if state == "done" { &[][..] } else { &["narration.wav"][..] });
+    }
+}
+
+#[test]
+fn keyframes_finish_if_the_transcription_worker_unwinds() {
+    let Rig { _dir, library, transcriber, backend, .. } =
+        rig(recorded_mic(), TranscriptOutcome::Completed(transcript()));
+    let (release_whisper, whisper_gate) = mpsc::channel();
+    *transcriber.gate.lock().unwrap() = Some(whisper_gate);
+    drop(release_whisper); // The fake transcriber unwinds on a disconnected gate.
+    let mut backend = backend.with_frame_backend(Arc::new(FakeFrames::default()));
+    backend.handle(Request::ToggleRecording).unwrap();
+    backend.handle(Request::ToggleRecording).unwrap();
+    backend.wait_for_transcriptions();
+
+    let id = library.latest().unwrap().unwrap().id;
+    assert_eq!(*transcriber.seen.lock().unwrap(), ["narration.wav"]);
+    assert_eq!(library.transcript(id).unwrap(), None);
+    assert_eq!(keyframes_of(&library, id)["status"], "ready");
+    assert!(library.keyframes(id).unwrap().is_some());
+    assert!(library.overview(id).unwrap().is_some());
+}
+
+#[test]
+fn a_failed_or_panicking_extraction_is_non_fatal_and_never_left_pending() {
+    for (frames, error) in [
+        (FakeFrames { fail: Some("no decoder".into()), ..FakeFrames::default() }, "no decoder"),
+        (FakeFrames { panic: true, ..FakeFrames::default() }, "extraction stopped unexpectedly: decoder bug"),
+    ] {
+        let Rig { _dir, library, backend, .. } = rig(recorded_mic(), TranscriptOutcome::Completed(transcript()));
+        let mut backend = backend.with_frame_backend(Arc::new(frames));
+        let updates = backend.subscribe_to_processing();
+        backend.handle(Request::ToggleRecording).unwrap();
+        backend.handle(Request::ToggleRecording).unwrap();
+        backend.wait_for_transcriptions();
+
+        let id = library.latest().unwrap().unwrap().id;
+        assert_eq!(
+            keyframes_of(&library, id),
+            serde_json::json!({"status": "failed", "count": 0, "pages": 0, "error": error}),
+        );
+        assert_eq!(library.keyframes(id).unwrap(), None);
+        let files = library.get(id).unwrap();
+        assert_eq!(std::fs::read(&files.video).unwrap(), b"mp4", "the video is untouched");
+        assert_eq!(library.transcript(id).unwrap(), Some(transcript()));
+        assert_eq!(status(&library), expected_status(Some(&id.to_string()), "done", Some("transcript_ready")));
+        let message = format!("Key frames not extracted: {error}");
+        assert_eq!(backend.take_notices(), [message.clone()]);
+        assert!(updates.try_iter().any(|update| update.stage == ProcessingStage::KeyframesFailed(message.clone())));
+    }
+}
+
+#[test]
+fn audio_only_recordings_skip_keyframes_and_no_backend_keeps_the_old_metadata() {
+    use recorder_app::sources::AudioOnlyMode;
+
+    let Rig { _dir, library, backend, .. } = rig(
+        Script { recorded: vec![AudioSource::System], loopback_wav: Some(recorder_audio::AudioSource::System), ..Script::default() },
+        TranscriptOutcome::Completed(transcript()),
+    );
+    let mut backend = backend.with_frame_backend(Arc::new(FakeFrames::default()));
+    let updates = backend.subscribe_to_processing();
+    backend.select_source(Source::audio_only(AudioOnlyMode::System)).unwrap();
+    backend.handle(Request::ToggleRecording).unwrap();
+    backend.handle(Request::ToggleRecording).unwrap();
+    backend.wait_for_transcriptions();
+    let id = library.latest().unwrap().unwrap().id;
+    assert_eq!(keyframes_of(&library, id), serde_json::json!({"status": "skipped", "count": 0, "pages": 0}));
+    assert!(!updates.try_iter().any(|update| update.stage == ProcessingStage::ExtractingKeyframes));
+    assert!(!library.root().join(id.to_string()).join("keyframes").exists());
+
+    // Without a frame backend nothing changes: no `keyframes` field at all.
+    let mut plain = rig(recorded_mic(), TranscriptOutcome::Completed(transcript()));
+    plain.backend.handle(Request::ToggleRecording).unwrap();
+    plain.backend.handle(Request::ToggleRecording).unwrap();
+    plain.backend.wait_for_transcriptions();
+    let id = plain.library.latest().unwrap().unwrap().id;
+    assert_eq!(keyframes_of(&plain.library, id), serde_json::Value::Null);
+}
+
+#[test]
+fn keyframes_left_pending_by_a_previous_run_are_marked_failed_at_start_up() {
+    let Rig { _dir, library, backend, .. } = rig(recorded_mic(), TranscriptOutcome::Completed(transcript()));
+    let stale = library.create_recording(NewRecording { title: "t".into(), source: "s".into(), audio: vec![] }).unwrap().id();
+    library
+        .finalize_with_keyframes(
+            stale,
+            Finalization { duration: Duration::from_secs(1), encoder: "fake".into(), frames_written: 1, frames_dropped: 0 },
+            Some(recorder_library::KeyframesStatus::pending()),
+        )
+        .unwrap();
+    let mut backend = backend.with_frame_backend(Arc::new(FakeFrames::default()));
+    backend.recover_interrupted_keyframes();
+    assert_eq!(keyframes_of(&library, stale)["status"], "failed");
+    assert!(backend.take_notices().is_empty());
 }

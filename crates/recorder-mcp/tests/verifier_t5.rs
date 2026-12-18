@@ -122,8 +122,8 @@ fn invalid_inputs_fail_before_approval_or_storage() {
     for (name,args,expected) in [
         ("get_transcript",json!({"id":id,"from_ms":-1}),"`from_ms` must be a non-negative integer (milliseconds)"),
         ("get_transcript",json!({"id":id,"from_ms":7,"to_ms":7}),"`to_ms` must be greater than `from_ms`"),
-        ("get_frames",json!({"id":id,"from_ms":0,"to_ms":5,"count":9}),"`count` must be from 1 to 8"),
-        ("get_frames",json!({"id":id,"from_ms":0,"to_ms":5,"count":0}),"`count` must be from 1 to 8"),
+        ("get_frames",json!({"id":id,"from_ms":0,"to_ms":5,"count":33}),"`count` must be from 1 to 32"),
+        ("get_frames",json!({"id":id,"from_ms":0,"to_ms":5,"count":0}),"`count` must be from 1 to 32"),
         ("get_frames",json!({"id":id,"from_ms":60_000_000,"to_ms":60_000_001}),"`from_ms` 60000000 is at or after the end of the recording (30000 ms)"),
         ("search_recordings",json!({"query":"demo","limit":101}),"`limit` must be an integer from 1 to 100"),
     ] {

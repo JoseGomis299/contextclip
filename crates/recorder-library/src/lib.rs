@@ -2,7 +2,8 @@
 //!
 //! Layout per recording: `<root>/<32-hex id>/{metadata.json, video.mp4,
 //! narration.wav?, transcript.json?, screenshots/<n>.{png,json},
-//! reviews/<n>.json}`. Only a `metadata.json` whose state is `finalized` makes
+//! reviews/<n>.json, keyframes/{<n>.jpg,index.json},
+//! overview/{<page>.jpg,index.json}}`. Only a `metadata.json` whose state is `finalized` makes
 //! a recording visible. Everything, including search, is derived from these
 //! folders; there is no separate index.
 
@@ -14,10 +15,11 @@ mod types;
 pub use library::Library;
 pub use prune::{PruneOutcome, PrunePlan};
 pub use types::{
-    AudioSource, Finalization, HitKind, InputEvent, InputEventKind, InputLog, KeyMoment,
-    LibraryError, LibraryWarning, Listing, MouseButtonKind, NewRecording, NewReview, PixelRegion,
-    RecordingDetails, RecordingMetadata, RecordingState, Review, Screenshot, SearchHit, Transcript,
-    TranscriptSegment,
+    AudioSource, Finalization, HitKind, InputEvent, InputEventKind, InputLog, KEYFRAMES_VERSION, KeyMoment,
+    Keyframe, KeyframeIndex, KeyframeReason, KeyframesState, KeyframesStatus, LibraryError, LibraryWarning,
+    Listing, MouseButtonKind, NewKeyframe, NewKeyframes, NewOverviewPage, NewRecording, NewReview,
+    OverviewIndex, OverviewPage, PixelRegion, RecordingDetails, RecordingMetadata, RecordingState, Review,
+    Screenshot, SearchHit, Transcript, TranscriptSegment,
 };
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -135,5 +137,15 @@ impl RecordingPackage {
 
     pub fn reviews(&self) -> PathBuf {
         self.directory.join("reviews")
+    }
+
+    /// `keyframes/`: `<n>.jpg` and `index.json`.
+    pub fn keyframes(&self) -> PathBuf {
+        self.directory.join("keyframes")
+    }
+
+    /// `overview/`: `<page>.jpg` grids and `index.json`.
+    pub fn overview(&self) -> PathBuf {
+        self.directory.join("overview")
     }
 }

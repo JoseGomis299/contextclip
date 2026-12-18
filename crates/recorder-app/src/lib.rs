@@ -13,6 +13,7 @@ pub mod control;
 pub mod desktop;
 pub mod hotkey;
 pub mod input_hud;
+pub mod keyframes;
 pub mod mapping;
 #[cfg(windows)]
 pub mod media;

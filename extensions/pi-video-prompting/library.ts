@@ -15,6 +15,7 @@ export interface RecordingMetadata {
 	encoder?: string | null;
 	frames_written?: number | null;
 	frames_dropped?: number | null;
+	keyframes?: { status: "pending" | "ready" | "failed" | "skipped" };
 }
 
 export interface TranscriptSegment {
@@ -146,6 +147,70 @@ export function loadRecording(root: string, id: string): LoadedRecording | undef
 		events: readJson<InputLog>(path.join(dir, "events.json")),
 		screenshots,
 	};
+}
+
+export interface OverviewPage {
+	page: number;
+	file: string;
+	from_ms: number;
+	to_ms: number;
+}
+
+function isOverviewPage(value: unknown): value is OverviewPage {
+	if (!value || typeof value !== "object") return false;
+	const { page, file, from_ms, to_ms } = value as OverviewPage;
+	return Number.isSafeInteger(page) && page > 0 && typeof file === "string" &&
+		Number.isSafeInteger(from_ms) && from_ms >= 0 && Number.isSafeInteger(to_ms) && to_ms >= from_ms;
+}
+
+/** Overview artifacts must be regular files at their recorded paths, not redirects. */
+function overviewFilePath(dir: string, file: string): string | undefined {
+	try {
+		const candidate = path.join(dir, file);
+		const resolved = fs.realpathSync(candidate);
+		if (path.relative(candidate, resolved) === "" && fs.statSync(resolved).isFile()) return resolved;
+	} catch {
+		// The file is missing or unreadable.
+	}
+	return undefined;
+}
+
+export function readOverview(recording: LoadedRecording, limit: number): {
+	grids: { page: OverviewPage; bytes: Buffer }[];
+	pageCount: number;
+	invalidIndex?: boolean;
+} {
+	const grids: { page: OverviewPage; bytes: Buffer }[] = [];
+	const empty = { grids, pageCount: 0 };
+	const status = recording.metadata.keyframes?.status;
+	if (recording.media !== "video" || status === "failed" || status === "skipped") return empty;
+
+	let dir: string;
+	try {
+		// Canonicalize the library root, but do not follow a redirect of the recording folder.
+		dir = path.join(fs.realpathSync(path.dirname(recording.dir)), recording.id);
+	} catch {
+		return empty;
+	}
+	const indexPath = overviewFilePath(dir, "overview/index.json");
+	if (!indexPath) return empty;
+	const index = readJson<{ version?: unknown; pages?: unknown }>(indexPath);
+	if (index?.version !== 1 || !Array.isArray(index.pages) || !index.pages.every(isOverviewPage)) {
+		return { ...empty, invalidIndex: true };
+	}
+	for (const page of index.pages.sort((a, b) => a.page - b.page)) {
+		if (grids.length === limit) break;
+		// Only the contract's numbered JPEG for this page may be attached.
+		if (page.file !== `overview/${page.page}.jpg`) continue;
+		const imagePath = overviewFilePath(dir, page.file);
+		if (!imagePath) continue;
+		try {
+			grids.push({ page, bytes: fs.readFileSync(imagePath) });
+		} catch {
+			// Skip unreadable grids.
+		}
+	}
+	return { grids, pageCount: index.pages.length };
 }
 
 export function latestFinalizedRecording(root: string): LoadedRecording | undefined {

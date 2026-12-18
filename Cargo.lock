@@ -108,6 +108,7 @@ version = "0.1.0"
 dependencies = [
  "recorder-audio",
  "recorder-capture",
+ "recorder-frames",
  "recorder-interaction",
  "recorder-library",
  "recorder-session",
@@ -139,6 +140,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "recorder-frames"
+version = "0.1.0"
+dependencies = [
+ "windows",
+]
+
+[[package]]
 name = "recorder-interaction"
 version = "0.1.0"
 
@@ -155,6 +163,7 @@ dependencies = [
 name = "recorder-mcp"
 version = "0.1.0"
 dependencies = [
+ "recorder-frames",
  "recorder-library",
  "recorder-transcribe",
  "serde",

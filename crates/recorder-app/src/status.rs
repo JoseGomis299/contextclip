@@ -8,6 +8,13 @@
 //!  "step":string|null,"updated_unix_ms":number}
 //! ```
 //!
+//! After Stop, transcription and key-frame extraction run in parallel; the
+//! state stays `processing` until both ended. While extraction runs, `step`
+//! is `"<transcription step>, extracting_keyframes"`, or just
+//! `"extracting_keyframes"` once transcription ended; afterwards it is the
+//! transcription's own step. Extraction failing never makes the state
+//! `failed` (see `metadata.json` `keyframes`).
+//!
 //! The file never carries audio or transcript text. Writing is best effort:
 //! a failure is reported once and never affects recording.
 
@@ -44,8 +51,10 @@ pub enum StatusState {
 pub const STEP_FINALIZING: &str = "finalizing";
 /// Terminal step when the recording itself could not be finalized.
 pub const STEP_FINALIZE_FAILED: &str = "finalize_failed";
+/// Step (or step suffix) while key frames are being extracted.
+pub const STEP_EXTRACTING_KEYFRAMES: &str = "extracting_keyframes";
 
-/// The state and step a processing milestone publishes.
+/// The state and step a processing milestone publishes on its own track.
 pub fn stage_status(stage: &ProcessingStage) -> (StatusState, &'static str) {
     use StatusState::{Done, Failed, Processing};
     match stage {
@@ -63,6 +72,9 @@ pub fn stage_status(stage: &ProcessingStage) -> (StatusState, &'static str) {
         ProcessingStage::TranscriptOff => (Done, "transcript_off"),
         ProcessingStage::Unavailable(_) => (Failed, "whisper_unavailable"),
         ProcessingStage::Failed(_) => (Failed, "transcription_failed"),
+        ProcessingStage::ExtractingKeyframes => (Processing, STEP_EXTRACTING_KEYFRAMES),
+        ProcessingStage::KeyframesReady { .. } => (Done, "keyframes_ready"),
+        ProcessingStage::KeyframesFailed(_) => (Done, "keyframes_failed"),
     }
 }
 
@@ -80,6 +92,28 @@ struct Inner {
     /// The newest recording started; older recordings' updates are ignored.
     current: Option<RecordingId>,
     reported_failure: bool,
+    /// The current recording's last transcription-track state and step.
+    transcription: Option<(StatusState, &'static str)>,
+    /// Key frames of the current recording are being extracted.
+    extracting: bool,
+}
+
+impl Inner {
+    fn reset(&mut self, current: Option<RecordingId>) {
+        self.current = current;
+        self.transcription = None;
+        self.extracting = false;
+    }
+
+    /// Both tracks combined: processing until neither runs.
+    fn combined(&self) -> (StatusState, String) {
+        let (state, step) = self.transcription.unwrap_or((StatusState::Processing, STEP_FINALIZING));
+        match (self.extracting, state) {
+            (false, _) => (state, step.to_string()),
+            (true, StatusState::Processing) => (state, format!("{step}, {STEP_EXTRACTING_KEYFRAMES}")),
+            (true, _) => (StatusState::Processing, STEP_EXTRACTING_KEYFRAMES.to_string()),
+        }
+    }
 }
 
 /// Serializes every write of one status file. Each method returns a message
@@ -96,28 +130,42 @@ impl StatusWriter {
 
     pub(crate) fn idle(&self) -> Option<String> {
         let mut inner = self.lock();
-        inner.current = None;
+        inner.reset(None);
         self.write(&mut inner, None, StatusState::Idle, None)
     }
 
     pub(crate) fn recording(&self, id: RecordingId) -> Option<String> {
         let mut inner = self.lock();
-        inner.current = Some(id);
+        inner.reset(Some(id));
         self.write(&mut inner, Some(id), StatusState::Recording, None)
     }
 
-    /// A step of `id` after Stop.
-    pub(crate) fn step(&self, id: RecordingId, state: StatusState, step: &str) -> Option<String> {
+    /// A transcription-track step of `id` after Stop.
+    pub(crate) fn step(&self, id: RecordingId, state: StatusState, step: &'static str) -> Option<String> {
+        self.update(id, |inner| inner.transcription = Some((state, step)))
+    }
+
+    pub(crate) fn stage(&self, id: RecordingId, stage: &ProcessingStage) -> Option<String> {
+        match stage {
+            ProcessingStage::ExtractingKeyframes => self.update(id, |inner| inner.extracting = true),
+            ProcessingStage::KeyframesReady { .. } | ProcessingStage::KeyframesFailed(_) => {
+                self.update(id, |inner| inner.extracting = false)
+            }
+            _ => {
+                let (state, step) = stage_status(stage);
+                self.step(id, state, step)
+            }
+        }
+    }
+
+    fn update(&self, id: RecordingId, change: impl FnOnce(&mut Inner)) -> Option<String> {
         let mut inner = self.lock();
         if inner.current != Some(id) {
             return None;
         }
-        self.write(&mut inner, Some(id), state, Some(step))
-    }
-
-    pub(crate) fn stage(&self, id: RecordingId, stage: &ProcessingStage) -> Option<String> {
-        let (state, step) = stage_status(stage);
-        self.step(id, state, step)
+        change(&mut inner);
+        let (state, step) = inner.combined();
+        self.write(&mut inner, Some(id), state, Some(&step))
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {

@@ -1,5 +1,5 @@
 import fs from "node:fs";
-import type { LoadedRecording, TranscriptSegment } from "./library.ts";
+import { readOverview, type LoadedRecording, type OverviewPage, type TranscriptSegment } from "./library.ts";
 
 export interface ImageAttachment {
 	type: "image";
@@ -12,9 +12,13 @@ export interface StagedRecording {
 	dictationText: string;
 	images: ImageAttachment[];
 	screenshotPaths: string[];
+	overviewPages: OverviewPage[];
+	overviewPageCount: number;
+	invalidOverviewIndex?: boolean;
 }
 
 const MAX_ATTACHED_SCREENSHOTS = 6;
+const MAX_ATTACHED_OVERVIEW_PAGES = 3;
 const MAX_TRANSCRIPT_CHARS = 8_000;
 const MAX_EVENTS_SHOWN = 60;
 
@@ -55,11 +59,18 @@ export function buildStagedRecording(recording: LoadedRecording): StagedRecordin
 			// Skip unreadable screenshot file.
 		}
 	}
+	const overview = readOverview(recording, MAX_ATTACHED_OVERVIEW_PAGES);
+	for (const { bytes } of overview.grids) {
+		images.push({ type: "image", data: bytes.toString("base64"), mimeType: "image/jpeg" });
+	}
 	return {
 		recording,
 		dictationText: extractSpokenText(recording),
 		images,
 		screenshotPaths,
+		overviewPages: overview.grids.map(({ page }) => page),
+		overviewPageCount: overview.pageCount,
+		invalidOverviewIndex: overview.invalidIndex,
 	};
 }
 
@@ -80,9 +91,8 @@ export function widgetLinesFor(staged: StagedRecording): string[] {
 	const rec = staged.recording;
 	const parts: string[] = [formatClock(rec.metadata.duration_ms), rec.media];
 	if (rec.transcript?.segments.some(hasTranscriptText)) parts.push("transcript");
-	if (staged.images.length > 0) {
-		parts.push(`${staged.images.length} screenshot${staged.images.length === 1 ? "" : "s"}`);
-	}
+	const shotCount = staged.screenshotPaths.length;
+	if (shotCount > 0) parts.push(`${shotCount} screenshot${shotCount === 1 ? "" : "s"}`);
 	const eventCount = rec.events?.events.length ?? 0;
 	if (eventCount > 0) parts.push(`${eventCount} events`);
 
@@ -92,11 +102,17 @@ export function widgetLinesFor(staged: StagedRecording): string[] {
 	];
 }
 
-function attachmentText(rec: LoadedRecording): string {
+function overviewRanges(pages: OverviewPage[]): string {
+	return pages.map((p) => `page ${p.page}: ${formatClock(p.from_ms)}–${formatClock(p.to_ms)}`).join("; ");
+}
+
+function attachmentText(staged: StagedRecording): string {
+	const rec = staged.recording;
 	const lines: string[] = [];
 	lines.push(
 		`<video-prompting-recording id="${rec.id}" media="${rec.media}" title="${rec.metadata.title.replace(/"/g, "'")}" duration="${formatClock(rec.metadata.duration_ms)}">`,
 	);
+	lines.push("Interpret this recording with the interpret-recordings skill.");
 	lines.push(`target: ${rec.metadata.source}`);
 	if (rec.videoPath) lines.push(`video: ${rec.videoPath}`);
 	if (rec.narrationPath) lines.push(`narration_wav: ${rec.narrationPath}`);
@@ -111,6 +127,24 @@ function attachmentText(rec: LoadedRecording): string {
 			)
 			.join("; ");
 		lines.push(`screenshots_attached_as_images: ${shotSummary}`);
+	}
+
+	const gridCount = staged.overviewPages.length;
+	const gridStatus = rec.metadata.keyframes?.status;
+	if (gridCount > 0) {
+		lines.push(`Overview grids (tiles labelled mm:ss): ${overviewRanges(staged.overviewPages)}`);
+		if (staged.overviewPageCount > gridCount) {
+			lines.push(`Attached ${gridCount} of ${staged.overviewPageCount} indexed overview pages; request other pages with get_overview(id, page).`);
+		}
+		lines.push("For details, use get_frames or get_clip.");
+	} else if (gridStatus === "failed" || gridStatus === "skipped") {
+		lines.push(`Overview grids unavailable: extraction ${gridStatus}.`);
+	} else if (staged.invalidOverviewIndex) {
+		lines.push("Overview grids unavailable: invalid overview index.");
+	} else if (gridStatus === "pending") {
+		lines.push("Overview grids are still being generated.");
+	} else if (gridStatus === "ready" || staged.overviewPageCount > 0) {
+		lines.push("No overview grids could be attached.");
 	}
 
 	if (rec.transcript && rec.transcript.segments.length > 0) {
@@ -145,16 +179,18 @@ function attachmentText(rec: LoadedRecording): string {
 }
 
 export function stagedPreviewFor(staged: StagedRecording): string {
+	const ranges = overviewRanges(staged.overviewPages);
 	return [
-		attachmentText(staged.recording),
+		attachmentText(staged),
 		"",
 		`Audio sources: ${staged.recording.metadata.audio?.join(", ") || "none"}`,
-		`Attached screenshots: ${staged.images.length}`,
+		`Attached screenshots: ${staged.screenshotPaths.length}`,
 		...staged.screenshotPaths,
+		`Attached overview grids: ${staged.overviewPages.length}${ranges ? ` (${ranges})` : ""}`,
 	].join("\n").replace(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/g, " ");
 }
 
-/** Combines the user's prompt with the recording context and staged PNGs on Enter. */
+/** Combines the user's prompt with the recording context and staged images on Enter. */
 export function transformInputWithStaged(
 	userText: string,
 	existingImages: ImageAttachment[] | undefined,
@@ -162,7 +198,7 @@ export function transformInputWithStaged(
 ): { text: string; images?: ImageAttachment[] } {
 	const trimmed = userText.trim();
 	const prefix = trimmed.length > 0 ? trimmed : "Review the attached Video Prompting recording.";
-	const combinedText = `${prefix}\n\n${attachmentText(staged.recording)}`;
+	const combinedText = `${prefix}\n\n${attachmentText(staged)}`;
 	const mergedImages = [...(existingImages ?? []), ...staged.images];
 
 	return {

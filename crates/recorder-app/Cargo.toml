@@ -14,6 +14,8 @@ path = "src/main.rs"
 
 [dependencies]
 recorder-audio = { path = "../recorder-audio" }
+# Shared frame decode/encode, scene comparison and overview grids.
+recorder-frames = { path = "../recorder-frames" }
 recorder-interaction = { path = "../recorder-interaction" }
 recorder-library = { path = "../recorder-library" }
 recorder-session = { path = "../recorder-session" }
