@@ -6,7 +6,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use recorder_transcribe::{
-    AudioSource, EngineBackend, EngineNotice, EngineProfile, LiveUpdate, LiveWhisper,
+    AudioSource, EngineBackend, EngineNotice, EngineProfile,
     SERVER_FILE_NAME, TranscriptSegment, TranscriptionRequest, TranscriptionStatus,
     TranscriptionStep, WhisperConfig, WhisperEngine,
 };
@@ -614,63 +614,6 @@ fn dropping_engine_kills_and_reaps_running_server_before_returning() {
         std::fs::metadata(&alive).unwrap().len(),
         len_after_drop,
         "whisper-server kept running after WhisperEngine::drop"
-    );
-}
-
-#[test]
-fn live_whisper_shares_persistent_engine_with_final_pass() {
-    let (dir, config, request) = setup_engine_dir(true, "ok", false);
-    let engine = Arc::new(WhisperEngine::new(config));
-    let live = LiveWhisper::start_with_engine(Arc::clone(&engine), AudioSource::Microphone).unwrap();
-
-    let pcm = vec![0.25f32; 16_000 * 4];
-    assert!(live.try_push(&pcm, 16_000, 1, Duration::from_secs(2)));
-    let update = wait_for("no preview update from shared engine", || live.try_update());
-    match update {
-        LiveUpdate::Transcript(t) => {
-            assert_eq!(t.segments[0].text, "server req 1");
-            assert_eq!(t.segments[0].start_ms, 2_250);
-        }
-        other => panic!("expected Transcript, got {other:?}"),
-    }
-    drop(live);
-
-    // Final archive pass reuses the exact same already-warm server process!
-    let final_status = engine.transcribe(&request).unwrap();
-    assert!(matches!(final_status, TranscriptionStatus::Completed(ref t) if t.segments[0].text == "server req 2"));
-    assert_eq!(
-        std::fs::read_to_string(dir.path().join("server-spawns.log")).unwrap().lines().count(),
-        1,
-        "preview and final must reuse the same persistent server process"
-    );
-}
-
-#[test]
-fn live_whisper_start_reuses_persistent_server_across_windows_and_reaps_on_drop() {
-    let (dir, config, _request) = setup_engine_dir(true, "heartbeat", false);
-    let live = LiveWhisper::start(Some(config), AudioSource::Microphone).unwrap();
-    let pcm = vec![0.25f32; 16_000 * 4];
-    for (idx, origin_s) in [(1, 0u64), (2, 4u64)] {
-        assert!(live.try_push(&pcm, 16_000, 1, Duration::from_secs(origin_s)));
-        let update = wait_for("no preview update", || live.try_update());
-        match update {
-            LiveUpdate::Transcript(t) => assert_eq!(t.segments[0].text, format!("server req {idx}")),
-            other => panic!("expected Transcript, got {other:?}"),
-        }
-    }
-    assert_eq!(
-        std::fs::read_to_string(dir.path().join("server-spawns.log")).unwrap().lines().count(),
-        1,
-        "LiveWhisper::start must reuse one persistent server across preview windows"
-    );
-    drop(live);
-    let alive = dir.path().join("server-alive.log");
-    let len_after_drop = std::fs::metadata(&alive).unwrap().len();
-    thread::sleep(Duration::from_millis(250));
-    assert_eq!(
-        std::fs::metadata(&alive).unwrap().len(),
-        len_after_drop,
-        "LiveWhisper::drop must reap its persistent whisper-server"
     );
 }
 

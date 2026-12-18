@@ -42,7 +42,7 @@ use windows::core::{Error, PCWSTR, Result, w};
 
 use recorder_interaction::{PreviewPoint, PreviewRect, Size, render_trail};
 
-use crate::camera::{CameraFrame, CameraHit, CameraLayerPool, render_camera_window_into};
+use crate::camera::{CameraFrame, CameraHit, CameraLayerPool, CameraOverlayState, render_camera_window_into};
 use crate::canvas::{BoardAction, CanvasKey, canvas_char, canvas_shortcut};
 use crate::canvas_controls::PanelGrid;
 use crate::config::{Action, Config};
@@ -547,8 +547,7 @@ impl App {
         for update in self.processing.try_iter() {
             self.processing_overlay.update(update, now);
         }
-        let live = self.session.live_caption();
-        self.processing_overlay.sync(self.hwnd, now, live.as_deref());
+        self.processing_overlay.sync(self.hwnd, now);
         for notice in self.session.take_notices() {
             self.warn(&notice);
         }
@@ -595,7 +594,7 @@ impl App {
             Ok(confirmed) => confirmed,
             Err(decision) => return decision,
         };
-        let plan = confirmed.into_start_plan(self.config.video());
+        let plan = confirmed.into_start_plan();
         let mut warnings = Vec::new();
         let decision = self.session.start_remote(plan, &mut |message| warnings.push(message));
         for message in warnings {
@@ -618,7 +617,13 @@ impl App {
                 &sources,
                 selected,
                 job.deadline,
-                |initial, checks| setup::ask(hwnd, &job.request.client, &sources, initial, checks, job.deadline),
+                |initial, checks| setup::ask(
+                    hwnd, &sources, initial, checks, job.deadline,
+                    setup::PreviewCamera {
+                        device: self.selected_camera.as_deref(),
+                        placement: &|bounds| self.camera_initial_state(bounds).rect(),
+                    },
+                ),
                 desktop_sources,
                 Instant::now,
                 &mut |line| log(&line),
@@ -962,6 +967,14 @@ impl App {
         self.session.update_camera(None);
     }
 
+    fn camera_initial_state(&self, bounds: ScreenRect) -> CameraOverlayState {
+        self.overlays.camera_initial_state(
+            bounds,
+            |x, y| self.work_area_for(x, y),
+            |x, y| self.monitor_bounds_for(x, y),
+        )
+    }
+
     fn open_camera(&mut self) {
         if self.camera.is_some() {
             return;
@@ -973,12 +986,7 @@ impl App {
                 return;
             }
         };
-        let bounds = self.mapping().bounds();
-        let cam_state = self.overlays.camera_initial_state(
-            bounds,
-            |x, y| self.work_area_for(x, y),
-            |x, y| self.monitor_bounds_for(x, y),
-        );
+        let cam_state = self.camera_initial_state(self.mapping().bounds());
         let rect = cam_state.rect();
         match Overlay::create(Kind::Camera, rect) {
             Ok(overlay) => {

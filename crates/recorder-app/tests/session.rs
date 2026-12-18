@@ -5,7 +5,6 @@
 use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -14,10 +13,10 @@ use recorder_app::config::{Config, VideoSettings};
 use recorder_app::control::{Decision, PruneResult};
 use recorder_app::session::{
     Frame, Media, MediaSession, Outcome, ProcessingStage, RecordingSession, Refusal, Request, SessionError,
-    StartPlan, StartRequest, Started, StartedPackage, TranscriptOutcome, Transcriber, TranscriptionStep, library_root,
+    StartPlan, StartRequest, Started, TranscriptOutcome, Transcriber, TranscriptionStep, library_root,
 };
 use recorder_app::sources::{AudioSettings, ScreenRect, Source, SourceKind};
-use recorder_app::transcription::{LiveAudioTap, LivePreview, WhisperTranscriber};
+use recorder_app::transcription::WhisperTranscriber;
 use recorder_audio::CaptureSource;
 use recorder_interaction::{ComposedFrame, PixelRect, RegionCapture, RgbaLayer, Size};
 use recorder_library::{
@@ -40,8 +39,6 @@ struct Script {
     runtime_notice: Option<String>,
     /// A summary the session reports only when the recording ends.
     closing_notice: Option<String>,
-    /// Overrides the live preview's caption while it runs (shared with the test).
-    caption: Arc<Mutex<Option<String>>>,
 }
 
 struct FakeMedia {
@@ -66,7 +63,7 @@ impl Media for FakeMedia {
     fn start(
         &mut self,
         request: StartRequest<'_>,
-        create: &mut dyn FnMut(&[AudioSource]) -> Result<StartedPackage, String>,
+        create: &mut dyn FnMut(&[AudioSource]) -> Result<RecordingPackage, String>,
     ) -> Result<Started<FakeSession>, String> {
         self.requests.borrow_mut().push(request.audio.clone());
         self.video_requests.borrow_mut().push(request.video);
@@ -74,10 +71,7 @@ impl Media for FakeMedia {
         if std::mem::take(&mut self.script.fail_start) {
             return Err("no capture device".into());
         }
-        let StartedPackage { package, live_tap } = create(&self.script.recorded)?;
-        if live_tap.is_some() {
-            self.calls.borrow_mut().push("preview requested".into());
-        }
+        let package = create(&self.script.recorded)?;
         let session = FakeSession {
             calls: self.calls.clone(),
             package,
@@ -173,41 +167,10 @@ fn frame() -> Frame {
     ComposedFrame { id: 1, media_time: Duration::from_millis(15_000), size: Size::new(4, 2).unwrap(), image }
 }
 
-struct FakeLivePreview {
-    caption: Arc<Mutex<Option<String>>>,
-    discontinuities: Arc<AtomicUsize>,
-}
-
-impl LivePreview for FakeLivePreview {
-    fn try_push(&self, _samples: &[f32], _sample_rate: u32, _channels: u16, _media_time: Duration) -> bool {
-        true
-    }
-    fn mark_discontinuity(&self) {
-        self.discontinuities.fetch_add(1, Ordering::Relaxed);
-    }
-    fn cancel(&self) {}
-    fn try_update(&self) -> Option<recorder_transcribe::LiveUpdate> {
-        let raw = self.caption.lock().unwrap().clone();
-        let text = raw.unwrap_or_else(|| "local provisional text".into());
-        let text = text.strip_prefix("Live: ").unwrap_or(&text).to_owned();
-        Some(recorder_transcribe::LiveUpdate::Transcript(Transcript {
-            language: None,
-            segments: vec![TranscriptSegment {
-                start_ms: 0,
-                end_ms: 1_000,
-                source: AudioSource::Microphone,
-                text,
-            }],
-        }))
-    }
-}
-
 struct FakeTranscriber {
     outcome: TranscriptOutcome,
     seen: Mutex<Vec<String>>,
     gate: Mutex<Option<Receiver<()>>>,
-    caption: Arc<Mutex<Option<String>>>,
-    discontinuities: Arc<AtomicUsize>,
 }
 
 impl Transcriber for FakeTranscriber {
@@ -220,16 +183,6 @@ impl Transcriber for FakeTranscriber {
         self.outcome.clone()
     }
 
-    fn start_live(
-        &self,
-        _source: AudioSource,
-        _engine: Option<Arc<recorder_transcribe::WhisperEngine>>,
-    ) -> Result<Box<dyn LivePreview>, String> {
-        Ok(Box::new(FakeLivePreview {
-            caption: Arc::clone(&self.caption),
-            discontinuities: Arc::clone(&self.discontinuities),
-        }))
-    }
 }
 
 fn window() -> Source {
@@ -262,7 +215,6 @@ struct Rig {
     overlay_ptrs: Rc<RefCell<Vec<Option<usize>>>>,
     transcriber: Arc<FakeTranscriber>,
     backend: RecordingSession<FakeMedia>,
-    script_caption: Arc<Mutex<Option<String>>>,
 }
 
 fn rig(script: Script, outcome: TranscriptOutcome) -> Rig {
@@ -272,7 +224,6 @@ fn rig(script: Script, outcome: TranscriptOutcome) -> Rig {
     let requests = Rc::default();
     let video_requests = Rc::default();
     let overlay_ptrs = Rc::default();
-    let script_caption = Arc::clone(&script.caption);
     let media = FakeMedia {
         calls: calls.clone(),
         script,
@@ -284,12 +235,10 @@ fn rig(script: Script, outcome: TranscriptOutcome) -> Rig {
         outcome,
         seen: Mutex::default(),
         gate: Mutex::default(),
-        caption: Arc::clone(&script_caption),
-        discontinuities: Arc::default(),
     });
     let mut backend = RecordingSession::new(library.clone(), media, transcriber.clone());
     backend.select_source(window()).unwrap();
-    Rig { _dir: dir, library, calls, requests, video_requests, overlay_ptrs, transcriber, backend, script_caption }
+    Rig { _dir: dir, library, calls, requests, video_requests, overlay_ptrs, transcriber, backend }
 }
 
 // Backdate only the synthetic finalized metadata: retention uses finalize
@@ -400,16 +349,15 @@ fn recorded_mic() -> Script {
 }
 
 #[test]
-fn setup_preview_is_local_and_one_shot_while_both_modes_get_final_transcripts() {
-    let Rig { _dir, library, transcriber, calls, mut backend, .. } =
+fn setup_and_hotkey_both_get_final_transcripts() {
+    let Rig { _dir, library, transcriber, mut backend, .. } =
         rig(recorded_mic(), TranscriptOutcome::Completed(transcript()));
 
-    for setup in [Some(true), None, Some(false)] {
-        if let Some(enabled) = setup {
+    for setup in [true, false] {
+        if setup {
             assert!(matches!(
                 backend.start_with_plan(StartPlan {
                     source: Some(window()),
-                    live_transcription: enabled,
                     ..StartPlan::default()
                 }),
                 Ok(Outcome::Started),
@@ -417,52 +365,45 @@ fn setup_preview_is_local_and_one_shot_while_both_modes_get_final_transcripts() 
         } else {
             assert!(matches!(backend.handle(Request::ToggleRecording), Ok(Outcome::Started)));
         }
-        assert_eq!(backend.live_caption().as_deref(), (setup == Some(true)).then_some("Live: local provisional text"));
         assert!(backend.take_notices().is_empty());
         assert_eq!(
             backend.select_source(window()),
             Err(SessionError("the source cannot change while recording".into())),
         );
         assert!(matches!(backend.handle(Request::ToggleRecording), Ok(Outcome::Stopped)));
-        assert_eq!(backend.live_caption(), None);
         backend.wait_for_transcriptions();
         let latest = library.latest().unwrap().unwrap();
         assert_eq!(latest.state, RecordingState::Finalized);
         assert_eq!(library.transcript(latest.id).unwrap(), Some(transcript()));
         assert!(backend.take_notices().is_empty());
     }
-    assert_eq!(library.list().unwrap().recordings.len(), 3);
-    assert_eq!(*transcriber.seen.lock().unwrap(), ["narration.wav"; 3]);
-    assert_eq!(calls.borrow().iter().filter(|call| *call == "preview requested").count(), 1);
+    assert_eq!(library.list().unwrap().recordings.len(), 2);
+    assert_eq!(*transcriber.seen.lock().unwrap(), ["narration.wav"; 2]);
 }
 
 #[test]
-fn failed_setup_start_consumes_preview_and_new_source_selection_supersedes_it() {
+fn failed_setup_start_leaves_the_session_idle_and_usable() {
     let script = Script { fail_start: true, ..recorded_mic() };
     let mut rig = rig(script, TranscriptOutcome::Completed(transcript()));
     let refusal = rig
         .backend
-        .start_with_plan(StartPlan { source: Some(window()), live_transcription: true, ..StartPlan::default() })
+        .start_with_plan(StartPlan { source: Some(window()), ..StartPlan::default() })
         .unwrap_err();
     assert_eq!(refusal, Refusal::Failed("cannot start recording: no capture device".into()));
     assert_eq!(*rig.calls.borrow(), ["start Bug report - Firefox"]);
-    assert_eq!(rig.backend.live_caption(), None);
     assert_eq!(rig.backend.handle(Request::TogglePause).unwrap_err(), Refusal::NotRecording);
     assert!(rig.library.list().unwrap().recordings.is_empty());
     assert!(rig.backend.take_notices().is_empty());
     assert!(rig.transcriber.seen.lock().unwrap().is_empty());
 
     rig.backend.handle(Request::ToggleRecording).unwrap();
-    assert_eq!(rig.backend.live_caption(), None);
     rig.backend.handle(Request::ToggleRecording).unwrap();
     rig.backend.select_source(window()).unwrap();
     rig.backend.handle(Request::ToggleRecording).unwrap();
-    assert_eq!(rig.backend.live_caption(), None);
     rig.backend.handle(Request::ToggleRecording).unwrap();
     rig.backend.wait_for_transcriptions();
     assert_eq!(rig.library.list().unwrap().recordings.len(), 2);
     assert_eq!(*rig.transcriber.seen.lock().unwrap(), ["narration.wav"; 2]);
-    assert_eq!(rig.calls.borrow().iter().filter(|call| *call == "preview requested").count(), 0);
 }
 
 #[test]
@@ -513,8 +454,6 @@ fn start_needs_a_source_and_the_source_is_fixed_while_recording() {
         outcome: TranscriptOutcome::Failed("x".into()),
         seen: Mutex::default(),
         gate: Mutex::default(),
-        caption: Arc::default(),
-        discontinuities: Arc::default(),
     });
     let mut backend = RecordingSession::new(library, media, transcriber);
     assert_eq!(
@@ -752,41 +691,38 @@ fn without_narration_there_is_nothing_to_transcribe() {
 fn transcript_off_skips_the_final_pass_keeps_audio_and_reaches_done_at_stop() {
     use recorder_app::sources::AudioOnlyMode;
 
-    // Audio-only (system loopback) and a window with narration + loopback,
-    // with live captions on and off: the opt-out is independent of both.
+    // Cover audio-only (system loopback) and a window with narration + loopback.
     let audio_only = Source::audio_only(AudioOnlyMode::System);
     let cases = [
         (audio_only.clone(), Script {
             recorded: vec![AudioSource::System],
             loopback_wav: Some(recorder_audio::AudioSource::System),
             ..Script::default()
-        }, true),
+        }),
         (window(), Script {
             recorded: vec![AudioSource::Microphone, AudioSource::Application],
             loopback_wav: Some(recorder_audio::AudioSource::Application),
             ..recorded_mic()
-        }, false),
+        }),
     ];
-    for (source, script, live) in cases {
-        let Rig { _dir, library, transcriber, calls, mut backend, .. } =
+    for (source, script) in cases {
+        let Rig { _dir, library, transcriber, mut backend, .. } =
             rig(script, TranscriptOutcome::Completed(transcript()));
         let updates = backend.subscribe_to_processing();
         backend.publish_idle_status();
         backend
             .start_with_plan(StartPlan {
                 source: Some(source.clone()),
-                live_transcription: live,
                 save_transcript: false,
                 ..StartPlan::default()
             })
             .unwrap();
-        assert_eq!(backend.live_caption().is_some(), live, "live captions stay a separate option");
         backend.handle(Request::ToggleRecording).unwrap();
 
         // Done right at Stop: no background pass, so nothing to wait for.
         let latest = library.latest().unwrap().unwrap();
         let id = latest.id.to_string();
-        assert_eq!(status(&library), expected_status(Some(&id), "done", Some("transcript_off"), None));
+        assert_eq!(status(&library), expected_status(Some(&id), "done", Some("transcript_off")));
         assert_eq!(
             updates.try_iter().map(|event| (event.id, event.stage)).collect::<Vec<_>>(),
             [(latest.id, ProcessingStage::Finalized), (latest.id, ProcessingStage::TranscriptOff)],
@@ -804,7 +740,6 @@ fn transcript_off_skips_the_final_pass_keeps_audio_and_reaches_done_at_stop() {
             assert_eq!(std::fs::read(&files.video).unwrap(), b"mp4");
         }
         assert!(backend.take_notices().is_empty());
-        assert_eq!(calls.borrow().iter().filter(|call| *call == "preview requested").count(), usize::from(live));
 
         // One-shot: the next start transcribes and saves again.
         backend.select_source(source).unwrap();
@@ -1013,45 +948,33 @@ fn status(library: &Library) -> serde_json::Value {
     value
 }
 
-fn expected_status(id: Option<&str>, state: &str, step: Option<&str>, live_text: Option<&str>) -> serde_json::Value {
-    serde_json::json!({ "version": 1, "recording_id": id, "state": state, "step": step, "live_text": live_text })
+fn expected_status(id: Option<&str>, state: &str, step: Option<&str>) -> serde_json::Value {
+    serde_json::json!({ "version": 1, "recording_id": id, "state": state, "step": step })
 }
 
 #[test]
-fn status_file_follows_a_recording_from_idle_through_live_text_to_done() {
+fn status_file_follows_a_recording_from_idle_to_done_without_caption_data() {
     let mut rig = rig(recorded_mic(), TranscriptOutcome::Completed(transcript()));
-    let caption = Arc::clone(&rig.script_caption);
     let (release, gate) = mpsc::channel();
     *rig.transcriber.gate.lock().unwrap() = Some(gate);
     assert!(!rig.library.root().join(".status").exists(), "nothing is written before the shell asks");
     rig.backend.publish_idle_status();
-    assert_eq!(status(&rig.library), expected_status(None, "idle", None, None));
+    assert_eq!(status(&rig.library), expected_status(None, "idle", None));
 
     rig.backend
-        .start_with_plan(StartPlan { source: Some(window()), live_transcription: true, ..StartPlan::default() })
+        .start_with_plan(StartPlan { source: Some(window()), ..StartPlan::default() })
         .unwrap();
     let started = status(&rig.library);
     let id = started["recording_id"].as_str().unwrap().to_owned();
     assert!(id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()), "{id}");
-    assert_eq!(started, expected_status(Some(&id), "recording", None, None));
-
-    *caption.lock().unwrap() = Some("Live: hola".into());
-    assert_eq!(rig.backend.live_caption().as_deref(), Some("Live: hola"));
-    assert_eq!(status(&rig.library), expected_status(Some(&id), "recording", None, Some("hola")));
-    // A newer caption within the throttle window waits for a later poll.
-    *caption.lock().unwrap() = Some("Live: hola mundo".into());
-    rig.backend.live_caption();
-    assert_eq!(status(&rig.library), expected_status(Some(&id), "recording", None, Some("hola")));
-    std::thread::sleep(Duration::from_millis(550));
-    rig.backend.live_caption();
-    assert_eq!(status(&rig.library), expected_status(Some(&id), "recording", None, Some("hola mundo")));
+    assert_eq!(started, expected_status(Some(&id), "recording", None));
 
     rig.backend.handle(Request::ToggleRecording).unwrap();
     assert_eq!(rig.library.latest().unwrap().unwrap().id.to_string(), id);
-    assert_eq!(status(&rig.library), expected_status(Some(&id), "processing", Some("recording_saved"), None));
+    assert_eq!(status(&rig.library), expected_status(Some(&id), "processing", Some("recording_saved")));
     release.send(()).unwrap();
     rig.backend.wait_for_transcriptions();
-    assert_eq!(status(&rig.library), expected_status(Some(&id), "done", Some("transcript_ready"), None));
+    assert_eq!(status(&rig.library), expected_status(Some(&id), "done", Some("transcript_ready")));
     assert!(rig.backend.take_notices().is_empty());
 }
 
@@ -1069,7 +992,7 @@ fn status_file_reports_each_terminal_outcome() {
         let id = status(&rig.library)["recording_id"].as_str().unwrap().to_owned();
         rig.backend.handle(Request::ToggleRecording).unwrap();
         rig.backend.wait_for_transcriptions();
-        assert_eq!(status(&rig.library), expected_status(Some(&id), state, Some(step), None), "{step}");
+        assert_eq!(status(&rig.library), expected_status(Some(&id), state, Some(step)), "{step}");
     }
 }
 
@@ -1089,7 +1012,7 @@ fn an_older_recordings_processing_never_overwrites_a_newer_recordings_status() {
     assert_eq!(status(&rig.library), newer);
     rig.backend.handle(Request::ToggleRecording).unwrap();
     rig.backend.wait_for_transcriptions();
-    assert_eq!(status(&rig.library), expected_status(newer["recording_id"].as_str(), "done", Some("transcript_ready"), None));
+    assert_eq!(status(&rig.library), expected_status(newer["recording_id"].as_str(), "done", Some("transcript_ready")));
 }
 
 #[test]
@@ -1099,9 +1022,8 @@ fn a_status_write_failure_is_reported_once_and_never_affects_recording() {
     std::fs::write(rig.library.root().join(".status"), b"not a folder").unwrap();
     rig.backend.publish_idle_status();
     rig.backend
-        .start_with_plan(StartPlan { source: Some(window()), live_transcription: true, ..StartPlan::default() })
+        .start_with_plan(StartPlan { source: Some(window()), ..StartPlan::default() })
         .unwrap();
-    assert_eq!(rig.backend.live_caption().as_deref(), Some("Live: local provisional text"));
     rig.backend.handle(Request::ToggleRecording).unwrap();
     rig.backend.wait_for_transcriptions();
     let latest = rig.library.latest().unwrap().unwrap();
@@ -1398,40 +1320,34 @@ fn write_session_fake_cli(dir: &Path) -> std::path::PathBuf {
     cli
 }
 
-/// Media double that pushes one 4-second PCM window into the `LiveAudioTap`
-/// supplied by `TranscriptionCoordinator`, and writes a real narration WAV on `stop()`.
+/// Media double that writes a real narration WAV at Stop for the engine tests.
 #[derive(Default)]
-struct LivePreviewMedia {
+struct FinalPassMedia {
     fail_start: bool,
     fail_stop: bool,
     recorded_empty: bool,
 }
 
-struct LivePreviewSession {
+struct FinalPassSession {
     package: RecordingPackage,
-    _live_tap: Option<LiveAudioTap>,
     fail_stop: bool,
 }
 
-impl Media for LivePreviewMedia {
-    type Session = LivePreviewSession;
+impl Media for FinalPassMedia {
+    type Session = FinalPassSession;
 
     fn start(
         &mut self,
         _request: StartRequest<'_>,
-        create: &mut dyn FnMut(&[AudioSource]) -> Result<StartedPackage, String>,
-    ) -> Result<Started<LivePreviewSession>, String> {
+        create: &mut dyn FnMut(&[AudioSource]) -> Result<RecordingPackage, String>,
+    ) -> Result<Started<FinalPassSession>, String> {
         if self.fail_start {
             return Err("simulated start failure".into());
         }
         let recorded: &[AudioSource] = if self.recorded_empty { &[] } else { &[AudioSource::Microphone] };
-        let StartedPackage { package, live_tap } = create(recorded)?;
-        if let Some(tap) = &live_tap {
-            let pcm = vec![0.25f32; 16_000 * 4];
-            assert!(tap.push(16_000, 1, Duration::ZERO, &pcm));
-        }
+        let package = create(recorded)?;
         Ok(Started {
-            session: LivePreviewSession { package, _live_tap: live_tap, fail_stop: self.fail_stop },
+            session: FinalPassSession { package, fail_stop: self.fail_stop },
             notices: Vec::new(),
         })
     }
@@ -1441,7 +1357,7 @@ impl Media for LivePreviewMedia {
     }
 }
 
-impl MediaSession for LivePreviewSession {
+impl MediaSession for FinalPassSession {
     fn pause(&mut self) -> Result<(), String> { Ok(()) }
     fn resume(&mut self) -> Result<(), String> { Ok(()) }
     fn freeze(&mut self) -> Result<(), String> { Ok(()) }
@@ -1486,7 +1402,7 @@ fn wait_until(why: &str, mut cond: impl FnMut() -> bool) {
 }
 
 #[test]
-fn live_preview_and_final_pass_share_one_persistent_server_and_reap_on_idle() {
+fn only_the_final_pass_starts_the_server_and_reaps_it_on_idle() {
     use recorder_transcribe::{SERVER_FILE_NAME, WhisperConfig};
 
     let dir = tempfile::tempdir().unwrap();
@@ -1499,106 +1415,30 @@ fn live_preview_and_final_pass_share_one_persistent_server_and_reap_on_idle() {
 
     let library = Library::open(dir.path().join("library")).unwrap();
     let transcriber = Arc::new(WhisperTranscriber::with_config(cfg));
-    let mut backend = RecordingSession::new(library.clone(), LivePreviewMedia::default(), Arc::clone(&transcriber) as _);
+    let mut backend = RecordingSession::new(library.clone(), FinalPassMedia::default(), Arc::clone(&transcriber) as _);
 
     backend
-        .start_with_plan(StartPlan { source: Some(window()), live_transcription: true, ..StartPlan::default() })
+        .start_with_plan(StartPlan { source: Some(window()), ..StartPlan::default() })
         .unwrap();
-    assert!(transcriber.has_active_engine());
+    assert!(!transcriber.has_active_engine(), "no Whisper session during capture");
+    assert!(!dir.path().join("server-spawns.log").exists());
 
-    // Wait for the live preview window to complete on the shared server.
-    let mut caption = None;
-    wait_until("live preview caption never arrived", || {
-        caption = backend.live_caption();
-        caption.is_some()
-    });
-    assert_eq!(caption.as_deref(), Some("Live: server req 1"));
-
-    // Stop finalizes the recording and reuses the SAME warm server for Final.
     backend.handle(Request::ToggleRecording).unwrap();
     backend.wait_for_transcriptions();
 
     let latest = library.latest().unwrap().unwrap();
     let saved = library.transcript(latest.id).unwrap().expect("final transcript saved");
-    assert_eq!(saved.segments[0].text, "server req 2", "degraded preview text must never replace Final");
+    assert_eq!(saved.segments[0].text, "server req 1");
     assert!(backend.take_notices().is_empty());
 
-    // Exactly ONE server spawn served both Preview and Final profiles.
     let spawns = std::fs::read_to_string(dir.path().join("server-spawns.log")).unwrap();
     assert_eq!(spawns.lines().count(), 1, "expected 1 server spawn: {spawns}");
     let reqs = std::fs::read_to_string(dir.path().join("server-requests.log")).unwrap();
     let req_lines: Vec<_> = reqs.lines().collect();
-    assert_eq!(req_lines.len(), 2, "{req_lines:?}");
-    assert!(req_lines[0].contains("beam_size=1") && req_lines[0].contains("audio_ctx=256"), "{}", req_lines[0]);
-    assert!(req_lines[1].contains("beam_size=5") && req_lines[1].contains("audio_ctx=0"), "{}", req_lines[1]);
+    assert_eq!(req_lines.len(), 1, "{req_lines:?}");
+    assert!(req_lines[0].contains("beam_size=5") && req_lines[0].contains("audio_ctx=0"), "{}", req_lines[0]);
 
     // Idle server was shut down and reaped cleanly.
-    assert!(!transcriber.has_active_engine());
-    assert_eq!(transcriber.active_leases(), 0);
-    let alive = dir.path().join("server-alive.log");
-    let len_after = std::fs::metadata(&alive).unwrap().len();
-    std::thread::sleep(Duration::from_millis(250));
-    assert_eq!(std::fs::metadata(&alive).unwrap().len(), len_after);
-}
-
-#[test]
-fn overlapping_recordings_keep_persistent_server_alive_until_both_finish() {
-    use recorder_transcribe::{SERVER_FILE_NAME, WhisperConfig};
-
-    let dir = tempfile::tempdir().unwrap();
-    let cli = write_session_fake_cli(dir.path());
-    std::fs::copy(compiled_session_fake_server(), dir.path().join(SERVER_FILE_NAME)).unwrap();
-    let model = dir.path().join("ggml-tiny-q5_1.bin");
-    // Gate request 2 (Recording 1's Final pass) so Recording 2 deterministically
-    // overlaps while Recording 1 is still transcribing.
-    std::fs::write(&model, "mode=heartbeat\ngate_req=2\n").unwrap();
-    let mut cfg = WhisperConfig::new(cli, model);
-    cfg.timeout = Duration::from_secs(5);
-
-    let library = Library::open(dir.path().join("library")).unwrap();
-    let transcriber = Arc::new(WhisperTranscriber::with_config(cfg));
-    let mut backend = RecordingSession::new(library.clone(), LivePreviewMedia::default(), Arc::clone(&transcriber) as _);
-
-    // Recording 1 starts with live preview and completes preview req 1.
-    backend
-        .start_with_plan(StartPlan { source: Some(window()), live_transcription: true, ..StartPlan::default() })
-        .unwrap();
-    wait_until("rec 1 preview", || backend.live_caption().is_some());
-    backend.handle(Request::ToggleRecording).unwrap();
-    let rec1_id = library.latest().unwrap().unwrap().id;
-
-    // Wait until Recording 1's Final pass (req 2) is actively executing on the server.
-    wait_until("rec 1 final did not enter gate", || dir.path().join("gate-entered.flag").exists());
-    let leases_during_rec1 = transcriber.active_leases();
-    assert!(leases_during_rec1 >= 1, "expected active lease during rec 1 final: {leases_during_rec1}");
-
-    // Recording 2 starts BEFORE Recording 1's transcription finishes!
-    backend
-        .start_with_plan(StartPlan { source: Some(window()), live_transcription: true, ..StartPlan::default() })
-        .unwrap();
-    assert_eq!(transcriber.active_leases(), leases_during_rec1 + 1);
-
-    // Release Recording 1's Final pass; once Recording 1 finishes and drops its
-    // leases, exactly Recording 2's lease remains and the server MUST stay alive!
-    std::fs::write(dir.path().join("gate-release.flag"), b"1").unwrap();
-    wait_until("rec 1 leases released while rec 2 holds 1", || {
-        library.transcript(rec1_id).unwrap().is_some() && transcriber.active_leases() == 1
-    });
-    assert!(transcriber.has_active_engine(), "server must not shut down while Recording 2 is active");
-
-    // Recording 2 completes preview req 3 and final req 4 on the SAME server.
-    wait_until("rec 2 preview", || backend.live_caption().as_deref() == Some("Live: server req 3"));
-    backend.handle(Request::ToggleRecording).unwrap();
-    let rec2_id = library.latest().unwrap().unwrap().id;
-    backend.wait_for_transcriptions();
-
-    assert_eq!(library.transcript(rec1_id).unwrap().unwrap().segments[0].text, "server req 2");
-    assert_eq!(library.transcript(rec2_id).unwrap().unwrap().segments[0].text, "server req 4");
-    assert_eq!(
-        std::fs::read_to_string(dir.path().join("server-spawns.log")).unwrap().lines().count(),
-        1,
-        "overlapping recordings must share one persistent server without restart"
-    );
     assert!(!transcriber.has_active_engine());
     assert_eq!(transcriber.active_leases(), 0);
     let alive = dir.path().join("server-alive.log");
@@ -1621,7 +1461,7 @@ fn server_fallback_in_session_surfaces_notice_without_failing_recording() {
 
     let library = Library::open(dir.path().join("library")).unwrap();
     let transcriber = Arc::new(WhisperTranscriber::with_config(cfg));
-    let mut backend = RecordingSession::new(library.clone(), LivePreviewMedia::default(), Arc::clone(&transcriber) as _);
+    let mut backend = RecordingSession::new(library.clone(), FinalPassMedia::default(), Arc::clone(&transcriber) as _);
 
     backend.select_source(window()).unwrap();
     backend.handle(Request::ToggleRecording).unwrap();
@@ -1660,116 +1500,92 @@ fn assert_server_halted(dir: &Path) {
 }
 
 #[test]
-fn dropping_backend_while_recording_or_transcribing_joins_threads_and_reaps_server() {
-    // 1. Drop while actively recording with a live preview warm server.
-    {
-        let (dir, cfg) = setup_session_server_dir("mode=heartbeat\n");
-        let library = Library::open(dir.path().join("library")).unwrap();
-        let transcriber = Arc::new(WhisperTranscriber::with_config(cfg));
-        let mut backend = RecordingSession::new(library, LivePreviewMedia::default(), Arc::clone(&transcriber) as _);
-        backend
-            .start_with_plan(StartPlan { source: Some(window()), live_transcription: true, ..StartPlan::default() })
-            .unwrap();
-        wait_until("live preview warm", || backend.live_caption().is_some());
-        assert!(transcriber.has_active_engine());
+fn dropping_backend_while_transcribing_joins_the_worker_and_reaps_server() {
+    let (dir, cfg) = setup_session_server_dir("mode=heartbeat\ngate_req=1\n");
+    let library = Library::open(dir.path().join("library")).unwrap();
+    let transcriber = Arc::new(WhisperTranscriber::with_config(cfg));
+    let mut backend = RecordingSession::new(library.clone(), FinalPassMedia::default(), Arc::clone(&transcriber) as _);
+    backend
+        .start_with_plan(StartPlan { source: Some(window()), ..StartPlan::default() })
+        .unwrap();
+    backend.handle(Request::ToggleRecording).unwrap();
+    let id = library.latest().unwrap().unwrap().id;
+    wait_until("final pass entered gate", || dir.path().join("gate-entered.flag").exists());
 
-        drop(backend);
+    // Release the gate from another thread while `drop(backend)` is blocked joining.
+    let release_path = dir.path().join("gate-release.flag");
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(150));
+        std::fs::write(release_path, b"1").unwrap();
+    });
+    let drop_start = std::time::Instant::now();
+    drop(backend);
+    let drop_elapsed = drop_start.elapsed();
+    releaser.join().unwrap();
 
-        assert_eq!(transcriber.active_leases(), 0, "Drop while recording must release all leases");
-        assert!(!transcriber.has_active_engine(), "Drop while recording must clear engine");
-        assert_server_halted(dir.path());
-    }
-
-    // 2. Drop while a gated background Final transcription is actively in flight.
-    {
-        let (dir, cfg) = setup_session_server_dir("mode=heartbeat\ngate_req=2\n");
-        let library = Library::open(dir.path().join("library")).unwrap();
-        let transcriber = Arc::new(WhisperTranscriber::with_config(cfg));
-        let mut backend = RecordingSession::new(library.clone(), LivePreviewMedia::default(), Arc::clone(&transcriber) as _);
-        backend
-            .start_with_plan(StartPlan { source: Some(window()), live_transcription: true, ..StartPlan::default() })
-            .unwrap();
-        wait_until("live preview warm", || backend.live_caption().is_some());
-        backend.handle(Request::ToggleRecording).unwrap();
-        let id = library.latest().unwrap().unwrap().id;
-        wait_until("final pass entered gate", || dir.path().join("gate-entered.flag").exists());
-
-        // Release the gate from another thread while `drop(backend)` is blocked joining.
-        let release_path = dir.path().join("gate-release.flag");
-        let releaser = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(150));
-            std::fs::write(release_path, b"1").unwrap();
-        });
-        let drop_start = std::time::Instant::now();
-        drop(backend);
-        let drop_elapsed = drop_start.elapsed();
-        releaser.join().unwrap();
-
-        assert!(
-            drop_elapsed >= Duration::from_millis(100),
-            "Drop must join in-flight transcription thread instead of detaching (elapsed={drop_elapsed:?})"
-        );
-        assert_eq!(library.transcript(id).unwrap().unwrap().segments[0].text, "server req 2");
-        assert_eq!(transcriber.active_leases(), 0);
-        assert!(!transcriber.has_active_engine());
-        assert_server_halted(dir.path());
-    }
+    assert!(
+        drop_elapsed >= Duration::from_millis(100),
+        "Drop must join in-flight transcription thread instead of detaching (elapsed={drop_elapsed:?})"
+    );
+    assert_eq!(library.transcript(id).unwrap().unwrap().segments[0].text, "server req 1");
+    assert_eq!(transcriber.active_leases(), 0);
+    assert!(!transcriber.has_active_engine());
+    assert_server_halted(dir.path());
 }
 
 #[test]
-fn early_exit_paths_release_engine_lease_and_reap_server() {
-    // 1. media.start() failure cleans up the acquired lease immediately.
+fn early_exit_paths_do_not_start_the_engine() {
+    // A failed start must not open the engine.
     {
         let (dir, cfg) = setup_session_server_dir("mode=heartbeat\n");
         let library = Library::open(dir.path().join("library")).unwrap();
         let transcriber = Arc::new(WhisperTranscriber::with_config(cfg));
         let mut backend = RecordingSession::new(
             library,
-            LivePreviewMedia { fail_start: true, ..LivePreviewMedia::default() },
+            FinalPassMedia { fail_start: true, ..FinalPassMedia::default() },
             Arc::clone(&transcriber) as _,
         );
         assert!(
             backend
-                .start_with_plan(StartPlan { source: Some(window()), live_transcription: true, ..StartPlan::default() })
+                .start_with_plan(StartPlan { source: Some(window()), ..StartPlan::default() })
                 .is_err()
         );
         assert_eq!(transcriber.active_leases(), 0);
         assert!(!transcriber.has_active_engine());
     }
 
-    // 2. stop()/finalize failure after live preview warmed the server reaps it cleanly.
+    // A failed Stop must not open the engine.
     {
         let (dir, cfg) = setup_session_server_dir("mode=heartbeat\n");
         let library = Library::open(dir.path().join("library")).unwrap();
         let transcriber = Arc::new(WhisperTranscriber::with_config(cfg));
         let mut backend = RecordingSession::new(
             library,
-            LivePreviewMedia { fail_stop: true, ..LivePreviewMedia::default() },
+            FinalPassMedia { fail_stop: true, ..FinalPassMedia::default() },
             Arc::clone(&transcriber) as _,
         );
         backend
-            .start_with_plan(StartPlan { source: Some(window()), live_transcription: true, ..StartPlan::default() })
+            .start_with_plan(StartPlan { source: Some(window()), ..StartPlan::default() })
             .unwrap();
-        wait_until("live preview warm", || backend.live_caption().is_some());
         backend.handle(Request::ToggleRecording).unwrap();
         backend.wait_for_transcriptions();
         assert_eq!(transcriber.active_leases(), 0);
         assert!(!transcriber.has_active_engine());
-        assert_server_halted(dir.path());
+        assert!(!dir.path().join("server-spawns.log").exists());
     }
 
-    // 3. SkippedNoAudio (no audio source opened) releases the lease immediately.
+    // With no recorded audio, Stop has nothing to transcribe.
     {
         let (dir, cfg) = setup_session_server_dir("mode=heartbeat\n");
         let library = Library::open(dir.path().join("library")).unwrap();
         let transcriber = Arc::new(WhisperTranscriber::with_config(cfg));
         let mut backend = RecordingSession::new(
             library,
-            LivePreviewMedia { recorded_empty: true, ..LivePreviewMedia::default() },
+            FinalPassMedia { recorded_empty: true, ..FinalPassMedia::default() },
             Arc::clone(&transcriber) as _,
         );
         backend
-            .start_with_plan(StartPlan { source: Some(window()), live_transcription: true, ..StartPlan::default() })
+            .start_with_plan(StartPlan { source: Some(window()), ..StartPlan::default() })
             .unwrap();
         assert_eq!(transcriber.active_leases(), 0);
         assert!(!transcriber.has_active_engine());
@@ -1782,27 +1598,23 @@ fn early_exit_paths_release_engine_lease_and_reap_server() {
 
 #[test]
 fn stopping_second_recording_does_not_block_ui_behind_overlapping_final_pass() {
-    let (dir, cfg) = setup_session_server_dir("mode=heartbeat\ngate_req=2\n");
+    let (dir, cfg) = setup_session_server_dir("mode=heartbeat\ngate_req=1\n");
     let library = Library::open(dir.path().join("library")).unwrap();
     let transcriber = Arc::new(WhisperTranscriber::with_config(cfg));
-    let mut backend = RecordingSession::new(library.clone(), LivePreviewMedia::default(), Arc::clone(&transcriber) as _);
+    let mut backend = RecordingSession::new(library.clone(), FinalPassMedia::default(), Arc::clone(&transcriber) as _);
 
-    // Recording 1 warms the server with preview req 1, stops, and blocks in Final pass (req 2).
+    // Recording 1 stops and its final pass blocks in the fake server.
     backend
-        .start_with_plan(StartPlan { source: Some(window()), live_transcription: true, ..StartPlan::default() })
+        .start_with_plan(StartPlan { source: Some(window()), ..StartPlan::default() })
         .unwrap();
-    wait_until("rec 1 preview", || backend.live_caption().is_some());
     backend.handle(Request::ToggleRecording).unwrap();
     let rec1_id = library.latest().unwrap().unwrap().id;
     wait_until("rec 1 final entered gate", || dir.path().join("gate-entered.flag").exists());
 
-    // Recording 2 starts with live preview ON and queues a 4 s window whose worker
-    // blocks on the shared WhisperEngine's mutex behind Recording 1's Final pass.
+    // Start the second recording while the first final pass still holds the engine.
     backend
-        .start_with_plan(StartPlan { source: Some(window()), live_transcription: true, ..StartPlan::default() })
+        .start_with_plan(StartPlan { source: Some(window()), ..StartPlan::default() })
         .unwrap();
-    // Give Recording 2's preview worker a moment to pick up the window and block on engine.state.
-    std::thread::sleep(Duration::from_millis(120));
 
     // Stopping Recording 2 on the UI thread MUST return promptly WITHOUT blocking
     // behind Recording 1's gated Final pass!
@@ -1816,11 +1628,14 @@ fn stopping_second_recording_does_not_block_ui_behind_overlapping_final_pass() {
     let rec2_id = library.latest().unwrap().unwrap().id;
     assert_ne!(rec1_id, rec2_id);
 
-    // Release Recording 1's gate; both recordings finish cleanly and reap the server.
+    // Wait for the second final pass to lease the same engine before releasing the first.
+    wait_until("rec 2 did not lease the engine", || transcriber.active_leases() >= 3);
     std::fs::write(dir.path().join("gate-release.flag"), b"1").unwrap();
     backend.wait_for_transcriptions();
-    assert!(library.transcript(rec1_id).unwrap().is_some());
-    assert!(library.transcript(rec2_id).unwrap().is_some());
+    assert_eq!(library.transcript(rec1_id).unwrap().unwrap().segments[0].text, "server req 1");
+    assert_eq!(library.transcript(rec2_id).unwrap().unwrap().segments[0].text, "server req 2");
+    let spawns = std::fs::read_to_string(dir.path().join("server-spawns.log")).unwrap();
+    assert_eq!(spawns.lines().count(), 1, "overlapping final passes share a warm server");
     assert_eq!(transcriber.active_leases(), 0);
     assert!(!transcriber.has_active_engine());
     assert_server_halted(dir.path());
@@ -1840,25 +1655,4 @@ fn video_settings_are_forwarded_into_media_start_requests() {
     backend.handle(Request::ToggleRecording).unwrap();
 
     assert_eq!(*video_requests.borrow(), [VideoSettings::default(), custom]);
-}
-
-#[test]
-fn pausing_marks_live_preview_discontinuity() {
-    let Rig { _dir, transcriber, mut backend, .. } = rig(
-        Script { recorded: vec![AudioSource::Microphone], ..Default::default() },
-        TranscriptOutcome::Unavailable("no whisper".into()),
-    );
-
-    backend
-        .start_with_plan(StartPlan { live_transcription: true, ..StartPlan::default() })
-        .unwrap();
-    assert_eq!(transcriber.discontinuities.load(Ordering::Relaxed), 0);
-
-    backend.handle(Request::TogglePause).unwrap();
-    assert_eq!(transcriber.discontinuities.load(Ordering::Relaxed), 1);
-
-    backend.handle(Request::TogglePause).unwrap();
-    assert_eq!(transcriber.discontinuities.load(Ordering::Relaxed), 1);
-
-    backend.handle(Request::ToggleRecording).unwrap();
 }

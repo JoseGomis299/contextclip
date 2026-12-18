@@ -215,6 +215,26 @@ impl CameraCapture {
     /// first available camera if `None`). Fails immediately if no camera can be
     /// opened.
     pub fn start(symbolic_link: Option<String>) -> Result<Self, String> {
+        let (mut capture, ready) = Self::spawn(symbolic_link)?;
+        match ready.recv_timeout(Duration::from_secs(5)) {
+            Ok(Ok(())) => Ok(capture),
+            Ok(Err(message)) => Err(message),
+            Err(_) => {
+                // Preserve the recording camera's bounded startup wait.
+                capture.stop.store(true, Ordering::Relaxed);
+                capture.thread.take();
+                Err("camera took too long to start".into())
+            }
+        }
+    }
+
+    /// Open on the capture thread so setup can paint its warmup placeholder
+    /// and respond to input while the device starts. Drop joins the worker.
+    pub(super) fn start_preview(symbolic_link: Option<String>) -> Result<Self, String> {
+        Self::spawn(symbolic_link).map(|(capture, _ready)| capture)
+    }
+
+    fn spawn(symbolic_link: Option<String>) -> Result<(Self, mpsc::Receiver<Result<(), String>>), String> {
         let stop = Arc::new(AtomicBool::new(false));
         let seq = Arc::new(AtomicU64::new(0));
         let latest = Arc::new(Mutex::new(None));
@@ -231,18 +251,7 @@ impl CameraCapture {
             .spawn(move || run_capture_thread(symbolic_link, stop_t, seq_t, latest_t, error_t, ready_tx))
             .map_err(|e| format!("cannot start camera thread: {e}"))?;
 
-        match ready_rx.recv_timeout(Duration::from_secs(5)) {
-            Ok(Ok(())) => Ok(Self { stop, seq, latest, error, thread: Some(thread) }),
-            Ok(Err(message)) => {
-                stop.store(true, Ordering::Relaxed);
-                let _ = thread.join();
-                Err(message)
-            }
-            Err(_) => {
-                stop.store(true, Ordering::Relaxed);
-                Err("camera took too long to start".into())
-            }
-        }
+        Ok((Self { stop, seq, latest, error, thread: Some(thread) }, ready_rx))
     }
 
     /// Returns `(sequence_number, latest_frame)` without blocking the UI thread.
@@ -292,6 +301,9 @@ fn run_capture_thread(
             })
             .unwrap_or(&activates[0]);
 
+        if stop.load(Ordering::Relaxed) {
+            return Err("camera startup cancelled".into());
+        }
         // SAFETY: `chosen` is a valid video-capture `IMFActivate`.
         let media_source: IMFMediaSource = unsafe { chosen.ActivateObject() }
             .map_err(|e| format!("cannot open camera (it may be in use by another app or blocked in Windows privacy settings): {e}"))?;
@@ -337,6 +349,10 @@ fn run_capture_thread(
             parts
         }
         Err(msg) => {
+            // Setup does not wait on the handshake; its timer polls failures.
+            if let Ok(mut guard) = error.lock() {
+                *guard = Some(msg.clone());
+            }
             let _ = ready_tx.send(Err(msg));
             return;
         }

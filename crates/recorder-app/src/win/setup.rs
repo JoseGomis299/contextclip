@@ -15,27 +15,28 @@ use windows::Win32::Graphics::{
         DWM_WINDOW_CORNER_PREFERENCE, DWMWA_CAPTION_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
         DWMWINDOWATTRIBUTE, DwmSetWindowAttribute,
     },
-    Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint},
+    Gdi::{ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint},
 };
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, GetCapture, GetKeyState, IsWindowEnabled, ReleaseCapture, SetCapture, TME_LEAVE,
+    EnableWindow, GetActiveWindow, GetCapture, GetKeyState, IsWindowEnabled, ReleaseCapture, SetCapture, TME_LEAVE,
     TRACKMOUSEEVENT, TrackMouseEvent, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT,
     VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
 
-use crate::control::{Decision, shown};
+use crate::control::Decision;
 use crate::remote_setup::{SetupAnswer, SetupChecks};
 use crate::setup_ui::{
     DEFAULT_HEIGHT, DEFAULT_WIDTH, SetupEffects, SetupEvent, SetupKey, SetupOutcome, SetupSession,
 };
-use crate::sources::Source;
+use crate::sources::{ScreenRect, Source};
 use crate::theme;
+use recorder_interaction::Size;
 
-use super::{instance, wide};
+use super::{camera::CameraCapture, desktop, instance, tooltip::Tooltip};
 
 const SETUP_CLASS: PCWSTR = w!("VideoPromptingCaptureSetup");
 const TIMER: usize = 1;
@@ -45,12 +46,20 @@ const CAPTION_COLOR_DARK: COLORREF = theme::colorref(theme::SHELL);
 
 static REGISTER_CLASS: Once = Once::new();
 
+pub(super) struct PreviewCamera<'a> {
+    pub device: Option<&'a str>,
+    pub placement: &'a dyn Fn(ScreenRect) -> ScreenRect,
+}
+
 struct Modal<'a> {
-    client: &'a str,
     sources: &'a [Source],
     session: RefCell<SetupSession<'a>>,
     dpi: Cell<f32>,
     renderer: RefCell<Option<render::Renderer>>,
+    tooltip: RefCell<Tooltip>,
+    camera: PreviewCamera<'a>,
+    camera_capture: RefCell<Option<Result<CameraCapture, String>>>,
+    camera_sequence: Cell<u64>,
     preview: RefCell<Option<preview::PreviewPool>>,
     picker_excluded: Cell<bool>,
     tracking_mouse: Cell<bool>,
@@ -87,8 +96,20 @@ impl<'a> Modal<'a> {
         let (Some(renderer), Some(pool)) = (renderer_guard.as_mut(), preview_guard.as_ref()) else {
             return;
         };
+        let camera = session.camera_preview_source().map(|(index, source)| {
+            let frame_size = match pool.card(index) {
+                Some(preview::CardPreview::Image { frame, .. }) =>
+                    Size::new(frame.source_size.Width as u32, frame.source_size.Height as u32),
+                _ => None,
+            };
+            let bounds = desktop::current_bounds(source, frame_size);
+            let frame = self.camera_capture.borrow().as_ref()
+                .and_then(|capture| capture.as_ref().ok())
+                .and_then(|capture| capture.latest_frame().1);
+            render::CameraPip { bounds, rect: (self.camera.placement)(bounds), frame }
+        });
         if renderer
-            .draw(self.client, self.sources, session.state(), session.layout(), pool)
+            .draw(self.sources, session.state(), session.layout(), pool, camera)
             .is_ok()
         {
             return;
@@ -103,9 +124,65 @@ impl<'a> Modal<'a> {
         }
     }
 
+    fn sync_camera(&self, hwnd: HWND) {
+        let wanted = self.session.borrow().camera_preview_source().is_some()
+            // SAFETY: this is the current modal on its UI thread.
+            && unsafe { IsWindowVisible(hwnd).as_bool() };
+        let mut capture = self.camera_capture.borrow_mut();
+        if wanted {
+            if capture.is_none() {
+                *capture = Some(CameraCapture::start_preview(self.camera.device.map(str::to_owned)));
+            }
+        } else {
+            capture.take();
+            self.camera_sequence.set(0);
+        }
+    }
+
+    fn poll_camera(&self) {
+        let mut slot = self.camera_capture.borrow_mut();
+        if let Some(Ok(capture)) = slot.as_ref() {
+            if let Some(error) = capture.take_error() {
+                *slot = Some(Err(error));
+                self.mark_dirty();
+            } else {
+                let (sequence, _) = capture.latest_frame();
+                if self.camera_sequence.replace(sequence) != sequence {
+                    self.mark_dirty();
+                }
+            }
+        }
+    }
+
     fn dispatch(&self, hwnd: HWND, event: SetupEvent) {
         let effects = self.session.borrow_mut().handle(event, Instant::now());
         self.apply_effects(hwnd, effects);
+    }
+
+    fn sync_tooltip(&self, hwnd: HWND) {
+        let target = self.session.borrow().option_tooltip();
+        let mut tooltip = self.tooltip.borrow_mut();
+        // SAFETY: all window and coordinate operations are on the owner UI thread.
+        unsafe {
+            if let Some((rect, text)) = target
+                && IsWindowVisible(hwnd).as_bool()
+                && GetActiveWindow() == hwnd
+            {
+                let mut origin = POINT::default();
+                if ClientToScreen(hwnd, &mut origin).as_bool() {
+                    let px = |dip: f32| (dip * self.dpi.get() / 96.0).round() as i32;
+                    let anchor = ScreenRect {
+                        x: origin.x + px(rect.left),
+                        y: origin.y + px(rect.top),
+                        width: (px(rect.right) - px(rect.left)) as u32,
+                        height: (px(rect.bottom) - px(rect.top)) as u32,
+                    };
+                    let _ = tooltip.show(hwnd, anchor, &text);
+                    return;
+                }
+            }
+        }
+        tooltip.hide();
     }
 
     fn apply_effects(&self, hwnd: HWND, effects: SetupEffects) {
@@ -129,10 +206,16 @@ impl<'a> Modal<'a> {
         }
         if let Some(outcome) = effects.outcome {
             self.finish(hwnd, outcome);
+        } else if effects.redraw {
+            self.sync_camera(hwnd);
+            self.sync_tooltip(hwnd);
         }
     }
 
     fn close(&self, hwnd: HWND) {
+        self.tooltip.borrow_mut().hide();
+        // Join the capture thread before handing Start back to the recorder.
+        self.camera_capture.borrow_mut().take();
         if let Ok(preview) = self.preview.try_borrow()
             && let Some(pool) = preview.as_ref()
         {
@@ -164,11 +247,11 @@ impl<'a> Modal<'a> {
 
 pub(super) fn ask(
     owner: HWND,
-    client: &str,
     sources: &[Source],
     initial: Option<usize>,
     checks: SetupChecks,
     deadline: Instant,
+    camera: PreviewCamera<'_>,
 ) -> Result<SetupAnswer, Decision> {
     if Instant::now() >= deadline {
         return Err(Decision::TimedOut);
@@ -177,11 +260,14 @@ pub(super) fn ask(
 
     let session = SetupSession::new(sources, initial, checks, deadline, DEFAULT_WIDTH, DEFAULT_HEIGHT);
     let modal = Modal {
-        client,
         sources,
         session: RefCell::new(session),
         dpi: Cell::new(96.0),
         renderer: RefCell::new(None),
+        tooltip: RefCell::default(),
+        camera,
+        camera_capture: RefCell::default(),
+        camera_sequence: Cell::new(0),
         preview: RefCell::new(None),
         picker_excluded: Cell::new(false),
         tracking_mouse: Cell::new(false),
@@ -208,18 +294,13 @@ pub(super) fn ask(
     };
 
     let (win_x, win_y, win_w, win_h) = compute_window_rect();
-    let title = wide(&format!(
-        "Video Prompting — Capture setup (requested by {})",
-        shown(client, false)
-    ));
-
     // SAFETY: `modal` lives on this stack frame for the entire lifetime of the
     // modal window and its message loop; `WM_NCCREATE` stores `&modal`.
     let hwnd = unsafe {
         CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_APPWINDOW,
             SETUP_CLASS,
-            PCWSTR(title.as_ptr()),
+            w!("Video Prompting — Capture setup"),
             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN,
             win_x,
             win_y,
@@ -353,6 +434,7 @@ unsafe fn initialize_window(modal: &Modal<'_>, hwnd: HWND) -> Result<(), Option<
         }
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
+        modal.sync_camera(hwnd);
         modal.paint_if_dirty(hwnd);
         Ok(())
     }
@@ -438,6 +520,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 modal.paint_if_dirty(hwnd);
                 LRESULT(0)
             }
+            WM_MOVE | WM_ACTIVATE => {
+                modal.sync_tooltip(hwnd);
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
             WM_SIZE => {
                 let phys_w = (lparam.0 & 0xFFFF) as u32;
                 let phys_h = ((lparam.0 >> 16) & 0xFFFF) as u32;
@@ -471,6 +557,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             }
             WM_TIMER if wparam.0 == TIMER => {
                 modal.dispatch(hwnd, SetupEvent::TimerTick);
+                modal.poll_camera();
                 if modal.is_running()
                     && let Some(pool) = modal.preview.borrow_mut().as_mut()
                     && pool.poll_updates()
@@ -565,6 +652,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 LRESULT(0)
             }
             WM_DESTROY => {
+                modal.tooltip.borrow_mut().hide();
+                modal.camera_capture.borrow_mut().take();
                 let _ = KillTimer(Some(hwnd), TIMER);
                 if modal.is_running() {
                     *modal.outcome.borrow_mut() = Some(SetupOutcome::Cancelled);
@@ -589,7 +678,6 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
 mod tests {
     use std::time::Duration;
 
-    use crate::remote_setup::VideoQuality;
     use crate::sources::{AudioOnlyMode, AudioSettings, ScreenRect, SourceKind};
 
     use super::*;
@@ -650,7 +738,6 @@ mod tests {
 
         let deadline = Instant::now() + Duration::from_secs(30);
         let modal = Modal {
-            client: "test",
             sources: &sources,
             session: RefCell::new(SetupSession::new(
                 &sources,
@@ -662,6 +749,10 @@ mod tests {
             )),
             dpi: Cell::new(96.0),
             renderer: RefCell::new(None),
+            tooltip: RefCell::default(),
+            camera: PreviewCamera { device: None, placement: &|bounds| bounds },
+            camera_capture: RefCell::default(),
+            camera_sequence: Cell::new(0),
             preview: RefCell::new(None),
             picker_excluded: Cell::new(false),
             tracking_mouse: Cell::new(false),
@@ -712,17 +803,13 @@ mod tests {
             .session
             .borrow()
             .layout()
-            .option_chips
+            .option_buttons
             .iter()
             .find(|c| c.control == OptionControl::Camera)
             .unwrap()
             .rect;
         send_click(hwnd.0, cam_rect);
         assert!(modal.session.borrow().state().checks.camera, "camera click must toggle");
-
-        let p1080_rect = modal.session.borrow().layout().quality_pills.unwrap()[1].1;
-        send_click(hwnd.0, p1080_rect);
-        assert_eq!(modal.session.borrow().state().quality, VideoQuality::P1080, "quality click must select P1080");
 
         let apps_tab_rect = modal.session.borrow().layout().tabs[SetupTab::Applications.index()].1;
         send_click(hwnd.0, apps_tab_rect);
@@ -749,7 +836,6 @@ mod tests {
         assert_eq!(answer.index, 2);
         let video = answer.video.expect("video options");
         assert!(video.camera);
-        assert_eq!(video.quality, VideoQuality::P1080);
     }
 
     #[test]
@@ -827,29 +913,26 @@ mod tests {
             assert_ne!(timer, 0);
             let result = ask(
                 HWND::default(),
-                "test",
                 &sources,
                 Some(index),
                 SetupChecks::default(),
                 Instant::now() + Duration::from_secs(3),
+                PreviewCamera { device: None, placement: &|bounds| bounds },
             );
             let _ = unsafe { KillTimer(None, timer) };
             let selected = result.expect("native Discord picker must confirm");
             assert_eq!(selected.index, index);
-            assert!(selected.live_transcription);
             assert!(selected.save_transcript);
             assert_eq!(
-                selected.video.map(|v| (v.audio, v.camera, v.quality)),
+                selected.video.map(|v| (v.audio, v.camera)),
                 match index {
                     0 => Some((
                         AudioSettings { microphone: true, application: false, system: true },
                         false,
-                        VideoQuality::Original,
                     )),
                     1 => Some((
                         AudioSettings { microphone: true, application: true, system: false },
                         false,
-                        VideoQuality::Original,
                     )),
                     _ => None,
                 }
@@ -863,7 +946,10 @@ mod tests {
         let source = Source::audio_only(AudioOnlyMode::MicrophoneAndSystem);
         let timeout = Duration::from_secs(1);
         let started = Instant::now();
-        let result = ask(HWND::default(), "test", &[source], Some(0), SetupChecks::default(), started + timeout);
+        let result = ask(
+            HWND::default(), &[source], Some(0), SetupChecks::default(), started + timeout,
+            PreviewCamera { device: None, placement: &|bounds| bounds },
+        );
         assert_eq!(result.err(), Some(Decision::TimedOut));
         let elapsed = started.elapsed();
         assert!(elapsed >= timeout && elapsed < Duration::from_secs(10), "{elapsed:?}");

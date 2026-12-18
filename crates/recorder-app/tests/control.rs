@@ -164,6 +164,15 @@ fn capture_setup_uses_the_local_decision_on_the_control_channel() {
 }
 
 #[test]
+fn legacy_setup_fields_do_not_affect_recording_requests_or_replies() {
+    let fake = Fake::new(Decision::Approved);
+    let line = r#"{"id":"setup","type":"request_recording","client":"pi","description":"demo","mode":"setup","quality":"720p","live_transcription":true}"#;
+    assert_eq!(reply(line, &fake), "{\"id\":\"setup\",\"approved\":true}\n");
+    assert!(matches!(fake.asked().as_slice(), [Question::Recording(request)]
+        if request.client == "pi" && request.description == "demo" && request.mode == RecordingMode::Setup));
+}
+
+#[test]
 fn recording_that_could_not_start_is_refused_with_the_reason() {
     let fake = Fake::new(Decision::Failed("no recording source is selected".into()));
 

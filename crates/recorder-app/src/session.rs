@@ -29,7 +29,7 @@ use crate::control::{Decision, PruneResult};
 use crate::pixels::{blend_stack, crop_bgra};
 use crate::sources::{AudioSettings, Source, audio_plan};
 use crate::status::{STEP_FINALIZE_FAILED, STEP_FINALIZING, StatusState, StatusWriter};
-use crate::transcription::{ActiveTranscription, LiveAudioTap, LivePreview, TranscriptionCoordinator};
+use crate::transcription::TranscriptionCoordinator;
 
 /// Upper bound on structured input events stored per recording in `events.json`.
 const MAX_RECORDED_EVENTS: usize = 50_000;
@@ -136,11 +136,8 @@ pub struct StartPlan {
     pub source: Option<Source>,
     /// `None` uses the session's configured audio defaults.
     pub audio: Option<AudioSettings>,
-    /// `None` uses the session's configured video defaults.
-    pub video: Option<VideoSettings>,
     /// `None` keeps the current camera overlay state; `Some(want)` applies for this run only.
     pub camera: Option<bool>,
-    pub live_transcription: bool,
     pub save_transcript: bool,
 }
 
@@ -149,9 +146,7 @@ impl Default for StartPlan {
         Self {
             source: None,
             audio: None,
-            video: None,
             camera: None,
-            live_transcription: false,
             save_transcript: true,
         }
     }
@@ -181,13 +176,6 @@ pub struct StartRequest<'a> {
     pub video: VideoSettings,
 }
 
-/// Package and optional live-caption audio tap created once opened audio
-/// tracks are known.
-pub struct StartedPackage {
-    pub package: RecordingPackage,
-    pub live_tap: Option<LiveAudioTap>,
-}
-
 pub struct Started<S> {
     pub session: S,
     /// Messages for the user, e.g. audio recorded without a source.
@@ -204,7 +192,7 @@ pub trait Media {
     fn start(
         &mut self,
         request: StartRequest<'_>,
-        create: &mut dyn FnMut(&[AudioSource]) -> Result<StartedPackage, String>,
+        create: &mut dyn FnMut(&[AudioSource]) -> Result<RecordingPackage, String>,
     ) -> Result<Started<Self::Session>, String>;
 
     /// PNG of a tightly packed BGRA image.
@@ -248,8 +236,8 @@ pub enum TranscriptOutcome {
 
 /// Active session lease returned by [`Transcriber::begin_session`].
 ///
-/// Keeps the underlying persistent [`WhisperEngine`] (if any) warm across live
-/// preview and final transcription; dropping the guard releases the lease so
+/// Keeps the underlying persistent [`WhisperEngine`] (if any) warm during
+/// final transcription; dropping the guard releases the lease so
 /// idle servers shut down promptly.
 pub struct TranscriberSession {
     engine: Option<Arc<WhisperEngine>>,
@@ -286,20 +274,10 @@ pub trait Transcriber: Send + Sync + 'static {
         outcome
     }
 
-    /// Acquires a session lease for a recording's live preview and/or final
-    /// transcription pass. Test doubles without a persistent engine inherit
-    /// the default `None`.
+    /// Acquires a session lease for the final transcription pass. Test doubles
+    /// without a persistent engine inherit the default `None`.
     fn begin_session(&self) -> Option<TranscriberSession> {
         None
-    }
-
-    /// Starts live-caption preview for one recorded audio track.
-    fn start_live(
-        &self,
-        _source: AudioSource,
-        _engine: Option<Arc<WhisperEngine>>,
-    ) -> Result<Box<dyn LivePreview>, String> {
-        Err("live transcription unavailable".into())
     }
 
     /// Drains non-fatal operational notices (such as a `whisper-server`
@@ -340,8 +318,7 @@ struct Active<S> {
     package: RecordingPackage,
     session: S,
     events: Vec<InputEvent>,
-    /// Owned after `session` so WASAPI capture threads stop before transcription drops.
-    transcription: ActiveTranscription,
+    save_transcript: bool,
     restore_source: Option<Option<Source>>,
     restore_camera: Option<bool>,
 }
@@ -584,10 +561,6 @@ impl<M: Media> RecordingSession<M> {
             _ if phase == Phase::Idle => Err(Refusal::NotRecording),
             Request::TogglePause if phase == Phase::Recording => {
                 self.update_input_hud(None);
-                if let Some(active) = self.active.as_ref() {
-                    // Media time excludes the pause, so live preview must not join across it.
-                    active.transcription.mark_discontinuity();
-                }
                 self.active_session_mut()?.pause().map_err(Refusal::Failed)?;
                 self.state.phase = Phase::Paused;
                 Ok(Outcome::Paused)
@@ -644,34 +617,21 @@ impl<M: Media> RecordingSession<M> {
             .cloned()
             .ok_or_else(|| err("no recording source selected"))?;
         let audio_settings = plan.audio.unwrap_or(self.settings);
-        let video_settings = plan.video.unwrap_or(self.video);
         let audio = audio_plan(&source, &audio_settings);
         let library = &self.library;
-        let coordinator = &self.coordinator;
         let mut package = None;
-        let mut transcription = None;
-        let mut live_notices = Vec::new();
         let mut create = |recorded: &[AudioSource]| {
             let new = NewRecording { title: source.title(), source: source.description(), audio: recorded.to_vec() };
             let created = library.create_recording(new).map_err(|error| error.to_string())?;
-            let (active_tx, tx_notices) =
-                coordinator.begin_recording(recorded, plan.live_transcription, plan.save_transcript);
-            let live_tap = active_tx.tap();
             package = Some(created.clone());
-            transcription = Some(active_tx);
-            live_notices = tx_notices;
-            Ok(StartedPackage { package: created, live_tap })
+            Ok(created)
         };
         let started = match self.media.start(
-            StartRequest { source: &source, audio, video: video_settings },
+            StartRequest { source: &source, audio, video: self.video },
             &mut create,
         ) {
             Ok(started) => started,
             Err(error) => {
-                if let Some(active_tx) = transcription.take() {
-                    self.coordinator.abort_recording(active_tx);
-                }
-                self.coordinator.drain_notices();
                 if let Some(orphan) = package {
                     let _ = std::fs::remove_dir_all(orphan.directory());
                 }
@@ -679,9 +639,7 @@ impl<M: Media> RecordingSession<M> {
             }
         };
         let package = package.ok_or_else(|| err("cannot start recording: no package was created"))?;
-        let transcription =
-            transcription.ok_or_else(|| err("cannot start recording: no transcription state created"))?;
-        for notice in started.notices.into_iter().chain(live_notices) {
+        for notice in started.notices {
             self.notify(notice);
         }
         self.report_status_failure(self.status.recording(package.id()));
@@ -706,7 +664,7 @@ impl<M: Media> RecordingSession<M> {
             package,
             session: started.session,
             events: Vec::new(),
-            transcription,
+            save_transcript: plan.save_transcript,
             restore_source,
             restore_camera,
         });
@@ -716,7 +674,7 @@ impl<M: Media> RecordingSession<M> {
     /// Ends the recording whatever happens: a session that fails to stop or
     /// finalize is reported as a notice, and the shell returns to idle.
     fn stop(&mut self) -> Result<Outcome, Refusal> {
-        let Active { package, mut session, events, transcription, restore_source, restore_camera } =
+        let Active { package, mut session, events, save_transcript, restore_source, restore_camera } =
             self.active.take().ok_or(Refusal::NotRecording)?;
         if self.state.frozen {
             session.unfreeze();
@@ -742,10 +700,9 @@ impl<M: Media> RecordingSession<M> {
         match finalized {
             Ok(metadata) => {
                 self.coordinator
-                    .finish_recording(transcription, self.library.clone(), package, metadata.audio);
+                    .finish_recording(save_transcript, self.library.clone(), package, metadata.audio);
             }
             Err(error) => {
-                self.coordinator.abort_recording(transcription);
                 self.notify(format!("Recording could not be finalized: {error}"));
                 self.report_status_failure(self.status.step(package.id(), StatusState::Failed, STEP_FINALIZE_FAILED));
             }
@@ -846,14 +803,6 @@ impl<M: Media> RecordingSession<M> {
         text
     }
 
-    pub fn live_caption(&mut self) -> Option<String> {
-        let active = self.active.as_mut()?;
-        let caption = active.transcription.poll_caption(Instant::now(), &self.notices);
-        let failure = self.status.live(active.package.id(), caption.as_deref());
-        self.report_status_failure(failure);
-        caption
-    }
-
     pub fn take_notices(&mut self) -> Vec<String> {
         if let Some(active) = self.active.as_mut() {
             for notice in active.session.take_notices() {
@@ -924,10 +873,9 @@ impl<M: Media> RecordingSession<M> {
 impl<M: Media> Drop for RecordingSession<M> {
     fn drop(&mut self) {
         // Stop capture before joining background transcription workers so no
-        // WASAPI thread, preview worker, EngineLease, or whisper-server outlives us.
+        // WASAPI thread, EngineLease, or whisper-server outlives us.
         if let Some(active) = self.active.take() {
             drop(active.session);
-            self.coordinator.abort_recording(active.transcription);
         }
         self.coordinator.wait_all();
     }

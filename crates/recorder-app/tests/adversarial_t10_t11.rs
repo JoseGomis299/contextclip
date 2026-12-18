@@ -9,7 +9,7 @@ use recorder_app::input_hud::{
     CLICK_LIFETIME, InputHudState, KEY_LIFETIME, KeyToken, MouseButton, format_key_token, render_input_hud,
 };
 use recorder_app::session::{
-    Frame, Media, MediaSession, Outcome, Phase, RecordingSession, Request, StartRequest, Started, StartedPackage,
+    Frame, Media, MediaSession, Outcome, Phase, RecordingSession, Request, StartRequest, Started,
     TranscriptOutcome, Transcriber,
 };
 use recorder_app::sources::{ScreenRect, Source, SourceKind};
@@ -17,7 +17,7 @@ use recorder_app::toolbar::{
     DOCK_SNAP_PX, DockEdge, Orientation, ToolbarItem, ToolbarSnapshot, ToolbarState, render_toolbar, toolbar_size,
 };
 use recorder_interaction::{ComposedFrame, FramePoint, RgbaLayer, Size};
-use recorder_library::{AudioSource, Finalization, Library};
+use recorder_library::{AudioSource, Finalization, Library, RecordingPackage};
 
 #[derive(Default)]
 struct SpyMedia {
@@ -34,7 +34,7 @@ impl Media for SpyMedia {
     fn start(
         &mut self,
         _request: StartRequest<'_>,
-        create: &mut dyn FnMut(&[AudioSource]) -> Result<StartedPackage, String>,
+        create: &mut dyn FnMut(&[AudioSource]) -> Result<RecordingPackage, String>,
     ) -> Result<Started<Self::Session>, String> {
         let _ = create(&[])?;
         Ok(Started { session: SpyMediaSession { overlays: Rc::clone(&self.overlays) }, notices: Vec::new() })

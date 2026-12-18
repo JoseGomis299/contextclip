@@ -5,19 +5,17 @@
 //!
 //! ```json
 //! {"version":1,"recording_id":"<32 hex>"|null,"state":"idle"|"recording"|"processing"|"done"|"failed",
-//!  "step":string|null,"live_text":string|null,"updated_unix_ms":number}
+//!  "step":string|null,"updated_unix_ms":number}
 //! ```
 //!
-//! `live_text` is the provisional caption, present only while recording and
-//! cleared at Stop. The file never carries audio or the final transcript.
-//! Writing is best effort: a failure is reported once and never affects the
-//! recording.
+//! The file never carries audio or transcript text. Writing is best effort:
+//! a failure is reported once and never affects recording.
 
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use recorder_library::RecordingId;
 use recorder_transcribe::TranscriptionStep;
@@ -26,8 +24,6 @@ use serde::Serialize;
 use crate::session::ProcessingStage;
 
 pub const STATUS_VERSION: u32 = 1;
-/// Live text is rewritten at most this often (about two writes a second).
-pub const LIVE_TEXT_INTERVAL: Duration = Duration::from_millis(500);
 
 /// `<library_root>/.status/current.json`.
 pub fn status_path(library_root: &Path) -> PathBuf {
@@ -76,7 +72,6 @@ struct Record<'a> {
     recording_id: Option<String>,
     state: StatusState,
     step: Option<&'a str>,
-    live_text: Option<&'a str>,
     updated_unix_ms: u64,
 }
 
@@ -84,9 +79,6 @@ struct Record<'a> {
 struct Inner {
     /// The newest recording started; older recordings' updates are ignored.
     current: Option<RecordingId>,
-    /// Live text last written for `current`, and when.
-    live: Option<String>,
-    live_at: Option<Instant>,
     reported_failure: bool,
 }
 
@@ -105,43 +97,22 @@ impl StatusWriter {
     pub(crate) fn idle(&self) -> Option<String> {
         let mut inner = self.lock();
         inner.current = None;
-        inner.live = None;
-        self.write(&mut inner, None, StatusState::Idle, None, None)
+        self.write(&mut inner, None, StatusState::Idle, None)
     }
 
     pub(crate) fn recording(&self, id: RecordingId) -> Option<String> {
         let mut inner = self.lock();
         inner.current = Some(id);
-        inner.live = None;
-        inner.live_at = None;
-        self.write(&mut inner, Some(id), StatusState::Recording, None, None)
+        self.write(&mut inner, Some(id), StatusState::Recording, None)
     }
 
-    /// The live caption polled while recording, written when it changed and
-    /// the last live write is at least [`LIVE_TEXT_INTERVAL`] old.
-    pub(crate) fn live(&self, id: RecordingId, caption: Option<&str>) -> Option<String> {
-        let mut inner = self.lock();
-        let text = caption.map(|caption| caption.strip_prefix("Live: ").unwrap_or(caption).to_owned());
-        if inner.current != Some(id) || inner.live == text {
-            return None;
-        }
-        let now = Instant::now();
-        if inner.live_at.is_some_and(|at| now.duration_since(at) < LIVE_TEXT_INTERVAL) {
-            return None;
-        }
-        inner.live_at = Some(now);
-        inner.live.clone_from(&text);
-        self.write(&mut inner, Some(id), StatusState::Recording, None, text.as_deref())
-    }
-
-    /// A step of `id` after Stop; live text is gone from here on.
+    /// A step of `id` after Stop.
     pub(crate) fn step(&self, id: RecordingId, state: StatusState, step: &str) -> Option<String> {
         let mut inner = self.lock();
         if inner.current != Some(id) {
             return None;
         }
-        inner.live = None;
-        self.write(&mut inner, Some(id), state, Some(step), None)
+        self.write(&mut inner, Some(id), state, Some(step))
     }
 
     pub(crate) fn stage(&self, id: RecordingId, stage: &ProcessingStage) -> Option<String> {
@@ -155,14 +126,12 @@ impl StatusWriter {
 
     fn write(
         &self, inner: &mut Inner, id: Option<RecordingId>, state: StatusState, step: Option<&str>,
-        live_text: Option<&str>,
     ) -> Option<String> {
         let record = Record {
             version: STATUS_VERSION,
             recording_id: id.map(|id| id.to_string()),
             state,
             step,
-            live_text,
             updated_unix_ms: SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64),
         };
         let written = serde_json::to_vec(&record).map_err(io::Error::other).and_then(|bytes| {

@@ -3,6 +3,9 @@
 
 use std::collections::HashMap;
 use std::mem::{ManuallyDrop, size_of};
+use std::sync::Arc;
+
+use recorder_interaction::Size;
 
 use windows::Win32::Foundation::{E_FAIL, HMODULE, HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::{
@@ -23,8 +26,8 @@ use windows::Win32::Graphics::{
         DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
         DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_REGULAR,
         DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-        DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
-        DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+        DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TRIMMING,
+        DWRITE_TRIMMING_GRANULARITY_CHARACTER,
         DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory, IDWriteFactory,
         IDWriteTextFormat,
     },
@@ -52,12 +55,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{Interface, PCWSTR, PWSTR, Result, w};
 use windows_numerics::{Matrix3x2, Vector2};
 
+use crate::camera::{CameraFrame, render_camera_window};
 use crate::control::shown;
-use crate::remote_setup::VideoQuality;
 use crate::setup_ui::{
-    CardLayout, FocusTarget, HitTarget, RectF, SetupLayout, SetupTab, SetupUiState,
+    CardLayout, FocusTarget, HitTarget, OptionControl, RectF, SetupLayout, SetupTab, SetupUiState, camera_preview_rect,
 };
-use crate::sources::{AudioOnlyMode, Source, SourceKind};
+use crate::sources::{AudioOnlyMode, ScreenRect, Source, SourceKind};
 use crate::theme;
 
 use super::preview::{CardPreview, PreviewPool, PreviewStatus, Thumbnail, fit};
@@ -69,16 +72,12 @@ const BG_WELL: D2D1_COLOR_F = solid(theme::WELL);
 const BG_PILL: D2D1_COLOR_F = solid(theme::CONTROL);
 const BG_HOVER: D2D1_COLOR_F = solid(theme::HOVER);
 const BG_SELECTED: D2D1_COLOR_F = solid(theme::SELECTED);
-const BG_GREEN_SOFT: D2D1_COLOR_F = rgba([0x23, 0xA5, 0x5A], 0.16);
-const BG_GLASS: D2D1_COLOR_F = rgba(theme::WELL, 0.88);
 const BORDER: D2D1_COLOR_F = solid(theme::BORDER);
 const BORDER_CARD_HOVER: D2D1_COLOR_F = rgba(theme::ACCENT, 0.58);
 const ACCENT: D2D1_COLOR_F = solid(theme::ACCENT);
 const BG_START: D2D1_COLOR_F = rgb(53, 77, 105);
 const BG_START_HOVER: D2D1_COLOR_F = rgb(60, 85, 114);
 const BG_START_PRESSED: D2D1_COLOR_F = rgb(44, 64, 87);
-const GREEN: D2D1_COLOR_F = rgb(0x23, 0xA5, 0x5A);
-const GREEN_TEXT: D2D1_COLOR_F = rgb(0x7D, 0xE2, 0xA4);
 const TEXT_PRIMARY: D2D1_COLOR_F = solid(theme::TEXT);
 const TEXT_SECONDARY: D2D1_COLOR_F = solid(theme::MUTED);
 const TEXT_DISABLED: D2D1_COLOR_F = solid(theme::DISABLED);
@@ -110,6 +109,12 @@ fn rounded(r: RectF, radius: f32) -> D2D1_ROUNDED_RECT {
     D2D1_ROUNDED_RECT { rect: d2d_rect(r), radiusX: radius, radiusY: radius }
 }
 
+pub(super) struct CameraPip {
+    pub(super) bounds: ScreenRect,
+    pub(super) rect: ScreenRect,
+    pub(super) frame: Option<Arc<CameraFrame>>,
+}
+
 struct CachedPreview {
     generation: u64,
     width: u32,
@@ -122,13 +127,10 @@ struct TextFormats {
     tab: IDWriteTextFormat,
     card_title: IDWriteTextFormat,
     card_sub: IDWriteTextFormat,
-    chip: IDWriteTextFormat,
     badge: IDWriteTextFormat,
     button: IDWriteTextFormat,
-    label_right: IDWriteTextFormat,
     center_muted: IDWriteTextFormat,
     audio_title: IDWriteTextFormat,
-    audio_sub: IDWriteTextFormat,
 }
 
 pub(super) struct Renderer {
@@ -358,11 +360,11 @@ impl Renderer {
 
     pub(super) fn draw(
         &mut self,
-        client: &str,
         sources: &[Source],
         state: &SetupUiState,
         layout: &SetupLayout,
         previews: &PreviewPool,
+        camera: Option<CameraPip>,
     ) -> Result<()> {
         // Upload any newly arrived thumbnails before BeginDraw so GPU state stays clean.
         let mut live_bitmaps: HashMap<usize, ID2D1Bitmap1> = HashMap::new();
@@ -377,14 +379,23 @@ impl Renderer {
             }
         }
 
+        // Rasterize the same camera surface used by the recording overlay.
+        // Its native-sized mask scales along with the PiP in the thumbnail.
+        let camera_bitmap = camera.as_ref().and_then(|pip| {
+            let size = Size::new(pip.rect.width, pip.rect.height)?;
+            let bgra = render_camera_window(pip.frame.as_deref(), size, false, None);
+            self.upload_premultiplied_icon(size.width(), size.height(), &bgra)
+                .ok().map(|bitmap| (pip, bitmap))
+        });
+
         // SAFETY: BeginDraw/EndDraw paired on the bound backbuffer bitmap.
         unsafe {
             self.ctx.BeginDraw();
             self.ctx.Clear(Some(&BG_BODY));
 
-            self.draw_header(client, layout);
+            self.draw_header(layout);
             self.draw_tabs(state, layout);
-            self.draw_viewport(sources, state, layout, previews, &live_bitmaps);
+            self.draw_viewport(sources, state, layout, previews, &live_bitmaps, camera_bitmap.as_ref());
             self.draw_footer(sources, state, layout);
 
             self.ctx.EndDraw(None, None)?;
@@ -449,34 +460,12 @@ impl Renderer {
         }
     }
 
-    unsafe fn draw_header(&self, client: &str, layout: &SetupLayout) {
+    unsafe fn draw_header(&self, layout: &SetupLayout) {
         unsafe {
             self.fill_rect(layout.header_rect, BG_CHROME);
-            let title_rect = RectF::xywh(24.0, 12.0, 212.0, 32.0);
+            let title_rect = RectF::xywh(layout.tabs[0].1.left, 12.0, 212.0, 32.0);
             self.draw_text("Choose what to record", &self.fonts.title, title_rect, TEXT_PRIMARY);
 
-            // Requester pill next to title.
-            let requester = format!("via {}", shown(client, false));
-            let pill_w = (requester.chars().count() as f32 * 6.8 + 22.0).clamp(64.0, 180.0);
-            let pill_rect = RectF::xywh(240.0, 18.0, pill_w, 22.0);
-            self.fill_round(pill_rect, 11.0, BG_PILL);
-            self.draw_text(&requester, &self.fonts.badge, pill_rect, TEXT_SECONDARY);
-
-            // Right-aligned privacy badge.
-            let badge_w = 136.0;
-            let badge_rect = RectF::xywh(layout.width - 24.0 - badge_w, 17.0, badge_w, 24.0);
-            self.fill_round(badge_rect, 12.0, BG_GREEN_SOFT);
-            self.set_color(GREEN);
-            self.ctx.FillEllipse(
-                &D2D1_ELLIPSE {
-                    point: pt(badge_rect.left + 13.0, badge_rect.top + 12.0),
-                    radiusX: 3.5,
-                    radiusY: 3.5,
-                },
-                &self.brush,
-            );
-            let label_rect = RectF::new(badge_rect.left + 22.0, badge_rect.top, badge_rect.right - 8.0, badge_rect.bottom);
-            self.draw_text("Local preview only", &self.fonts.badge, label_rect, GREEN_TEXT);
         }
     }
 
@@ -607,6 +596,7 @@ impl Renderer {
         layout: &SetupLayout,
         previews: &PreviewPool,
         live_bitmaps: &HashMap<usize, ID2D1Bitmap1>,
+        camera: Option<&(&CameraPip, ID2D1Bitmap1)>,
     ) {
         unsafe {
             self.ctx
@@ -639,6 +629,7 @@ impl Renderer {
                             previews.card(card.source_index),
                             live_bitmaps.get(&card.source_index),
                             self.icons.get(&card.source_index).and_then(|o| o.as_ref()),
+                            camera.filter(|_| selected),
                         );
                     }
                 }
@@ -668,6 +659,7 @@ impl Renderer {
         preview: Option<&CardPreview>,
         bitmap: Option<&ID2D1Bitmap1>,
         icon: Option<&ID2D1Bitmap1>,
+        camera: Option<&(&CameraPip, ID2D1Bitmap1)>,
     ) {
         let bg = if selected {
             BG_SELECTED
@@ -695,57 +687,22 @@ impl Renderer {
                 card.thumb_rect.right - pad,
                 card.thumb_rect.bottom - 2.0,
             );
-            let has_live_image = bitmap.is_some();
             self.fill_round(well, 7.0, BG_WELL);
 
-            if let Some(bmp) = bitmap {
-                let bmp_size = bmp.GetPixelSize();
-                let (fit_w, fit_h) = fit(
-                    bmp_size.width as i32,
-                    bmp_size.height as i32,
-                    well.width().round() as i32,
-                    well.height().round() as i32,
-                );
-                let dst = RectF::xywh(
-                    well.left + (well.width() - fit_w as f32) * 0.5,
-                    well.top + (well.height() - fit_h as f32) * 0.5,
-                    fit_w as f32,
-                    fit_h as f32,
-                );
-                // Clip live thumbnail cleanly to rounded well corners via a geometry mask.
-                if let Ok(geom) = self.d2d_factory.CreateRoundedRectangleGeometry(&rounded(well, 7.0)) {
-                    let params = D2D1_LAYER_PARAMETERS1 {
-                        contentBounds: d2d_rect(well),
-                        geometricMask: ManuallyDrop::new(Some(geom.into())),
-                        maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                        maskTransform: Matrix3x2::identity(),
-                        opacity: 1.0,
-                        opacityBrush: ManuallyDrop::new(None),
-                        layerOptions: D2D1_LAYER_OPTIONS1_NONE,
-                    };
-                    self.ctx.PushLayer(&params, None);
-                    self.ctx.DrawBitmap(
-                        bmp,
-                        Some(&d2d_rect(dst)),
-                        1.0,
-                        D2D1_INTERPOLATION_MODE_LINEAR,
-                        None,
-                        None,
-                    );
-                    self.ctx.PopLayer();
-                    // Release ManuallyDrop mask cleanly.
-                    drop(ManuallyDrop::into_inner(params.geometricMask));
-                } else {
-                    self.ctx.DrawBitmap(
-                        bmp,
-                        Some(&d2d_rect(dst)),
-                        1.0,
-                        D2D1_INTERPOLATION_MODE_LINEAR,
-                        None,
-                        None,
-                    );
-                }
-            } else {
+            let image_size = bitmap.map(|bmp| {
+                let size = bmp.GetPixelSize();
+                (size.width, size.height)
+            }).or_else(|| camera.map(|(pip, _)| (pip.bounds.width, pip.bounds.height)));
+            let image = image_size.map(|(w, h)| {
+                let (w, h) = fit(w as i32, h as i32, well.width().round() as i32, well.height().round() as i32);
+                RectF::xywh(
+                    well.left + (well.width() - w as f32) * 0.5,
+                    well.top + (well.height() - h as f32) * 0.5,
+                    w as f32, h as f32,
+                )
+            });
+
+            if bitmap.is_none() {
                 // Clean placeholder with app/monitor icon + subtle status pill.
                 let cx = well.left + well.width() * 0.5;
                 let cy = well.top + well.height() * 0.44;
@@ -780,29 +737,13 @@ impl Renderer {
                 self.draw_text(status_text, &self.fonts.badge, pill, TEXT_SECONDARY);
             }
 
-            // Top-left floating glass badges inside the preview well.
-            let mut badge_x = well.left + 8.0;
-            let badge_y = well.top + 8.0;
-            if matches!(source.kind, SourceKind::Monitor { primary: true }) {
-                let p_rect = RectF::xywh(badge_x, badge_y, 62.0, 20.0);
-                self.fill_round(p_rect, 6.0, BG_GLASS);
-                self.draw_text("PRIMARY", &self.fonts.badge, p_rect, TEXT_PRIMARY);
-                badge_x += 68.0;
-            }
-            if has_live_image {
-                let live_rect = RectF::xywh(badge_x, badge_y, 48.0, 20.0);
-                self.fill_round(live_rect, 6.0, BG_GLASS);
-                self.set_color(GREEN);
-                self.ctx.FillEllipse(
-                    &D2D1_ELLIPSE {
-                        point: pt(live_rect.left + 10.0, live_rect.top + 10.0),
-                        radiusX: 3.0,
-                        radiusY: 3.0,
-                    },
-                    &self.brush,
-                );
-                let l_txt = RectF::new(live_rect.left + 16.0, live_rect.top, live_rect.right - 4.0, live_rect.bottom);
-                self.draw_text("LIVE", &self.fonts.badge, l_txt, TEXT_PRIMARY);
+            if let Some(image) = image {
+                let pip_image = camera.and_then(|(pip, bmp)| {
+                    camera_preview_rect(pip.bounds, image, pip.rect).map(|rect| (bmp, rect))
+                });
+                if bitmap.is_some() || pip_image.is_some() {
+                    self.draw_preview_images(well, image, bitmap, pip_image);
+                }
             }
 
             if selected {
@@ -848,6 +789,42 @@ impl Renderer {
         }
     }
 
+    unsafe fn draw_preview_images(
+        &self,
+        well: RectF,
+        image: RectF,
+        source: Option<&ID2D1Bitmap1>,
+        camera: Option<(&ID2D1Bitmap1, RectF)>,
+    ) {
+        unsafe {
+            let mask = self.d2d_factory.CreateRoundedRectangleGeometry(&rounded(well, 7.0)).ok()
+                .map(|geom| D2D1_LAYER_PARAMETERS1 {
+                    contentBounds: d2d_rect(well),
+                    geometricMask: ManuallyDrop::new(Some(geom.into())),
+                    maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                    maskTransform: Matrix3x2::identity(),
+                    opacity: 1.0,
+                    opacityBrush: ManuallyDrop::new(None),
+                    layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+                });
+            if let Some(params) = &mask {
+                self.ctx.PushLayer(params, None);
+            }
+            if let Some(bitmap) = source {
+                self.ctx.DrawBitmap(bitmap, Some(&d2d_rect(image)), 1.0, D2D1_INTERPOLATION_MODE_LINEAR, None, None);
+            }
+            if let Some((bitmap, rect)) = camera {
+                self.ctx.PushAxisAlignedClip(&d2d_rect(image), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                self.ctx.DrawBitmap(bitmap, Some(&d2d_rect(rect)), 1.0, D2D1_INTERPOLATION_MODE_LINEAR, None, None);
+                self.ctx.PopAxisAlignedClip();
+            }
+            if let Some(params) = mask {
+                self.ctx.PopLayer();
+                drop(ManuallyDrop::into_inner(params.geometricMask));
+            }
+        }
+    }
+
     unsafe fn draw_audio_card(
         &self,
         card: &CardLayout,
@@ -860,11 +837,7 @@ impl Renderer {
             SourceKind::AudioOnly { mode } => mode,
             _ => AudioOnlyMode::Microphone,
         };
-        let (title, subtitle) = match mode {
-            AudioOnlyMode::Microphone => ("Microphone", "Record your voice only\nNo screen or desktop audio"),
-            AudioOnlyMode::MicrophoneAndSystem => ("Microphone + System", "Record your voice together\nwith everything playing on PC"),
-            AudioOnlyMode::System => ("System Audio", "Record desktop & app audio\nwithout your microphone"),
-        };
+        let title = mode.name();
         let bg = if selected {
             BG_SELECTED
         } else if hovered {
@@ -888,7 +861,7 @@ impl Renderer {
             }
 
             let cx = card.rect.left + card.rect.width() * 0.5;
-            let icon_cy = card.rect.top + 64.0;
+            let icon_cy = card.rect.top + 76.0;
             self.set_color(if selected { BG_CHROME } else { BG_PILL });
             self.ctx.FillEllipse(
                 &D2D1_ELLIPSE { point: pt(cx, icon_cy), radiusX: 30.0, radiusY: 30.0 },
@@ -904,10 +877,8 @@ impl Renderer {
                 AudioOnlyMode::System => self.draw_speaker_icon(cx, icon_cy, icon_color),
             }
 
-            let title_r = RectF::new(card.rect.left + 14.0, card.rect.top + 108.0, card.rect.right - 14.0, card.rect.top + 134.0);
-            let sub_r = RectF::new(card.rect.left + 16.0, card.rect.top + 138.0, card.rect.right - 16.0, card.rect.bottom - 14.0);
+            let title_r = RectF::new(card.rect.left + 14.0, card.rect.top + 122.0, card.rect.right - 14.0, card.rect.top + 152.0);
             self.draw_text(title, &self.fonts.audio_title, title_r, TEXT_PRIMARY);
-            self.draw_text(subtitle, &self.fonts.audio_sub, sub_r, TEXT_SECONDARY);
 
             self.stroke_round(card.rect, 12.0, if selected { 2.5 } else { 1.0 }, border);
             if focused {
@@ -1024,142 +995,68 @@ impl Renderer {
         }
     }
 
+    unsafe fn draw_option_icon(&self, control: OptionControl, rect: RectF, color: D2D1_COLOR_F) {
+        let x = rect.left + rect.width() * 0.5;
+        let y = rect.top + rect.height() * 0.5;
+        unsafe {
+            self.set_color(color);
+            let line = |x1, y1, x2, y2| {
+                self.ctx.DrawLine(pt(x + x1, y + y1), pt(x + x2, y + y2), &self.brush, 1.5, None);
+            };
+            match control {
+                OptionControl::Microphone => self.draw_mic_icon(x, y, color),
+                OptionControl::ApplicationAudio | OptionControl::SystemAudio => {
+                    let display = RectF::xywh(x - 10.0, y - 9.0, 20.0, 15.0);
+                    self.stroke_round(display, 2.0, 1.5, color);
+                    if control == OptionControl::ApplicationAudio {
+                        line(-9.0, -5.0, 9.0, -5.0);
+                    } else {
+                        line(0.0, 6.0, 0.0, 10.0);
+                        line(-5.0, 10.0, 5.0, 10.0);
+                    }
+                    line(-4.0, 0.0, -1.0, 0.0);
+                    line(-1.0, 0.0, 2.0, -2.0);
+                    line(2.0, -2.0, 2.0, 4.0);
+                    line(2.0, 4.0, -1.0, 2.0);
+                    line(-1.0, 2.0, -4.0, 2.0);
+                    line(-4.0, 2.0, -4.0, 0.0);
+                    line(5.0, -1.0, 5.0, 3.0);
+                }
+                OptionControl::Camera => {
+                    self.stroke_round(RectF::xywh(x - 10.0, y - 7.0, 14.0, 14.0), 2.5, 1.5, color);
+                    line(4.0, -2.0, 10.0, -6.0);
+                    line(10.0, -6.0, 10.0, 6.0);
+                    line(10.0, 6.0, 4.0, 2.0);
+                }
+                OptionControl::SaveTranscript => {
+                    self.stroke_round(RectF::xywh(x - 8.0, y - 10.0, 16.0, 20.0), 2.0, 1.5, color);
+                    for dy in [-4.0, 0.0, 4.0] {
+                        line(-4.0, dy, 4.0, dy);
+                    }
+                }
+            }
+        }
+    }
+
     unsafe fn draw_footer(&self, sources: &[Source], state: &SetupUiState, layout: &SetupLayout) {
         unsafe {
-            self.fill_rect(layout.options_band, BG_CHROME);
-            self.fill_rect(
-                RectF::xywh(0.0, layout.options_band.top, layout.width, 1.0),
-                BORDER,
-            );
-
-            // Row 1: Quality segmented control (Screens / Applications) OR audio-only info strip.
-            if let (Some(q_label), Some(q_group), Some(pills)) =
-                (layout.quality_label_rect, layout.quality_group_rect, layout.quality_pills)
-            {
-                self.draw_text("Quality", &self.fonts.label_right, q_label, TEXT_SECONDARY);
-                self.fill_round(q_group, 8.0, BG_WELL);
-                self.stroke_round(q_group, 8.0, 1.0, BORDER);
-                for (quality, rect) in pills {
-                    let active = state.quality == quality;
-                    let hovered = state.hover == Some(HitTarget::Quality(quality));
-                    let focused = state.focus == FocusTarget::Quality(quality);
-                    if active {
-                        self.fill_round(rect, 6.0, BG_SELECTED);
-                        self.stroke_round(rect, 6.0, 1.0, ACCENT);
-                    } else if hovered {
-                        self.fill_round(rect, 6.0, BG_PILL);
-                    }
-                    let label = match quality {
-                        VideoQuality::Original => "Original",
-                        VideoQuality::P1080 => "1080p",
-                        VideoQuality::P720 => "720p",
-                    };
-                    self.draw_text(
-                        label,
-                        &self.fonts.button,
-                        rect,
-                        if active { TEXT_PRIMARY } else { TEXT_SECONDARY },
-                    );
-                    if focused {
-                        self.stroke_round(rect, 6.0, 1.5, FOCUS_RING);
-                    }
-                }
-            } else {
-                // Audio-only mode informative pill strip in Row 1.
-                let info_rect = RectF::xywh(24.0, layout.options_band.top + 12.0, 310.0, 32.0);
-                self.fill_round(info_rect, 8.0, BG_GREEN_SOFT);
-                let tracks_text = match state.selected_source(sources).map(|(_, s)| &s.kind) {
-                    Some(SourceKind::AudioOnly { mode: AudioOnlyMode::Microphone }) => {
-                        "Audio only  ·  Recording: Microphone"
-                    }
-                    Some(SourceKind::AudioOnly { mode: AudioOnlyMode::MicrophoneAndSystem }) => {
-                        "Audio only  ·  Recording: Microphone + System"
-                    }
-                    Some(SourceKind::AudioOnly { mode: AudioOnlyMode::System }) => {
-                        "Audio only  ·  Recording: System audio"
-                    }
-                    _ => "Audio-only mode  ·  No video track",
-                };
-                self.draw_text(
-                    tracks_text,
-                    &self.fonts.chip,
-                    RectF::new(info_rect.left + 12.0, info_rect.top, info_rect.right - 10.0, info_rect.bottom),
-                    GREEN_TEXT,
-                );
-            }
-
-            // Option toggle chips (Row 1 video switches + Row 2 Whisper switches).
-            for chip in &layout.option_chips {
-                let hovered = state.hover == Some(HitTarget::Option(chip.control));
-                let focused = state.focus == FocusTarget::Option(chip.control);
-                let bg = if hovered {
-                    BG_HOVER
-                } else if chip.checked {
-                    BG_SELECTED
-                } else {
-                    BG_PILL
-                };
-                let border = if chip.checked { ACCENT } else { BORDER };
-                self.fill_round(chip.rect, 8.0, bg);
-                self.stroke_round(chip.rect, 8.0, 1.0, border);
-
-                // Check indicator circle on left of chip.
-                let dot_cx = chip.rect.left + 15.0;
-                let dot_cy = chip.rect.top + chip.rect.height() * 0.5;
-                if chip.checked {
-                    self.set_color(ACCENT);
-                    self.ctx.FillEllipse(
-                        &D2D1_ELLIPSE { point: pt(dot_cx, dot_cy), radiusX: 7.5, radiusY: 7.5 },
-                        &self.brush,
-                    );
-                    self.draw_checkmark(dot_cx, dot_cy, 3.2, BG_WELL, 1.6);
-                } else {
-                    self.set_color(TEXT_SECONDARY);
-                    self.ctx.DrawEllipse(
-                        &D2D1_ELLIPSE { point: pt(dot_cx, dot_cy), radiusX: 7.0, radiusY: 7.0 },
-                        &self.brush,
-                        1.4,
-                        None,
-                    );
-                }
-
-                let text_r = RectF::new(chip.rect.left + 29.0, chip.rect.top, chip.rect.right - 8.0, chip.rect.bottom);
-                self.draw_text(
-                    chip.control.label(),
-                    &self.fonts.chip,
-                    text_r,
-                    if chip.checked { TEXT_PRIMARY } else { TEXT_SECONDARY },
-                );
-
-                if focused {
-                    self.draw_focus_ring(chip.rect, 1.5, 9.5);
+            self.fill_rect(layout.footer_rect, BG_CHROME);
+            self.fill_rect(RectF::xywh(0.0, layout.footer_rect.top, layout.width, 1.0), BORDER);
+            for button in &layout.option_buttons {
+                let target = HitTarget::Option(button.control);
+                let hovered = state.hover == Some(target);
+                let pressed = hovered && state.pressed == Some(target);
+                let bg = if pressed { BG_WELL } else if button.checked { BG_SELECTED }
+                    else if hovered { BG_HOVER } else { BG_PILL };
+                let border = if button.checked || hovered { BORDER_CARD_HOVER } else { BORDER };
+                let color = if button.checked { ACCENT } else { TEXT_SECONDARY };
+                self.fill_round(button.rect, 8.0, bg);
+                self.stroke_round(button.rect, 8.0, 1.0, border);
+                self.draw_option_icon(button.control, button.rect, color);
+                if state.focus == FocusTarget::Option(button.control) {
+                    self.draw_focus_ring(button.rect, 1.5, 9.5);
                 }
             }
-
-            self.fill_rect(layout.action_band, BG_WELL);
-            self.fill_rect(
-                RectF::xywh(0.0, layout.action_band.top, layout.width, 1.0),
-                BORDER,
-            );
-
-            let summary = match state.selected_source(sources) {
-                Some((_, source)) => {
-                    let (title, sub) = card_labels(source);
-                    if sub.is_empty() {
-                        format!("Selected: {title}")
-                    } else {
-                        format!("Selected: {title}  ·  {sub}")
-                    }
-                }
-                None => "Select a screen, application, or audio source to start".into(),
-            };
-            let summary_rect = RectF::new(
-                24.0,
-                layout.action_band.top + 8.0,
-                layout.cancel_rect.left - 18.0,
-                layout.action_band.bottom - 8.0,
-            );
-            self.draw_text(&summary, &self.fonts.chip, summary_rect, TEXT_SECONDARY);
 
             let cancel_hover = state.hover == Some(HitTarget::Cancel);
             self.fill_round(
@@ -1274,13 +1171,10 @@ impl TextFormats {
             tab: make(DWRITE_FONT_WEIGHT_SEMI_BOLD, 13.5, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
             card_title: make(DWRITE_FONT_WEIGHT_SEMI_BOLD, 13.0, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
             card_sub: make(DWRITE_FONT_WEIGHT_REGULAR, 11.5, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
-            chip: make(DWRITE_FONT_WEIGHT_MEDIUM, 12.5, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
             badge: make(DWRITE_FONT_WEIGHT_BOLD, 10.5, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
             button: make(DWRITE_FONT_WEIGHT_SEMI_BOLD, 12.5, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
-            label_right: make(DWRITE_FONT_WEIGHT_MEDIUM, 12.0, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
             center_muted: make(DWRITE_FONT_WEIGHT_MEDIUM, 14.0, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true)?,
             audio_title: make(DWRITE_FONT_WEIGHT_SEMI_BOLD, 15.0, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
-            audio_sub: make(DWRITE_FONT_WEIGHT_REGULAR, 12.0, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, true)?,
         })
     }
 }

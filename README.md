@@ -134,7 +134,7 @@ When you choose a different `-Model`, the installer removes the other managed mo
 
 ## Pi Extension (Record & Stage Into Chat Without Auto-Sending)
 
-[extensions/pi-video-prompting/index.ts](extensions/pi-video-prompting/index.ts) is a zero-dependency Pi / Gentle Shell extension. Use `/rec` or `Alt+R` to open capture setup in the Windows app. Choose a target and confirm **Start** locally; nothing records until then. Direct arguments are still available. When you stop, the extension stages the recording context, transcript, screenshots, and `events.json` **without sending** — review the input before pressing `Enter`.
+[extensions/pi-video-prompting/index.ts](extensions/pi-video-prompting/index.ts) is a zero-dependency Pi / Gentle Shell extension. Use `/rec` or `Alt+R` to open capture setup in the Windows app. Choose a target, adjust the icon toggles (hover or focus them to see their state), and confirm **Start Recording** locally; nothing records until then. Capture setup adds no resolution cap; the `[video]` settings still apply. The transcript is produced after Stop if **Save transcript** is on. Direct arguments are still available. When you stop, the extension stages the recording context, transcript, screenshots, and `events.json` **without sending**. In fullscreen Pi, click **View** to preview or **✕** to detach. In either mode, use `/rec show` or **Alt+W** to preview, and `/rec clear` or **Alt+X** to detach. Press `Enter` to send the draft with the staged attachment.
 
 `scripts\install.ps1` adds the installed copy for you. If the app is not running, the extension launches it from `VIDEO_PROMPTING_APP`, a clone's `target\release` (or `target\debug`), the `bin` folder next to the installed extension (any `-InstallDir`), or `%LOCALAPPDATA%\video-prompting\bin`. To add it by hand, edit `%USERPROFILE%\.gentle-shell\agent\settings.json` (or launch `pi -e C:\Users\joseg\GitHub\video-prompting\extensions\pi-video-prompting\index.ts`):
 
@@ -146,4 +146,4 @@ When you choose a different `-Model`, the installer removes the other managed mo
 }
 ```
 
-See [extensions/pi-video-prompting/README.md](extensions/pi-video-prompting/README.md) for all subcommands (`/rec video|audio|audio+sys|system|attach [id]|ready|clear`).
+See [extensions/pi-video-prompting/README.md](extensions/pi-video-prompting/README.md) for all subcommands (`/rec video|audio|audio+sys|system|attach [id]|show|ready|clear|prune`).

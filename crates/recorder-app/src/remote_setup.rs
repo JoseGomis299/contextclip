@@ -11,7 +11,6 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::VideoSettings;
 use crate::control::{Decision, RecordingMode};
 use crate::session::{Phase, Refusal, StartPlan};
 use crate::sources::{AudioOnlyMode, AudioSettings, Source, SourceKind};
@@ -19,35 +18,11 @@ use crate::sources::{AudioOnlyMode, AudioSettings, Source, SourceKind};
 /// Schema version of `setup.json`.
 pub const SETUP_VERSION: u32 = 1;
 
-/// One-shot resolution choice in Capture setup.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum VideoQuality {
-    Original,
-    P1080,
-    P720,
-}
-
 /// A display or window recording's options from the capture setup.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SetupOptions {
     pub audio: AudioSettings,
     pub camera: bool,
-    pub quality: VideoQuality,
-}
-
-impl SetupOptions {
-    /// Apply only an additional resolution ceiling; the encoder already preserves
-    /// aspect ratio and never upscales.
-    pub fn video_settings(self, mut configured: VideoSettings) -> VideoSettings {
-        let (width, height) = match self.quality {
-            VideoQuality::Original => return configured,
-            VideoQuality::P1080 => (1920, 1080),
-            VideoQuality::P720 => (1280, 720),
-        };
-        configured.max_width = Some(configured.max_width.map_or(width, |limit| limit.min(width)));
-        configured.max_height = Some(configured.max_height.map_or(height, |limit| limit.min(height)));
-        configured
-    }
 }
 
 /// What the user confirmed with Start: a row of the offered sources.
@@ -56,19 +31,17 @@ pub struct SetupAnswer {
     pub index: usize,
     /// `None` for an audio-only choice.
     pub video: Option<SetupOptions>,
-    pub live_transcription: bool,
     /// Run the final Whisper pass and save `transcript.json` (every choice).
     pub save_transcript: bool,
 }
 
-/// The capture setup's checkboxes when it opens.
+/// The capture setup's toggle states when it opens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SetupChecks {
     pub microphone: bool,
     pub application: bool,
     pub system: bool,
     pub camera: bool,
-    pub live_transcription: bool,
     pub save_transcript: bool,
 }
 
@@ -80,7 +53,6 @@ impl Default for SetupChecks {
             application: true,
             system: true,
             camera: false,
-            live_transcription: true,
             save_transcript: true,
         }
     }
@@ -144,7 +116,6 @@ pub struct SavedSetup {
     pub application: bool,
     pub system: bool,
     pub camera: bool,
-    pub live_transcription: bool,
     /// Absent in files saved before this option existed; those keep saving.
     #[serde(default = "saves_transcript")]
     pub save_transcript: bool,
@@ -182,7 +153,6 @@ impl SavedSetup {
             application,
             system,
             camera,
-            live_transcription: answer.live_transcription,
             save_transcript: answer.save_transcript,
         }
     }
@@ -193,7 +163,6 @@ impl SavedSetup {
             application: self.application,
             system: self.system,
             camera: self.camera,
-            live_transcription: self.live_transcription,
             save_transcript: self.save_transcript,
         }
     }
@@ -277,28 +246,21 @@ pub struct ConfirmedStart {
     /// `None` records the currently selected source.
     pub source: Option<Source>,
     pub setup: Option<SetupOptions>,
-    pub live_transcription: bool,
     pub save_transcript: bool,
 }
 
 impl ConfirmedStart {
     /// A start accepted in the plain confirmation dialog (no capture setup).
     pub fn from_confirmation(source: Option<Source>) -> Self {
-        Self { source, setup: None, live_transcription: false, save_transcript: true }
+        Self { source, setup: None, save_transcript: true }
     }
 
     /// Converts this confirmed setup into a one-shot [`StartPlan`].
-    pub fn into_start_plan(self, configured_video: VideoSettings) -> StartPlan {
-        let video = self
-            .setup
-            .map(|setup| setup.video_settings(configured_video))
-            .filter(|&settings| settings != configured_video);
+    pub fn into_start_plan(self) -> StartPlan {
         StartPlan {
             source: self.source,
             audio: self.setup.map(|setup| setup.audio),
-            video,
             camera: self.setup.map(|setup| setup.camera),
-            live_transcription: self.live_transcription,
             save_transcript: self.save_transcript,
         }
     }
@@ -367,7 +329,6 @@ pub fn run_setup(
     Ok(ConfirmedStart {
         source: Some(source),
         setup,
-        live_transcription: answer.live_transcription,
         save_transcript: answer.save_transcript,
     })
 }

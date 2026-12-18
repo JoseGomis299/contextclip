@@ -7,11 +7,11 @@ use std::time::Duration;
 use recorder_app::control::Decision;
 use recorder_app::session::{
     Frame, Media, MediaSession, Outcome, Phase, RecordingSession, Refusal, Request, StartPlan, StartRequest,
-    Started, StartedPackage, TranscriptOutcome, Transcriber,
+    Started, TranscriptOutcome, Transcriber,
 };
 use recorder_app::sources::{AudioOnlyMode, ScreenRect, Source, SourceKind};
 use recorder_interaction::{ComposedFrame, PixelRect, RegionCapture, RgbaLayer, Size};
-use recorder_library::{AudioSource, Finalization, Library};
+use recorder_library::{AudioSource, Finalization, Library, RecordingPackage};
 
 #[derive(Default, Clone)]
 struct SpyState {
@@ -36,7 +36,7 @@ impl Media for FakeMedia {
     fn start(
         &mut self,
         _request: StartRequest<'_>,
-        create: &mut dyn FnMut(&[AudioSource]) -> Result<StartedPackage, String>,
+        create: &mut dyn FnMut(&[AudioSource]) -> Result<RecordingPackage, String>,
     ) -> Result<Started<Self::Session>, String> {
         self.spy.calls.borrow_mut().push("start".into());
         if self.spy.fail_start.replace(false) {

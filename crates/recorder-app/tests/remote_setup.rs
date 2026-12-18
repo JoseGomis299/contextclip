@@ -12,18 +12,16 @@ use recorder_app::config::VideoSettings;
 use recorder_app::control::{Decision, RecordingMode};
 use recorder_app::remote_setup::{
     ConfirmedStart, SavedAudioMode, SavedSetup, SavedTarget, SetupAnswer, SetupChecks, SetupOptions, SetupStore,
-    VideoQuality, initial_setup, mode_source, run_setup, same_target, time_left,
+    initial_setup, mode_source, run_setup, same_target, time_left,
 };
 use recorder_app::session::{
-    Frame, Media, MediaSession, Phase, RecordingSession, Request, StartRequest, Started, StartedPackage,
+    Frame, Media, MediaSession, Phase, RecordingSession, Request, StartRequest, Started,
     TranscriptOutcome, Transcriber,
 };
 use recorder_app::sources::{AudioOnlyMode, AudioSettings, ScreenRect, Source, SourceKind, audio_plan};
-use recorder_app::transcription::LivePreview;
 use recorder_audio::CaptureSource;
 use recorder_interaction::{RgbaLayer, Size};
-use recorder_library::{AudioSource, Finalization, Library, Transcript, TranscriptSegment};
-use recorder_transcribe::{LiveUpdate, WhisperEngine};
+use recorder_library::{AudioSource, Finalization, Library, RecordingPackage, Transcript, TranscriptSegment};
 
 fn monitor(handle: isize, name: &str, primary: bool, width: u32) -> Source {
     Source {
@@ -68,7 +66,7 @@ impl Media for FakeMedia {
     fn start(
         &mut self,
         request: StartRequest<'_>,
-        create: &mut dyn FnMut(&[AudioSource]) -> Result<StartedPackage, String>,
+        create: &mut dyn FnMut(&[AudioSource]) -> Result<RecordingPackage, String>,
     ) -> Result<Started<Self::Session>, String> {
         self.spy.audio_at_start.borrow_mut().push(request.audio.clone());
         self.spy.video_at_start.borrow_mut().push(request.video);
@@ -76,7 +74,7 @@ impl Media for FakeMedia {
             return Err("capture failed".into());
         }
         let started = create(&[AudioSource::Microphone])?;
-        let _ = std::fs::write(started.package.narration(), b"wav");
+        let _ = std::fs::write(started.narration(), b"wav");
         Ok(Started { session: FakeMediaSession, notices: Vec::new() })
     }
 
@@ -103,17 +101,8 @@ impl MediaSession for FakeMediaSession {
     }
 }
 
-struct FakeLive;
-impl LivePreview for FakeLive {
-    fn try_push(&self, _samples: &[f32], _sample_rate: u32, _channels: u16, _start: Duration) -> bool { true }
-    fn mark_discontinuity(&self) {}
-    fn cancel(&self) {}
-    fn try_update(&self) -> Option<LiveUpdate> { None }
-}
-
 #[derive(Default)]
 struct SpyTranscriber {
-    live_started: Mutex<usize>,
     final_started: Mutex<usize>,
 }
 
@@ -126,10 +115,6 @@ impl Transcriber for SpyTranscriber {
         })
     }
 
-    fn start_live(&self, _source: AudioSource, _engine: Option<Arc<WhisperEngine>>) -> Result<Box<dyn LivePreview>, String> {
-        *self.live_started.lock().unwrap() += 1;
-        Ok(Box::new(FakeLive))
-    }
 }
 
 struct SessionRig {
@@ -159,40 +144,12 @@ fn rig(selected: Option<Source>, audio: AudioSettings) -> SessionRig {
 }
 
 #[test]
-fn setup_video_presets_only_tighten_resolution_and_keep_bitrate() {
-    let configured = VideoSettings { max_width: Some(2560), max_height: Some(1440), bitrate_kbps: Some(12_000) };
-    let options = |quality| SetupOptions { audio: AudioSettings::default(), camera: false, quality };
-    assert_eq!(options(VideoQuality::Original).video_settings(configured), configured);
-    for (quality, width, height) in [(VideoQuality::P1080, 1920, 1080), (VideoQuality::P720, 1280, 720)] {
-        let expected = VideoSettings { max_width: Some(width), max_height: Some(height), ..configured };
-        let capped = options(quality).video_settings(configured);
-        assert_eq!(capped, expected);
-        let narrower = VideoSettings { max_width: Some(800), ..VideoSettings::default() };
-        assert_eq!(
-            options(quality).video_settings(narrower),
-            VideoSettings { max_height: Some(height), ..narrower },
-        );
-        #[cfg(windows)]
-        {
-            use recorder_capture::{FrameSize, fit_even_size};
-            let small = FrameSize::new(640, 480);
-            assert_eq!(fit_even_size(small, capped.max_width, capped.max_height).unwrap(), small);
-            assert_eq!(
-                fit_even_size(FrameSize::new(3840, 2160), capped.max_width, capped.max_height).unwrap(),
-                FrameSize::new(width, height),
-            );
-        }
-    }
-}
-
-#[test]
 fn first_run_defaults_check_everything_but_the_camera() {
     let first_run = SetupChecks {
         microphone: true,
         application: true,
         system: true,
         camera: false,
-        live_transcription: true,
         save_transcript: true,
     };
     assert_eq!(SetupChecks::default(), first_run);
@@ -214,6 +171,7 @@ fn setup_json_without_save_transcript_loads_as_saving_and_new_files_keep_the_fla
   "application": false,
   "system": true,
   "camera": false,
+  "quality": "720p",
   "live_transcription": false
 }"#).unwrap();
     let older = store.load().expect("an older setup.json still loads");
@@ -226,7 +184,6 @@ fn setup_json_without_save_transcript_loads_as_saving_and_new_files_keep_the_fla
             application: false,
             system: true,
             camera: false,
-            live_transcription: false,
             save_transcript: true,
         }
     );
@@ -237,6 +194,8 @@ fn setup_json_without_save_transcript_loads_as_saving_and_new_files_keep_the_fla
     let json: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     assert_eq!(json["version"], 1, "no schema version bump");
     assert_eq!(json["save_transcript"], false);
+    assert!(json.get("quality").is_none());
+    assert!(json.get("live_transcription").is_none());
     assert_eq!(store.load(), Some(off.clone()));
     assert!(!off.checks().save_transcript);
 }
@@ -259,7 +218,7 @@ fn run_setup_carries_save_transcript_for_audio_only_and_remembers_it() {
         deadline,
         |initial, checks| {
             seen = Some((initial, checks));
-            Ok(SetupAnswer { index: 2, video: None, live_transcription: true, save_transcript: false })
+            Ok(SetupAnswer { index: 2, video: None, save_transcript: false })
         },
         || panic!("audio-only choice should not re-enumerate desktop targets"),
         || now,
@@ -272,7 +231,6 @@ fn run_setup_carries_save_transcript_for_audio_only_and_remembers_it() {
         ConfirmedStart {
             source: Some(Source::audio_only(AudioOnlyMode::MicrophoneAndSystem)),
             setup: None,
-            live_transcription: true,
             save_transcript: false,
         }
     );
@@ -288,8 +246,7 @@ fn run_setup_carries_save_transcript_for_audio_only_and_remembers_it() {
             reopened = Some((initial, checks));
             Ok(SetupAnswer {
                 index: 0,
-                video: Some(SetupOptions { audio: AudioSettings::default(), camera: false, quality: VideoQuality::Original }),
-                live_transcription: false,
+                video: Some(SetupOptions { audio: AudioSettings::default(), camera: false }),
                 save_transcript: true,
             })
         },
@@ -300,7 +257,7 @@ fn run_setup_carries_save_transcript_for_audio_only_and_remembers_it() {
     .unwrap();
     let (initial, checks) = reopened.unwrap();
     assert_eq!(initial, Some(2));
-    assert!(!checks.save_transcript && checks.live_transcription, "{checks:?}");
+    assert!(!checks.save_transcript, "{checks:?}");
     assert!(second.save_transcript);
     assert!(SetupStore::at(&path).load().unwrap().save_transcript);
     assert!(logs.is_empty(), "{logs:?}");
@@ -317,14 +274,12 @@ fn start_plan_passes_save_transcript_once_and_plain_confirmation_keeps_saving() 
     let plan = ConfirmedStart {
         source: Some(audio_only.clone()),
         setup: None,
-        live_transcription: true,
         save_transcript: false,
     }
-    .into_start_plan(VideoSettings::default());
+    .into_start_plan();
     let decision = r.session.start_remote(plan, &mut |w| warnings.push(w));
     assert_eq!(decision, Decision::Approved);
     assert!(warnings.is_empty(), "{warnings:?}");
-    assert_eq!(*r.transcriber.live_started.lock().unwrap(), 1, "live captions stay a separate option");
     r.session.handle(Request::ToggleRecording).unwrap();
     r.session.wait_for_transcriptions();
     let first_id = r.library.latest().unwrap().unwrap().id;
@@ -333,9 +288,9 @@ fn start_plan_passes_save_transcript_once_and_plain_confirmation_keeps_saving() 
 
     // A plain confirmation (no capture setup) keeps saving transcripts.
     let plain = ConfirmedStart::from_confirmation(None);
-    assert!(plain.save_transcript && !plain.live_transcription && plain.setup.is_none());
+    assert!(plain.save_transcript && plain.setup.is_none());
     assert_eq!(
-        r.session.start_remote(plain.into_start_plan(VideoSettings::default()), &mut |w| warnings.push(w)),
+        r.session.start_remote(plain.into_start_plan(), &mut |w| warnings.push(w)),
         Decision::Approved,
     );
     r.session.handle(Request::ToggleRecording).unwrap();
@@ -350,10 +305,9 @@ fn start_plan_passes_save_transcript_once_and_plain_confirmation_keeps_saving() 
     let refused_plan = ConfirmedStart {
         source: Some(audio_only),
         setup: None,
-        live_transcription: false,
         save_transcript: false,
     }
-    .into_start_plan(VideoSettings::default());
+    .into_start_plan();
     let refused = r.session.start_remote(refused_plan, &mut |w| warnings.push(w));
     assert!(matches!(refused, Decision::Failed(_)), "{refused:?}");
 
@@ -400,7 +354,7 @@ fn setup_store_from_appdata_uses_video_prompting_setup_json_and_handles_empty() 
         assert_eq!(store.load(), None);
         let saved = SavedSetup::confirmed(
             &Source::audio_only(AudioOnlyMode::Microphone),
-            &SetupAnswer { index: 0, video: None, live_transcription: true, save_transcript: true },
+            &SetupAnswer { index: 0, video: None, save_transcript: true },
         );
         assert!(store.save(&saved).is_ok());
     }
@@ -420,9 +374,7 @@ fn setup_store_saves_and_reloads_atomically_for_all_target_kinds() {
             video: Some(SetupOptions {
                 audio: AudioSettings { microphone: true, application: false, system: true },
                 camera: true,
-                quality: VideoQuality::Original,
             }),
-            live_transcription: false,
             save_transcript: true,
         },
     );
@@ -439,9 +391,7 @@ fn setup_store_saves_and_reloads_atomically_for_all_target_kinds() {
             video: Some(SetupOptions {
                 audio: AudioSettings { microphone: true, application: true, system: false },
                 camera: false,
-                quality: VideoQuality::Original,
             }),
-            live_transcription: true,
             save_transcript: true,
         },
     );
@@ -452,7 +402,7 @@ fn setup_store_saves_and_reloads_atomically_for_all_target_kinds() {
     let audio = Source::audio_only(AudioOnlyMode::MicrophoneAndSystem);
     let audio_saved = SavedSetup::confirmed(
         &audio,
-        &SetupAnswer { index: 2, video: None, live_transcription: false, save_transcript: true },
+        &SetupAnswer { index: 2, video: None, save_transcript: true },
     );
     assert_eq!(audio_saved.target, SavedTarget::AudioOnly { mode: SavedAudioMode::MicrophoneAndSystem });
     assert_eq!(
@@ -462,7 +412,6 @@ fn setup_store_saves_and_reloads_atomically_for_all_target_kinds() {
             application: false,
             system: false,
             camera: false,
-            live_transcription: false,
             save_transcript: true,
         }
     );
@@ -494,7 +443,6 @@ fn setup_store_falls_back_cleanly_on_missing_corrupt_or_unsupported_version() {
         application: false,
         system: false,
         camera: false,
-        live_transcription: false,
         save_transcript: true,
     };
     std::fs::write(&path, serde_json::to_vec(&future).unwrap()).unwrap();
@@ -525,9 +473,7 @@ fn initial_setup_remembers_target_with_monitor_name_fallback_and_handles_missing
             video: Some(SetupOptions {
                 audio: AudioSettings { microphone: true, application: false, system: true },
                 camera: false,
-                quality: VideoQuality::Original,
             }),
-            live_transcription: false,
             save_transcript: true,
         },
     );
@@ -548,9 +494,7 @@ fn initial_setup_remembers_target_with_monitor_name_fallback_and_handles_missing
             video: Some(SetupOptions {
                 audio: AudioSettings { microphone: true, application: true, system: false },
                 camera: true,
-                quality: VideoQuality::Original,
             }),
-            live_transcription: true,
             save_transcript: true,
         },
     );
@@ -561,7 +505,7 @@ fn initial_setup_remembers_target_with_monitor_name_fallback_and_handles_missing
     // Saved audio-only target matches by mode.
     let saved_audio = SavedSetup::confirmed(
         &Source::audio_only(AudioOnlyMode::System),
-        &SetupAnswer { index: 5, video: None, live_transcription: false, save_transcript: true },
+        &SetupAnswer { index: 5, video: None, save_transcript: true },
     );
     assert_eq!(initial_setup(&sources, Some(&m1), Some(&saved_audio)), (Some(5), saved_audio.checks()));
 }
@@ -609,7 +553,6 @@ fn run_setup_confirms_saves_choice_revalidates_bounds_and_remembers_across_resta
     let chosen_video = SetupOptions {
         audio: AudioSettings { microphone: true, application: false, system: true },
         camera: true,
-        quality: VideoQuality::P1080,
     };
 
     let confirmed = run_setup(
@@ -620,7 +563,7 @@ fn run_setup_confirms_saves_choice_revalidates_bounds_and_remembers_across_resta
         |initial, checks| {
             assert_eq!(initial, Some(0));
             assert_eq!(checks, SetupChecks::default());
-            Ok(SetupAnswer { index: 1, video: Some(chosen_video), live_transcription: false, save_transcript: true })
+            Ok(SetupAnswer { index: 1, video: Some(chosen_video), save_transcript: true })
         },
         || vec![m1.clone(), m2_fresh.clone()],
         || now,
@@ -631,7 +574,7 @@ fn run_setup_confirms_saves_choice_revalidates_bounds_and_remembers_across_resta
     assert!(logs.is_empty());
     assert_eq!(
         confirmed,
-        ConfirmedStart { source: Some(m2_fresh.clone()), setup: Some(chosen_video), live_transcription: false, save_transcript: true }
+        ConfirmedStart { source: Some(m2_fresh.clone()), setup: Some(chosen_video), save_transcript: true }
     );
 
     // Simulate a fresh app launch reading setup.json from disk.
@@ -644,7 +587,7 @@ fn run_setup_confirms_saves_choice_revalidates_bounds_and_remembers_across_resta
         deadline,
         |initial, checks| {
             seen = Some((initial, checks));
-            Ok(SetupAnswer { index: 2, video: None, live_transcription: true, save_transcript: true })
+            Ok(SetupAnswer { index: 2, video: None, save_transcript: true })
         },
         || panic!("audio-only choice should not re-enumerate desktop targets"),
         || now,
@@ -661,7 +604,6 @@ fn run_setup_confirms_saves_choice_revalidates_bounds_and_remembers_across_resta
                 application: false,
                 system: true,
                 camera: true,
-                live_transcription: false,
                 save_transcript: true,
             }
         ))
@@ -671,7 +613,6 @@ fn run_setup_confirms_saves_choice_revalidates_bounds_and_remembers_across_resta
         ConfirmedStart {
             source: Some(Source::audio_only(AudioOnlyMode::Microphone)),
             setup: None,
-            live_transcription: true,
             save_transcript: true,
         }
     );
@@ -689,9 +630,7 @@ fn run_setup_cancel_does_not_overwrite_saved_choice() {
             video: Some(SetupOptions {
                 audio: AudioSettings { microphone: true, application: false, system: false },
                 camera: false,
-                quality: VideoQuality::Original,
             }),
-            live_transcription: false,
             save_transcript: true,
         },
     );
@@ -749,8 +688,7 @@ fn run_setup_timeout_before_or_after_dialog_does_not_save() {
             clock.set(deadline);
             Ok(SetupAnswer {
                 index: 0,
-                video: Some(SetupOptions { audio: AudioSettings::default(), camera: false, quality: VideoQuality::Original }),
-                live_transcription: true,
+                video: Some(SetupOptions { audio: AudioSettings::default(), camera: false }),
                 save_transcript: true,
             })
         },
@@ -770,7 +708,7 @@ fn run_setup_rejects_window_closed_or_handle_reused_during_dialog_without_saving
     let w1 = window(42, "Target Window", 1000);
     let previous = SavedSetup::confirmed(
         &m1,
-        &SetupAnswer { index: 0, video: None, live_transcription: true, save_transcript: true },
+        &SetupAnswer { index: 0, video: None, save_transcript: true },
     );
     store.save(&previous).unwrap();
 
@@ -788,8 +726,7 @@ fn run_setup_rejects_window_closed_or_handle_reused_during_dialog_without_saving
         |_, _| {
             Ok(SetupAnswer {
                 index: 1,
-                video: Some(SetupOptions { audio: AudioSettings::default(), camera: false, quality: VideoQuality::Original }),
-                live_transcription: true,
+                video: Some(SetupOptions { audio: AudioSettings::default(), camera: false }),
                 save_transcript: true,
             })
         },
@@ -809,8 +746,7 @@ fn run_setup_rejects_window_closed_or_handle_reused_during_dialog_without_saving
         |_, _| {
             Ok(SetupAnswer {
                 index: 1,
-                video: Some(SetupOptions { audio: AudioSettings::default(), camera: false, quality: VideoQuality::Original }),
-                live_transcription: true,
+                video: Some(SetupOptions { audio: AudioSettings::default(), camera: false }),
                 save_transcript: true,
             })
         },
@@ -838,7 +774,7 @@ fn run_setup_logs_save_failure_and_still_returns_confirmed_start() {
         &sources,
         Some(&m1),
         now + Duration::from_secs(30),
-        |_, _| Ok(SetupAnswer { index: 0, video: None, live_transcription: true, save_transcript: true }),
+        |_, _| Ok(SetupAnswer { index: 0, video: None, save_transcript: true }),
         || vec![m1.clone()],
         || now,
         &mut |msg| logs.push(msg),
@@ -854,17 +790,17 @@ fn start_plan_applies_oneshot_settings_and_restores_after_stop() {
     let w1 = window(7, "Firefox", 4242);
     let configured = AudioSettings { microphone: true, application: true, system: false };
     let oneshot = AudioSettings { microphone: false, application: true, system: false };
-    let configured_video = VideoSettings { max_width: None, max_height: None, bitrate_kbps: Some(4_000) };
+    let configured_video = VideoSettings { max_width: Some(2560), max_height: Some(1440), bitrate_kbps: Some(4_000) };
 
     let mut r = rig(Some(m1.clone()), configured);
+    r.session.set_video_settings(configured_video);
     let mut warnings = Vec::new();
     let plan = ConfirmedStart {
         source: Some(w1.clone()),
-        setup: Some(SetupOptions { audio: oneshot, camera: true, quality: VideoQuality::P720 }),
-        live_transcription: true,
+        setup: Some(SetupOptions { audio: oneshot, camera: true }),
         save_transcript: true,
     }
-    .into_start_plan(configured_video);
+    .into_start_plan();
 
     let decision = r.session.start_remote(plan, &mut |w| warnings.push(w));
 
@@ -876,9 +812,8 @@ fn start_plan_applies_oneshot_settings_and_restores_after_stop() {
     assert_eq!(*r.spy.audio_at_start.borrow(), [audio_plan(&w1, &oneshot)]);
     assert_eq!(
         *r.spy.video_at_start.borrow(),
-        [VideoSettings { max_width: Some(1280), max_height: Some(720), bitrate_kbps: Some(4_000) }],
+        [configured_video],
     );
-    assert_eq!(*r.transcriber.live_started.lock().unwrap(), 1);
 
     r.session.handle(Request::ToggleRecording).unwrap();
     assert_eq!(r.session.state().phase, Phase::Idle);
@@ -888,7 +823,7 @@ fn start_plan_applies_oneshot_settings_and_restores_after_stop() {
     // Next hotkey start uses configured audio & video defaults with m1.
     r.session.handle(Request::ToggleRecording).unwrap();
     assert_eq!(r.spy.audio_at_start.borrow().last().unwrap(), &audio_plan(&m1, &configured));
-    assert_eq!(r.spy.video_at_start.borrow().last().unwrap(), &VideoSettings::default());
+    assert_eq!(r.spy.video_at_start.borrow().last().unwrap(), &configured_video);
     r.session.handle(Request::ToggleRecording).unwrap();
 }
 
@@ -904,11 +839,10 @@ fn start_plan_leaves_prior_source_and_audio_untouched_on_failure_and_warns() {
     let mut warnings = Vec::new();
     let plan = ConfirmedStart {
         source: Some(w1),
-        setup: Some(SetupOptions { audio: oneshot, camera: true, quality: VideoQuality::Original }),
-        live_transcription: true,
+        setup: Some(SetupOptions { audio: oneshot, camera: true }),
         save_transcript: true,
     }
-    .into_start_plan(VideoSettings::default());
+    .into_start_plan();
 
     let decision = r.session.start_remote(plan, &mut |w| warnings.push(w));
 
@@ -935,11 +869,10 @@ fn start_plan_warns_on_camera_refusal_and_restores_prior_camera_after_stop() {
     let mut warnings = Vec::new();
     let audio_plan = ConfirmedStart {
         source: Some(Source::audio_only(AudioOnlyMode::Microphone)),
-        setup: Some(SetupOptions { audio: configured, camera: true, quality: VideoQuality::Original }),
-        live_transcription: false,
+        setup: Some(SetupOptions { audio: configured, camera: true }),
         save_transcript: true,
     }
-    .into_start_plan(VideoSettings::default());
+    .into_start_plan();
     let decision = r.session.start_remote(audio_plan, &mut |w| warnings.push(w));
     assert_eq!(decision, Decision::Approved);
     assert_eq!(warnings.len(), 1);
@@ -954,11 +887,10 @@ fn start_plan_warns_on_camera_refusal_and_restores_prior_camera_after_stop() {
     warnings.clear();
     let video_plan = ConfirmedStart {
         source: Some(m2.clone()),
-        setup: Some(SetupOptions { audio: configured, camera: false, quality: VideoQuality::Original }),
-        live_transcription: false,
+        setup: Some(SetupOptions { audio: configured, camera: false }),
         save_transcript: true,
     }
-    .into_start_plan(VideoSettings::default());
+    .into_start_plan();
     let decision = r.session.start_remote(video_plan, &mut |w| warnings.push(w));
     assert_eq!(decision, Decision::Approved);
     assert!(warnings.is_empty());

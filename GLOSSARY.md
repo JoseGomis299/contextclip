@@ -9,11 +9,11 @@ The active lifecycle of a single capture, from target selection and per-run over
 _Avoid_: Controller, LibraryBackend, RecorderBackend, AfterStop
 
 **StartPlan**:
-The immutable per-run capture choices (source, audio tracks, video cap, camera overlay, live captions, and transcript saving) supplied when starting a recording.
-_Avoid_: ConfirmedStart, SetupOptions + live_once + transcript_once
+The immutable per-run capture choices (source, audio tracks, camera overlay, and transcript saving) supplied when starting a recording.
+_Avoid_: ConfirmedStart, SetupOptions + transcript_once
 
 **TranscriptionCoordinator**:
-The single owner of local Whisper engine leasing, live-caption audio tapping, off-UI worker shutdown, and post-stop final transcription.
+The single owner of local Whisper engine leasing, off-UI worker shutdown, and post-Stop transcription.
 _Avoid_: TranscriberSession, StoppedSession, PreviewSummary
 
 **SetupSession**:

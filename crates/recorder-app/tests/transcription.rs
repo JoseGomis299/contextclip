@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -8,9 +8,7 @@ use recorder_app::session::{TranscriptOutcome, Transcriber, TranscriptionStep};
 use recorder_app::transcription::{WhisperTranscriber, unavailable_reason};
 use recorder_audio::{AudioChunk, AudioSource as CaptureKind, WavSampleFormat, WavWriter};
 use recorder_library::AudioSource;
-use recorder_transcribe::{
-    LiveUpdate, LiveWhisper, SERVER_FILE_NAME, Unavailable, WhisperConfig,
-};
+use recorder_transcribe::{SERVER_FILE_NAME, Unavailable, WhisperConfig};
 
 const WAIT: Duration = Duration::from_secs(10);
 
@@ -332,34 +330,25 @@ fn a_missing_whisper_installation_is_unavailable_not_a_failure() {
 }
 
 #[test]
-fn persistent_engine_reuses_one_server_across_preview_and_final_and_shuts_down_when_idle() {
+fn one_final_session_reuses_the_server_across_audio_tracks_and_reaps_it_on_drop() {
     let (dir, config, wav) = setup_fake_whisper("heartbeat");
     let transcriber = WhisperTranscriber::with_config(config);
     assert!(!transcriber.has_active_engine());
     assert_eq!(transcriber.active_leases(), 0);
 
-    // 1. Recording starts with live preview ON: acquire shared session lease.
     let session = transcriber.begin_session().expect("session lease");
     assert!(transcriber.has_active_engine());
     assert_eq!(transcriber.active_leases(), 1);
-    let engine = session.engine().expect("shared engine");
+    let narration = transcriber.transcribe_audio(&wav, AudioSource::Microphone, &mut |_| {});
+    assert!(matches!(narration, TranscriptOutcome::Completed(t) if t.segments[0].text == "server req 1"));
 
-    // 2. Live preview runs a 4 s window on the shared engine.
-    let live = LiveWhisper::start_with_engine(Arc::clone(&engine), AudioSource::Microphone).unwrap();
-    let pcm = vec![0.25f32; 16_000 * 4];
-    assert!(live.try_push(&pcm, 16_000, 1, Duration::ZERO));
-    let update = wait_for("preview transcript", || live.try_update());
-    assert!(matches!(update, LiveUpdate::Transcript(t) if t.segments[0].text == "server req 1"));
-    drop(live);
-
-    // Server stays warm while the recording's session lease is still held.
+    // The lease keeps the server warm between the narration and loopback requests.
     assert!(transcriber.has_active_engine());
     let alive = dir.path().join("server-alive.log");
     wait_for("heartbeat log", || std::fs::metadata(&alive).ok().filter(|m| m.len() > 0));
 
-    // 3. Final pass runs through the same transcriber and reuses the warm server.
     let mut steps = Vec::new();
-    let outcome = transcriber.transcribe_audio(&wav, AudioSource::Microphone, &mut |s| steps.push(s));
+    let outcome = transcriber.transcribe_audio(&wav, AudioSource::System, &mut |s| steps.push(s));
     assert_eq!(
         steps,
         [
@@ -372,7 +361,7 @@ fn persistent_engine_reuses_one_server_across_preview_and_final_and_shuts_down_w
     assert!(matches!(outcome, TranscriptOutcome::Completed(t) if t.segments[0].text == "server req 2"));
     assert!(transcriber.take_notices().is_empty());
 
-    // 4. Dropping the session lease shuts down the idle server immediately.
+    // Dropping the session lease shuts down the idle server immediately.
     drop(session);
     assert!(!transcriber.has_active_engine());
     assert_eq!(transcriber.active_leases(), 0);
@@ -384,14 +373,15 @@ fn persistent_engine_reuses_one_server_across_preview_and_final_and_shuts_down_w
         "whisper-server must shut down when the last lease drops"
     );
 
-    // Verify ONE server spawn served both Preview and Final profiles, never CLI.
+    // Both final requests used the same server, never the CLI.
     let spawns = std::fs::read_to_string(dir.path().join("server-spawns.log")).unwrap();
     assert_eq!(spawns.lines().count(), 1, "expected 1 server spawn: {spawns}");
     let reqs = std::fs::read_to_string(dir.path().join("server-requests.log")).unwrap();
     let req_lines: Vec<_> = reqs.lines().collect();
     assert_eq!(req_lines.len(), 2, "{req_lines:?}");
-    assert!(req_lines[0].contains("beam_size=1") && req_lines[0].contains("audio_ctx=256"), "{}", req_lines[0]);
-    assert!(req_lines[1].contains("beam_size=5") && req_lines[1].contains("audio_ctx=0"), "{}", req_lines[1]);
+    for line in req_lines {
+        assert!(line.contains("beam_size=5") && line.contains("audio_ctx=0"), "{line}");
+    }
     assert!(!dir.path().join("cli-calls.log").exists());
 }
 
@@ -476,7 +466,7 @@ fn real_whisper_warm_stop_to_final_timing() {
     };
     let wav = PathBuf::from(wav_os);
 
-    // 1. Cold standalone Final pass (live preview OFF): spawns server, loads model, transcribes, shuts down.
+    // 1. Cold standalone final pass: spawns server, loads model, transcribes, shuts down.
     let cold_transcriber = WhisperTranscriber::with_config(config.clone());
     let cold_start = Instant::now();
     let cold_outcome = cold_transcriber.transcribe_audio(&wav, AudioSource::Microphone, &mut |_| {});
@@ -489,20 +479,11 @@ fn real_whisper_warm_stop_to_final_timing() {
     };
     assert!(!cold_transcriber.has_active_engine());
 
-    // 2. Warm Stop -> Final pass (live preview ON): LiveWhisper shares the
-    //    session's WhisperEngine during recording, then Stop -> Final reuses it
-    //    with zero model reload.
+    // 2. Warm final pass using an already loaded server under a session lease.
     let warm_transcriber = WhisperTranscriber::with_config(config);
     let session = warm_transcriber.begin_session().expect("session lease");
     let engine = session.engine().expect("shared engine");
     assert_eq!(engine.warm_up(), recorder_transcribe::EngineBackend::Server);
-    let live = LiveWhisper::start_with_engine(Arc::clone(&engine), AudioSource::Microphone).unwrap();
-    let pcm = vec![0.05f32; 16_000 * 4];
-    assert!(live.try_push(&pcm, 16_000, 1, Duration::ZERO));
-    drop(live);
-    // Ensure server stays warm if cancelling `live` interrupted an in-flight window.
-    assert_eq!(engine.warm_up(), recorder_transcribe::EngineBackend::Server);
-
     let warm_start = Instant::now();
     let warm_outcome = warm_transcriber.transcribe_audio(&wav, AudioSource::Microphone, &mut |_| {});
     let warm_elapsed = warm_start.elapsed();
@@ -516,8 +497,8 @@ fn real_whisper_warm_stop_to_final_timing() {
     assert!(!warm_transcriber.has_active_engine());
 
     eprintln!("REAL WHISPER TIMING ({}):", wav.display());
-    eprintln!("  cold Stop->Final (includes server startup + model load + shutdown): {cold_elapsed:?}");
-    eprintln!("  warm Stop->Final (reusing live preview's loaded server):            {warm_elapsed:?}");
+    eprintln!("  cold final (includes server startup + model load + shutdown): {cold_elapsed:?}");
+    eprintln!("  warm final (reusing a loaded server):                              {warm_elapsed:?}");
     eprintln!("  transcript identical: {}", cold_text == warm_text);
     eprintln!("  text: {warm_text}");
     assert_eq!(cold_text, warm_text, "warm reuse must be 100% lossless vs cold Final");

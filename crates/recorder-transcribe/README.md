@@ -96,8 +96,7 @@ error with the tail of whisper's stderr. Temporary files are removed afterwards.
 
 ## Persistent server, CUDA, and VAD
 
-`WhisperEngine` keeps the model loaded across preview windows and the final
-archive pass by launching the sibling `whisper-server` bound exclusively to
+`WhisperEngine` keeps the model loaded across transcription requests by launching the sibling `whisper-server` bound exclusively to
 `127.0.0.1` on an OS-chosen ephemeral port behind a fresh 128-bit random
 `--inference-path` per session. Requests are sent over loopback HTTP/1.1
 `multipart/form-data` using `std::net::TcpStream` (no extra HTTP crate, no
@@ -136,30 +135,6 @@ silence):
 `cublasLt64_12.dll`, `cudart64_12.dll`, `nvblas64_12.dll`, and `nvrtc*.dll`
 self-contained; verified with `PATH=C:\Windows\System32` only.
 
-## Live preview
-
-`LiveWhisper` takes borrowed PCM from the recorder's already selected audio
-source. It does not open another audio device, upload anything, or write a
-transcript into the archive. `try_push` never waits: it copies into a single
-pending window while at most one other window is processed. If the worker
-falls behind, preview drops incoming packets; recording audio is unaffected.
-A gap, audio format change, or explicit pause boundary starts a fresh window.
-Exactly silent windows are skipped, and incomplete windows are not flushed
-on Stop. The latest result carries the original source and recording timestamps.
-A missing installation or failed attempt ends preview for that session rather
-than repeatedly relaunching the CLI.
-
-This is best-effort partial text during capture, **not native streaming**.
-`LiveWhisper::start` uses an internal `WhisperEngine` (keeping `whisper-server`
-loaded across windows when present, or falling back to `whisper-cli`), and
-`LiveWhisper::start_with_engine` shares a caller-owned `Arc<WhisperEngine>` so
-preview and post-Stop final transcription reuse one loaded model. Stop cancels
-preview and its in-flight request; normal full-archive transcription runs
-independently with its existing settings and can recover words dropped or split
-by preview. `cancel` returns immediately; dropping the `LiveWhisper` handle
-also waits for the worker, reaping any active subprocess and scratch directory
-before the drop returns.
-
 ## Tests
 
 ```sh
@@ -170,10 +145,7 @@ cargo test --manifest-path crates/recorder-transcribe/Cargo.toml -- --ignored
 
 To include the speech tests, also set `VIDEO_PROMPTING_TEST_SPEECH_WAV`
 to a synthetic 16 kHz, 16-bit mono WAV containing at least four seconds of
-speech. The preview test feeds PCM without opening a device and waits up to
-60 s for real text, failing with the update it got instead (or a timeout
-message); the final-path test prints its wall time and text (it accepts any
-WAV, which is how the end-to-end numbers above were taken).
+speech. The final-path test prints its wall time and text.
 
 The normalization timing above comes from
 `cargo test --release -p recorder-transcribe --test transcribe -- --ignored --nocapture times_normalizing`.
