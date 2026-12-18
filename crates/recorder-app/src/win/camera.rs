@@ -2,13 +2,12 @@
 //!
 //! Opens a webcam ONLY while recording with the camera toggle enabled or while
 //! capture setup shows the camera PiP, decodes frames to `MFVideoFormat_RGB32`
-//! on a dedicated background thread, and shuts down the `IMFMediaSource` cleanly
-//! on `Drop` so the hardware LED turns off.
+//! on a dedicated background thread, and shuts down the `IMFMediaSource` when
+//! that thread exits after `Drop` so the hardware LED turns off.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
-use std::thread::JoinHandle;
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
 use windows::Win32::Media::MediaFoundation::{
@@ -208,7 +207,31 @@ pub struct CameraCapture {
     seq: Arc<AtomicU64>,
     latest: Arc<Mutex<Option<Arc<CameraFrame>>>>,
     error: Arc<Mutex<Option<String>>>,
-    thread: Option<JoinHandle<()>>,
+}
+
+/// Longest a worker waits for a previous worker to release the same camera.
+const RELEASE_WAIT: Duration = Duration::from_secs(10);
+/// Longest `CameraCapture::start` waits for the device to open once released.
+const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Capture worker progress reported to `CameraCapture::start`.
+enum Startup {
+    /// No previous worker holds the camera any more; opening it now.
+    Opening,
+    Done(Result<(), String>),
+}
+
+/// Waits for a worker's startup. The release wait has its own budget, so the
+/// device still gets the full `open_timeout` once it is released.
+fn await_startup(ready: &mpsc::Receiver<Startup>, release_wait: Duration, open_timeout: Duration) -> Result<(), String> {
+    let mut timeout = release_wait + open_timeout;
+    loop {
+        match ready.recv_timeout(timeout) {
+            Ok(Startup::Opening) => timeout = open_timeout,
+            Ok(Startup::Done(result)) => return result,
+            Err(_) => return Err("camera took too long to start".into()),
+        }
+    }
 }
 
 impl CameraCapture {
@@ -216,43 +239,36 @@ impl CameraCapture {
     /// first available camera if `None`). Fails immediately if no camera can be
     /// opened.
     pub fn start(symbolic_link: Option<String>) -> Result<Self, String> {
-        let (mut capture, ready) = Self::spawn(symbolic_link)?;
-        match ready.recv_timeout(Duration::from_secs(5)) {
-            Ok(Ok(())) => Ok(capture),
-            Ok(Err(message)) => Err(message),
-            Err(_) => {
-                // Preserve the recording camera's bounded startup wait.
-                capture.stop.store(true, Ordering::Relaxed);
-                capture.thread.take();
-                Err("camera took too long to start".into())
-            }
-        }
+        let (capture, ready) = Self::spawn(symbolic_link)?;
+        // On failure or timeout, dropping `capture` stops its worker without waiting.
+        await_startup(&ready, RELEASE_WAIT, OPEN_TIMEOUT).map(|()| capture)
     }
 
     /// Open on the capture thread so setup can paint its warmup placeholder
-    /// and respond to input while the device starts. Drop joins the worker.
+    /// and respond to input while the device starts.
     pub(super) fn start_preview(symbolic_link: Option<String>) -> Result<Self, String> {
         Self::spawn(symbolic_link).map(|(capture, _ready)| capture)
     }
 
-    fn spawn(symbolic_link: Option<String>) -> Result<(Self, mpsc::Receiver<Result<(), String>>), String> {
+    fn spawn(symbolic_link: Option<String>) -> Result<(Self, mpsc::Receiver<Startup>), String> {
         let stop = Arc::new(AtomicBool::new(false));
         let seq = Arc::new(AtomicU64::new(0));
         let latest = Arc::new(Mutex::new(None));
         let error = Arc::new(Mutex::new(None));
-        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<Startup>(2);
 
         let stop_t = Arc::clone(&stop);
         let seq_t = Arc::clone(&seq);
         let latest_t = Arc::clone(&latest);
         let error_t = Arc::clone(&error);
 
-        let thread = std::thread::Builder::new()
+        // Detached: the worker owns the device until it exits (see `DeviceHold`).
+        std::thread::Builder::new()
             .name("camera-capture".into())
             .spawn(move || run_capture_thread(symbolic_link, stop_t, seq_t, latest_t, error_t, ready_tx))
             .map_err(|e| format!("cannot start camera thread: {e}"))?;
 
-        Ok((Self { stop, seq, latest, error, thread: Some(thread) }, ready_rx))
+        Ok((Self { stop, seq, latest, error }, ready_rx))
     }
 
     /// Returns `(sequence_number, latest_frame)` without blocking the UI thread.
@@ -269,11 +285,49 @@ impl CameraCapture {
 }
 
 impl Drop for CameraCapture {
+    /// Never joins: the worker may be blocked in Media Foundation. It shuts the
+    /// device down and releases its `DeviceHold` when it exits.
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        if let Some(handle) = self.thread.take() {
-            let _ = handle.join();
+    }
+}
+
+/// Symbolic links of cameras whose capture worker has not exited yet.
+static HELD: (Mutex<Vec<String>>, Condvar) = (Mutex::new(Vec::new()), Condvar::new());
+
+/// Marks a camera as held by the current worker until the guard drops.
+struct DeviceHold(String);
+
+impl DeviceHold {
+    /// Waits up to `budget`, cancelled by `stop`, until no other worker holds
+    /// `link`, then holds it. Other cameras are never waited on.
+    fn acquire(link: &str, stop: &AtomicBool, budget: Duration) -> Result<Self, String> {
+        let deadline = Instant::now() + budget;
+        let mut held = HELD.0.lock().unwrap_or_else(PoisonError::into_inner);
+        while held.iter().any(|h| h == link) {
+            if stop.load(Ordering::Relaxed) {
+                return Err("camera startup cancelled".into());
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err("camera is still in use by the previous preview".into());
+            }
+            // Wake periodically to honour `stop`.
+            let wait = left.min(Duration::from_millis(50));
+            held = HELD.1.wait_timeout(held, wait).unwrap_or_else(PoisonError::into_inner).0;
         }
+        held.push(link.to_owned());
+        Ok(Self(link.to_owned()))
+    }
+}
+
+impl Drop for DeviceHold {
+    fn drop(&mut self) {
+        let mut held = HELD.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(index) = held.iter().position(|h| *h == self.0) {
+            held.swap_remove(index);
+        }
+        HELD.1.notify_all();
     }
 }
 
@@ -292,8 +346,10 @@ fn run_capture_thread(
     seq: Arc<AtomicU64>,
     latest: Arc<Mutex<Option<Arc<CameraFrame>>>>,
     error: Arc<Mutex<Option<String>>>,
-    ready_tx: mpsc::SyncSender<Result<(), String>>,
+    ready_tx: mpsc::SyncSender<Startup>,
 ) {
+    // Declared first so it drops last, after the source, MF and COM shutdown.
+    let mut _hold = None;
     let setup = (|| -> Result<(ComGuard, MfGuard, SourceGuard, IMFSourceReader, u32, u32, i32), String> {
         let com = ComGuard::init()?;
         let mf = MfGuard::init()?;
@@ -310,6 +366,9 @@ fn run_capture_thread(
                 })
             })
             .unwrap_or(&activates[0]);
+        let link = read_attr_string(chosen, &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK).unwrap_or_default();
+        _hold = Some(DeviceHold::acquire(&link, &stop, RELEASE_WAIT)?);
+        let _ = ready_tx.send(Startup::Opening);
 
         if stop.load(Ordering::Relaxed) {
             return Err("camera startup cancelled".into());
@@ -355,7 +414,7 @@ fn run_capture_thread(
 
     let (_com, _mf, _source_guard, reader, mut width, mut height, mut stride) = match setup {
         Ok(parts) => {
-            let _ = ready_tx.send(Ok(()));
+            let _ = ready_tx.send(Startup::Done(Ok(())));
             parts
         }
         Err(msg) => {
@@ -363,7 +422,7 @@ fn run_capture_thread(
             if let Ok(mut guard) = error.lock() {
                 *guard = Some(msg.clone());
             }
-            let _ = ready_tx.send(Err(msg));
+            let _ = ready_tx.send(Startup::Done(Err(msg)));
             return;
         }
     };
@@ -408,31 +467,121 @@ fn run_capture_thread(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, AtomicU64};
-    use std::sync::{Arc, Mutex, mpsc};
-
     use super::*;
 
-    /// A capture whose worker is stuck (as in `ActivateObject`/`ReadSample`)
-    /// until `release` is sent.
-    fn stuck_capture() -> (CameraCapture, mpsc::Sender<()>) {
+    const IN_USE: &str = "camera is still in use by the previous preview";
+
+    /// A capture whose worker holds `link` like `run_capture_thread` and is
+    /// stuck (as in `ActivateObject`/`ReadSample`) until `release` is sent.
+    fn stuck_capture(link: &'static str) -> (CameraCapture, mpsc::Sender<()>) {
         let (release, stuck) = mpsc::channel::<()>();
-        let thread = std::thread::spawn(move || {
+        let (held_tx, held) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _hold = DeviceHold::acquire(link, &AtomicBool::new(false), Duration::ZERO).unwrap();
+            let _ = held_tx.send(());
             let _ = stuck.recv();
         });
+        held.recv().unwrap();
         let capture = CameraCapture {
             stop: Arc::new(AtomicBool::new(false)),
             seq: Arc::new(AtomicU64::new(0)),
             latest: Arc::new(Mutex::new(None)),
             error: Arc::new(Mutex::new(None)),
-            thread: Some(thread),
         };
         (capture, release)
     }
 
+    /// A worker that waits for `link` like `run_capture_thread`, then takes
+    /// `open` to activate it.
+    fn open(link: &'static str, stop: Arc<AtomicBool>, release_wait: Duration, open: Duration) -> mpsc::Receiver<Startup> {
+        let (tx, rx) = mpsc::sync_channel(2);
+        std::thread::spawn(move || match DeviceHold::acquire(link, &stop, release_wait) {
+            Ok(_hold) => {
+                let _ = tx.send(Startup::Opening);
+                std::thread::sleep(open);
+                let _ = tx.send(Startup::Done(Ok(())));
+            }
+            Err(error) => {
+                let _ = tx.send(Startup::Done(Err(error)));
+            }
+        });
+        rx
+    }
+
+    #[test]
+    fn dropping_a_capture_returns_without_waiting_for_a_stuck_worker() {
+        let (capture, release) = stuck_capture("drop");
+        let stop = Arc::clone(&capture.stop);
+        let (dropped_tx, dropped) = mpsc::channel();
+        std::thread::spawn(move || {
+            drop(capture);
+            let _ = dropped_tx.send(());
+        });
+        let returned = dropped.recv_timeout(Duration::from_secs(2));
+        let _ = release.send(());
+        assert!(returned.is_ok(), "drop must not join a stuck worker");
+        assert!(stop.load(Ordering::Relaxed), "drop must signal the worker to stop");
+    }
+
+    #[test]
+    fn a_camera_stays_held_until_its_worker_exits() {
+        let (capture, release) = stuck_capture("exit");
+        drop(capture);
+        let stop = AtomicBool::new(false);
+        let early = DeviceHold::acquire("exit", &stop, Duration::from_millis(100)).err();
+        release.send(()).unwrap();
+        assert_eq!(early.as_deref(), Some(IN_USE));
+        assert!(DeviceHold::acquire("exit", &stop, Duration::from_secs(2)).is_ok());
+    }
+
+    #[test]
+    fn reopening_a_held_camera_waits_for_its_worker_then_gets_the_full_open_timeout() {
+        let (capture, release) = stuck_capture("reopen");
+        drop(capture);
+        let started = Instant::now();
+        let opening = open("reopen", Arc::default(), Duration::from_secs(5), Duration::from_millis(300));
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            let _ = release.send(());
+        });
+        let result = await_startup(&opening, Duration::from_secs(5), Duration::from_millis(500));
+        releaser.join().unwrap();
+        assert_eq!(result, Ok(()));
+        assert!(started.elapsed() >= Duration::from_millis(700), "opening must wait for the release first");
+    }
+
+    #[test]
+    fn a_stuck_camera_does_not_block_a_different_camera() {
+        let (capture, release) = stuck_capture("webcam-a");
+        drop(capture);
+        let opened = DeviceHold::acquire("webcam-b", &AtomicBool::new(false), Duration::ZERO);
+        let _ = release.send(());
+        assert!(opened.is_ok());
+    }
+
+    #[test]
+    fn exceeding_the_release_wait_reports_the_camera_in_use_not_a_startup_timeout() {
+        let (_capture, release) = stuck_capture("budget");
+        let opening = open("budget", Arc::default(), Duration::from_millis(400), Duration::ZERO);
+        let result = await_startup(&opening, Duration::from_millis(400), Duration::from_millis(300));
+        let _ = release.send(());
+        assert_eq!(result, Err(IN_USE.to_owned()));
+    }
+
+    #[test]
+    fn stopping_cancels_a_release_wait() {
+        let (_capture, release) = stuck_capture("cancel");
+        let stop = Arc::new(AtomicBool::new(false));
+        let opening = open("cancel", Arc::clone(&stop), Duration::from_secs(10), Duration::ZERO);
+        stop.store(true, Ordering::Relaxed);
+        let result = opening.recv_timeout(Duration::from_secs(2));
+        let _ = release.send(());
+        assert!(matches!(result, Ok(Startup::Done(Err(e))) if e == "camera startup cancelled"));
+    }
+
     #[test]
     fn end_of_stream_clears_the_last_frame_so_the_placeholder_shows() {
-        let (capture, release) = stuck_capture();
+        let (capture, release) = stuck_capture("eos");
         publish(&capture.seq, &capture.latest, CameraFrame::from_rgb32(1, 1, 4, &[0; 4], false));
         let (seq, frame) = capture.latest_frame();
         assert!(frame.is_some());

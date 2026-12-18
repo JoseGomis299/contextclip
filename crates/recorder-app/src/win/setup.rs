@@ -226,7 +226,8 @@ impl<'a> Modal<'a> {
 
     fn close(&self, hwnd: HWND) {
         self.tooltip.borrow_mut().hide();
-        // Join the capture thread before handing Start back to the recorder.
+        // Stop the preview camera without waiting; the recording camera waits
+        // (off the UI thread) until this worker has released the same device.
         self.camera_capture.borrow_mut().take();
         if let Ok(preview) = self.preview.try_borrow()
             && let Some(pool) = preview.as_ref()
