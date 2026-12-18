@@ -1,0 +1,4 @@
+target/
+/odd/
+# Local AI runtime state
+.atl/

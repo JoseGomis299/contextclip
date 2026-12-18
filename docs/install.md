@@ -1,0 +1,116 @@
+# Installing Video Prompting
+
+`scripts/install.ps1` installs Video Prompting for the current Windows user and registers it with the AI clients it finds. It runs on Windows PowerShell 5.1 and PowerShell 7+.
+
+## One command
+
+From a clone (builds with Rust):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\install.ps1
+```
+
+Without a clone, once a GitHub release with the asset below has been published:
+
+```powershell
+powershell -ExecutionPolicy Bypass -Command "& ([scriptblock]::Create((irm https://raw.githubusercontent.com/JoseGomis299/video-prompting/main/scripts/install.ps1)))"
+```
+
+Add `-Whisper` for local transcription, or `-WhatIf` to see the plan without changing anything. Restart your AI clients afterwards.
+
+## What it does
+
+1. **Binaries.**
+   - **From a clone** (`scripts\install.ps1` next to `Cargo.toml`): runs `cargo build --workspace --release` and uses `target\release`. `-NoBuild` reuses an existing build.
+   - **Otherwise**: downloads `video-prompting-windows-x64.zip` and `video-prompting-windows-x64.zip.sha256` from the GitHub release (`-Version latest` by default). It verifies the SHA-256 before extracting and refuses to install on a mismatch.
+2. **Install.** Copies `video-prompting.exe` and `video-prompting-mcp.exe` to `%LOCALAPPDATA%\video-prompting\bin`. The Pi extension (without tests) goes to `...\extensions\pi-video-prompting` and the `interpret-recordings` skill to `...\skills\interpret-recordings`. Identical files are not copied again. If a binary is in use, close Video Prompting from the tray and rerun.
+3. **Whisper (optional, `-Whisper`).** Runs the existing [`scripts/install-whisper.ps1`](../scripts/install-whisper.ps1) with `-Model <-WhisperModel>` and `-Backend <-WhisperBackend>` (defaults `tiny`, `auto`). See the README's Whisper section.
+4. **Clients.** Registers the stdio MCP server `video-prompting` → `%LOCALAPPDATA%\video-prompting\bin\video-prompting-mcp.exe` with every detected client, and installs the skill where the client supports skills. The MCP server finds `video-prompting.exe` next to itself, so no environment variables are written.
+
+The installer prints a summary table (client, item, status, detail). Status is one of `added`, `updated`, `unchanged`, `removed`, `absent`, `manual` (a step you must do yourself, with the exact command), `skipped`, `failed` (exit code 1), or `would …` under `-WhatIf`. Client config contents and CLI output are never printed.
+
+## Options
+
+| Option | Meaning |
+|---|---|
+| `-Clients auto\|all\|none\|<list>` | `auto` (default) = every detected client; list from `pi`, `opencode`, `codex`, `antigravity`, `claude` (aliases `gentle-shell`, `agy`, `claude-code`), e.g. `-Clients claude,codex`. |
+| `-Source auto\|build\|release` | `auto`: build from a clone, otherwise download. |
+| `-Version <tag>` / `-Repository owner/name` | Release to download (default `latest` from `JoseGomis299/video-prompting`). |
+| `-ReleaseDir <folder>` | Use a local copy of the zip (+ `.sha256`) instead of downloading. |
+| `-Sha256 <hex>` | Pin the expected zip hash. This overrides the `.sha256` file. |
+| `-InstallDir <path>` | Install root (default `%LOCALAPPDATA%\video-prompting`). |
+| `-NoBuild` | From a clone, skip `cargo build` and use `target\release` as is. |
+| `-Whisper`, `-WhisperModel tiny\|small\|turbo`, `-WhisperBackend auto\|cpu\|cuda` | Also run `install-whisper.ps1`. |
+| `-WhatIf` | Print the plan; build, download, write and client CLIs are all skipped. |
+| `-Uninstall` | Remove the registrations, the skill copies that still match the installed copy, and the exact files and folders the installer copied (`bin\video-prompting.exe`, `bin\video-prompting-mcp.exe`, `extensions\pi-video-prompting`, `skills\interpret-recordings`). `bin`, `extensions` and `skills` are deleted only when nothing else is left in them, so a custom `-InstallDir` keeps your own files. The `whisper` folder and backups are kept. |
+
+**Safety**
+
+- Reruns are idempotent. An entry that is already correct is left alone: the file is not rewritten, no backup is made and no CLI `add` runs.
+- The installer only touches an entry whose command is exactly the `video-prompting-mcp.exe` it installs. An existing `video-prompting` entry that points to another command (another checkout, a manual setup) is treated as yours: install and uninstall leave it byte-identical and report a `manual` step. If you want the installer to manage it, remove that entry yourself (or point it at the installed path) and rerun.
+- Before a config edit that adds or changes entries, the original is copied to `<file>.video-prompting-backup-<yyyyMMdd-HHmmss>`. A replaced skill folder is moved to `%LOCALAPPDATA%\video-prompting\backups\<stamp>\`. Removing the installer's own entries on `-Uninstall` trims the file without making a backup; everything that is not ours stays untouched.
+- The installer only touches its own entry. Every unrelated key, server and extension is kept.
+- A config it cannot parse (for example JSON with comments) is left untouched and reported as `manual`. So is a config file that is a symlink.
+- `-InstallDir` must be an absolute local path. It cannot be a drive root, a system folder, your profile, `%LOCALAPPDATA%`/`%APPDATA%` itself, a link, or a path with shell metacharacters.
+- Release archives are checked for Zip Slip before extraction.
+- The `.sha256` comes from the same release as the zip. It detects corruption but does not prove who published it. Use `-Sha256` with a hash from a channel you trust to pin it.
+
+## Per-client registration
+
+Detection: a client counts as installed when its CLI is on `PATH` or its config folder exists. When a client has a CLI, the installer uses it; otherwise it edits the documented config file.
+
+| Client | MCP registration | Skill | Detected by |
+|---|---|---|---|
+| **Claude Code** | `claude mcp add --scope user video-prompting -- <mcp.exe>` (checked first with `claude mcp get video-prompting`; an entry that points to another command is left alone and reported as `manual`). Without the CLI the installer prints this command as a `manual` step; it does not edit `~/.claude.json`. | `~/.claude/skills/interpret-recordings/` | `claude`, `~/.claude` |
+| **Codex** | `codex mcp add video-prompting -- <mcp.exe>` (checked with `codex mcp get video-prompting --json`). Without the CLI: `[mcp_servers.video-prompting]` `command = "<mcp.exe>"` in `%CODEX_HOME%\config.toml` or `~/.codex/config.toml`. | `~/.agents/skills/interpret-recordings/` | `codex`, `~/.codex` |
+| **OpenCode** | Edits `~/.config/opencode/opencode.json` (or `opencode.jsonc`; `$XDG_CONFIG_HOME` is honoured). If the file already uses the V2 `mcp.servers` map: `mcp.servers.video-prompting = { "type": "local", "command": ["<mcp.exe>"] }`. Otherwise the V1 form `mcp.video-prompting = { "type": "local", "command": ["<mcp.exe>"], "enabled": true }`, which V2 still reads. | `~/.agents/skills/` (OpenCode reads it) | `opencode`, `~/.config/opencode` |
+| **Antigravity** | `agy mcp add video-prompting <mcp.exe>` (add-or-update). It is skipped when `~/.gemini/config/mcp_config.json` already has the same command. Without the CLI the installer edits that file: `mcpServers.video-prompting.command`. | `~/.agents/skills/` (read by the Antigravity App and CLI) | `agy`, `~/.gemini/config`, `~/.gemini/antigravity` |
+| **Pi / Gentle Shell** | For each agent dir that exists (`$PI_CODING_AGENT_DIR`, `~/.pi/agent`, `~/.gentle-shell/agent`), sets `mcpServers.video-prompting.command` in `<agent-dir>/mcp.json`. It also adds `<install>/extensions/pi-video-prompting/index.ts` to `extensions` in `<agent-dir>/settings.json`, unless a `pi-video-prompting` extension is already listed. | `~/.agents/skills/` (Pi reads it) | `pi`, those dirs |
+
+Notes:
+
+- **One shared skill copy.** `~/.agents/skills` is the cross-tool Agent Skills folder that Codex, OpenCode, Antigravity and Pi all read, so the skill is copied there once instead of into each tool's own folder (which would create name collisions in Pi). Claude Code only reads `~/.claude/skills`. OpenCode also reads `~/.claude/skills`, but it resolves duplicate IDs by precedence, so the identical second copy is harmless.
+- **Pi edits files directly.** Pi has `pi mcp add`, but the extension must go into `settings.json` anyway. Gentle Shell keeps a separate agent dir and has no standalone CLI on `PATH`, so both MCP and extension are written as JSON edits. The extension finds the installed app via `VIDEO_PROMPTING_APP`, a clone's `target\release|debug`, the `bin\video-prompting.exe` next to the installed extension (`<InstallDir>\bin`, so a custom `-InstallDir` works), or `%LOCALAPPDATA%\video-prompting\bin\video-prompting.exe`.
+- **OpenCode is edited directly.** OpenCode V2 has a non-interactive `opencode mcp add --global`, but it has no read-only `get` to check for an existing entry, and V1's `mcp add` is interactive. A documented config edit is therefore the only idempotent option that covers both versions.
+
+## Release asset (packaging only)
+
+`scripts/package-release.ps1` builds with `cargo build --workspace --release` (`-NoBuild` to skip) and writes:
+
+```text
+target\package\video-prompting-windows-x64.zip
+target\package\video-prompting-windows-x64.zip.sha256   # "<sha256>  video-prompting-windows-x64.zip"
+```
+
+Zip layout: `bin\video-prompting.exe`, `bin\video-prompting-mcp.exe`, `extensions\pi-video-prompting\*` (no tests), `skills\interpret-recordings\*`, `scripts\install-whisper.ps1`, `release.json`. The script does not publish. To publish, upload both files to a GitHub release yourself, for example with `gh release upload <tag> target\package\video-prompting-windows-x64.zip target\package\video-prompting-windows-x64.zip.sha256`. The installer's default `-Version latest` downloads from `releases/latest/download/`.
+
+## Tests
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.test.ps1
+```
+
+The suite runs offline. Each case uses a fresh temp folder as `USERPROFILE`/`HOME`, `APPDATA` and `LOCALAPPDATA`, with `PATH` limited to fake `claude`, `codex`, `agy`, `opencode` and `cargo` CLIs plus System32. It never reads or writes your real profile or client configs.
+
+## Sources
+
+Retrieved 2026-12-17 from each vendor's official documentation:
+
+- Claude Code MCP: <https://code.claude.com/docs/en/mcp>. Covers `claude mcp add [options] <name> -- <command>`, `--scope user` stored in `~/.claude.json`, and `claude mcp get` / `claude mcp remove`.
+- Claude Code skills: <https://code.claude.com/docs/en/skills>. Personal skills live in `~/.claude/skills/<skill-name>/SKILL.md`.
+- Codex MCP: <https://developers.openai.com/codex/mcp>. Covers `codex mcp add <name> --env K=V -- <command>` and `[mcp_servers.<name>]` in `~/.codex/config.toml`. `codex mcp get --json` is from `codex mcp --help`.
+- Codex skills: <https://developers.openai.com/codex/skills>. User skills live in `$HOME/.agents/skills`.
+- OpenCode MCP (V2): <https://opencode.ai/docs/mcp-servers/>. Covers `mcp.servers.<name>` with `type: "local"`, a `command` array and `environment`.
+- OpenCode MCP (V1): <https://opencode.ai/v1/docs/mcp-servers/>. Covers `mcp.<name>` with `type: "local"`, `command` and `enabled`.
+- OpenCode migration: <https://opencode.ai/docs/migrate-v1/>. V2 recognizes V1 members inside `mcp`.
+- OpenCode config: <https://opencode.ai/docs/config/>. The global config is `~/.config/opencode/opencode.json(c)`.
+- OpenCode skills: <https://opencode.ai/docs/skills/>. Skills are read from `~/.config/opencode/skills`, `~/.claude/skills` and `~/.agents/skills`, with precedence rules for duplicates.
+- Antigravity MCP: <https://antigravity.google/docs/mcp>. Covers `agy mcp add [flags] <name> <command>` (add or update), `~/.gemini/config/mcp_config.json`, and `mcpServers.<name>` with `command`/`args`/`env`.
+- Antigravity skills: <https://antigravity.google/docs/skills>. Covers `~/.gemini/config/skills/` and `~/.agents/skills/` for the App and CLI.
+- Pi: the documentation shipped with `@earendil-works/pi-coding-agent` (`docs/mcp.md`, `docs/skills.md`, `docs/settings.md`, `docs/configuration.md`, `docs/environment-variables.md`):
+  - user servers live in `<agent-dir>/mcp.json` under `mcpServers` (`command`/`args`/`env`);
+  - `settings.json` has an `extensions` array;
+  - skills are also read from `~/.agents/skills`, and name collisions keep the first skill with a warning;
+  - `PI_CODING_AGENT_DIR` overrides the default `~/.pi/agent`.
+
+  Gentle Shell uses the same layout under `~/.gentle-shell/agent`.

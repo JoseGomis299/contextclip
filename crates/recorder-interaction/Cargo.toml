@@ -1,0 +1,8 @@
+[package]
+name = "recorder-interaction"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Platform-free region selection and frozen-canvas state for the recorder"
+
+[dependencies]
