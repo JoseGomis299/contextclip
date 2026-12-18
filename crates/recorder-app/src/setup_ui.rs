@@ -157,6 +157,8 @@ pub enum HitTarget {
     Option(OptionControl),
     Start,
     Cancel,
+    WhisperInstall,
+    WhisperKeepOff,
 }
 
 /// Keyboard focus ring target.
@@ -167,6 +169,28 @@ pub enum FocusTarget {
     Option(OptionControl),
     Start,
     Cancel,
+    WhisperInstall,
+    WhisperKeepOff,
+}
+
+/// In-modal Whisper notice shown when transcription is enabled (or toggled on)
+/// without a local Whisper installation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WhisperPrompt {
+    Missing,
+    Installing { status: String },
+    Failed { error: String },
+}
+
+/// Placed geometry for the in-modal Whisper notice.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WhisperPromptLayout {
+    pub backdrop_rect: RectF,
+    pub card_rect: RectF,
+    pub title_rect: RectF,
+    pub body_rect: RectF,
+    pub install_rect: Option<RectF>,
+    pub keep_off_rect: RectF,
 }
 
 /// Placed card geometry in window DIP coordinates (already offset by `-scroll_y`).
@@ -205,6 +229,7 @@ pub struct SetupLayout {
     pub option_buttons: Vec<OptionButtonLayout>,
     pub cancel_rect: RectF,
     pub start_rect: RectF,
+    pub whisper_prompt: Option<WhisperPromptLayout>,
 }
 
 impl SetupLayout {
@@ -219,6 +244,15 @@ impl SetupLayout {
 
     /// Resolves a window-relative DIP cursor position to an interactive target.
     pub fn hit_test(&self, x: f32, y: f32) -> Option<HitTarget> {
+        if let Some(prompt) = self.whisper_prompt {
+            if prompt.install_rect.is_some_and(|r| r.contains(x, y)) {
+                return Some(HitTarget::WhisperInstall);
+            }
+            if prompt.keep_off_rect.contains(x, y) {
+                return Some(HitTarget::WhisperKeepOff);
+            }
+            return None;
+        }
         if self.start_rect.contains(x, y) {
             return Some(HitTarget::Start);
         }
@@ -268,10 +302,21 @@ pub struct SetupUiState {
     /// Remembered checks across all tabs. Switching to Audio never overwrites
     /// video-only checks (`microphone`, `application`, `system`, `camera`).
     pub checks: SetupChecks,
+    pub whisper_installed: bool,
+    pub whisper_prompt: Option<WhisperPrompt>,
 }
 
 impl SetupUiState {
     pub fn new(sources: &[Source], initial: Option<usize>, checks: SetupChecks) -> Self {
+        Self::with_whisper(sources, initial, checks, true)
+    }
+
+    pub fn with_whisper(
+        sources: &[Source],
+        initial: Option<usize>,
+        checks: SetupChecks,
+        whisper_installed: bool,
+    ) -> Self {
         let mut selected_by_tab = [None; 3];
         for tab in SetupTab::ALL {
             selected_by_tab[tab.index()] = sources.iter().position(|source| tab.matches(source));
@@ -286,15 +331,19 @@ impl SetupUiState {
                 .find(|tab| selected_by_tab[tab.index()].is_some())
                 .unwrap_or(SetupTab::Screens)
         };
+        let show_prompt = !whisper_installed && checks.save_transcript;
         Self {
             tab,
             selected_by_tab,
             scroll_y: 0.0,
             hover: None,
             pressed: None,
-            // Cancel is the safe initial focus so a stray Enter never starts capture.
-            focus: FocusTarget::Cancel,
+            // Cancel / Keep transcription off is the safe initial focus so a
+            // stray Enter never starts capture or triggers a download.
+            focus: if show_prompt { FocusTarget::WhisperKeepOff } else { FocusTarget::Cancel },
             checks,
+            whisper_installed,
+            whisper_prompt: show_prompt.then_some(WhisperPrompt::Missing),
         }
     }
 
@@ -493,6 +542,8 @@ pub struct SetupEffects {
     pub redraw: bool,
     pub capture_mouse: Option<bool>,
     pub visible_sources_changed: bool,
+    pub start_whisper_install: bool,
+    pub cancel_whisper_install: bool,
     pub outcome: Option<SetupOutcome>,
 }
 
@@ -520,7 +571,19 @@ impl<'a> SetupSession<'a> {
         width_dip: f32,
         height_dip: f32,
     ) -> Self {
-        let mut state = SetupUiState::new(sources, initial, checks);
+        Self::with_whisper(sources, initial, checks, true, deadline, width_dip, height_dip)
+    }
+
+    pub fn with_whisper(
+        sources: &'a [Source],
+        initial: Option<usize>,
+        checks: SetupChecks,
+        whisper_installed: bool,
+        deadline: Instant,
+        width_dip: f32,
+        height_dip: f32,
+    ) -> Self {
+        let mut state = SetupUiState::with_whisper(sources, initial, checks, whisper_installed);
         state.ensure_selected_visible(sources, width_dip, height_dip);
         let layout = compute_layout(sources, &state, width_dip, height_dip);
         state.clamp_scroll(layout.max_scroll);
@@ -573,6 +636,9 @@ impl<'a> SetupSession<'a> {
 
     /// Text and exact client-space bounds of the active option tooltip.
     pub fn option_tooltip(&self) -> Option<(RectF, String)> {
+        if self.state.whisper_prompt.is_some() {
+            return None;
+        }
         let control = if self.keyboard_tooltip {
             match self.state.focus {
                 FocusTarget::Option(control) => control,
@@ -592,6 +658,41 @@ impl<'a> SetupSession<'a> {
     pub fn confirm_now(&mut self, now: Instant) -> SetupEffects {
         let mut effects = SetupEffects::default();
         self.confirm(now, &mut effects);
+        effects
+    }
+
+    pub fn set_whisper_install_status(&mut self, status: String) -> SetupEffects {
+        let mut effects = SetupEffects::default();
+        if let Some(WhisperPrompt::Installing { status: current }) = &mut self.state.whisper_prompt
+            && *current != status
+        {
+            *current = status;
+            effects.redraw = true;
+        }
+        effects
+    }
+
+    pub fn finish_whisper_install(&mut self, result: Result<(), String>) -> SetupEffects {
+        let mut effects = SetupEffects::default();
+        if !matches!(self.state.whisper_prompt, Some(WhisperPrompt::Installing { .. })) {
+            return effects;
+        }
+        match result {
+            Ok(()) => {
+                self.state.whisper_installed = true;
+                self.state.checks.save_transcript = true;
+                self.state.whisper_prompt = None;
+                self.state.focus = FocusTarget::Cancel;
+            }
+            Err(error) => {
+                self.state.whisper_prompt = Some(WhisperPrompt::Failed { error });
+                self.state.focus = FocusTarget::WhisperKeepOff;
+            }
+        }
+        self.state.hover = None;
+        self.state.pressed = None;
+        self.reconcile_layout(&mut effects);
+        effects.redraw = true;
         effects
     }
 
@@ -630,6 +731,9 @@ impl<'a> SetupSession<'a> {
                 }
             }
             SetupEvent::MouseWheel { delta_y } => {
+                if self.state.whisper_prompt.is_some() {
+                    return effects;
+                }
                 let max_scroll = self.layout.max_scroll;
                 if max_scroll > 0.0 {
                     self.state.scroll_by(delta_y, max_scroll);
@@ -681,17 +785,20 @@ impl<'a> SetupSession<'a> {
                             self.state.focus = FocusTarget::Grid;
                         }
                         HitTarget::Option(ctrl) => {
-                            self.state.toggle_option(ctrl);
-                            self.state.focus = FocusTarget::Option(ctrl);
-                            self.reconcile_layout(&mut effects);
+                            self.toggle_option_or_prompt(ctrl, &mut effects);
                         }
                         HitTarget::Start => self.confirm(now, &mut effects),
                         HitTarget::Cancel => self.finish(SetupOutcome::Cancelled, &mut effects),
+                        HitTarget::WhisperInstall => self.start_whisper_install(&mut effects),
+                        HitTarget::WhisperKeepOff => self.dismiss_whisper_prompt(&mut effects),
                         HitTarget::ScrollbarTrack | HitTarget::ScrollbarThumb => {}
                     }
                 }
             }
             SetupEvent::DoubleClick { x, y } => {
+                if self.state.whisper_prompt.is_some() {
+                    return effects;
+                }
                 if let Some(HitTarget::Card(idx)) = self.layout.hit_test(x, y) {
                     self.state.select_card(idx, self.sources);
                     self.confirm(now, &mut effects);
@@ -713,6 +820,29 @@ impl<'a> SetupSession<'a> {
     }
 
     fn handle_key(&mut self, key: SetupKey, now: Instant, effects: &mut SetupEffects) {
+        if let Some(prompt) = &self.state.whisper_prompt {
+            let can_install = !matches!(prompt, WhisperPrompt::Installing { .. });
+            match key {
+                SetupKey::Escape => self.dismiss_whisper_prompt(effects),
+                SetupKey::Tab { .. } | SetupKey::Left | SetupKey::Right => {
+                    if can_install {
+                        self.state.focus = match self.state.focus {
+                            FocusTarget::WhisperInstall => FocusTarget::WhisperKeepOff,
+                            _ => FocusTarget::WhisperInstall,
+                        };
+                    } else {
+                        self.state.focus = FocusTarget::WhisperKeepOff;
+                    }
+                    effects.redraw = true;
+                }
+                SetupKey::Enter | SetupKey::Space => match self.state.focus {
+                    FocusTarget::WhisperInstall if can_install => self.start_whisper_install(effects),
+                    _ => self.dismiss_whisper_prompt(effects),
+                },
+                _ => {}
+            }
+            return;
+        }
         match key {
             SetupKey::Escape => self.finish(SetupOutcome::Cancelled, effects),
             SetupKey::Tab { reverse } => {
@@ -737,17 +867,66 @@ impl<'a> SetupSession<'a> {
             }
             SetupKey::Enter | SetupKey::Space => match self.state.focus {
                 FocusTarget::Tab(tab) => self.switch_tab(tab, false, effects),
-                FocusTarget::Option(ctrl) => {
-                    self.state.toggle_option(ctrl);
-                    self.reconcile_layout(effects);
-                    effects.redraw = true;
-                }
+                FocusTarget::Option(ctrl) => self.toggle_option_or_prompt(ctrl, effects),
                 FocusTarget::Start => self.confirm(now, effects),
                 FocusTarget::Cancel => self.finish(SetupOutcome::Cancelled, effects),
                 FocusTarget::Grid if key == SetupKey::Enter => self.confirm(now, effects),
-                FocusTarget::Grid => {}
+                FocusTarget::Grid | FocusTarget::WhisperInstall | FocusTarget::WhisperKeepOff => {}
             },
         }
+    }
+
+    fn toggle_option_or_prompt(&mut self, ctrl: OptionControl, effects: &mut SetupEffects) {
+        if ctrl == OptionControl::SaveTranscript
+            && !self.state.checks.save_transcript
+            && !self.state.whisper_installed
+        {
+            self.open_whisper_missing_prompt(effects);
+            return;
+        }
+        self.state.toggle_option(ctrl);
+        self.state.focus = FocusTarget::Option(ctrl);
+        self.reconcile_layout(effects);
+        effects.redraw = true;
+    }
+
+    fn open_whisper_missing_prompt(&mut self, effects: &mut SetupEffects) {
+        self.scrollbar_drag = None;
+        self.keyboard_tooltip = false;
+        self.state.hover = None;
+        self.state.pressed = None;
+        self.state.whisper_prompt = Some(WhisperPrompt::Missing);
+        self.state.focus = FocusTarget::WhisperKeepOff;
+        self.reconcile_layout(effects);
+        effects.redraw = true;
+    }
+
+    fn start_whisper_install(&mut self, effects: &mut SetupEffects) {
+        if matches!(self.state.whisper_prompt, Some(WhisperPrompt::Installing { .. })) {
+            return;
+        }
+        self.state.hover = None;
+        self.state.pressed = None;
+        self.state.whisper_prompt = Some(WhisperPrompt::Installing {
+            status: "Starting Whisper installer...".into(),
+        });
+        self.state.focus = FocusTarget::WhisperKeepOff;
+        self.reconcile_layout(effects);
+        effects.start_whisper_install = true;
+        effects.redraw = true;
+    }
+
+    fn dismiss_whisper_prompt(&mut self, effects: &mut SetupEffects) {
+        if matches!(self.state.whisper_prompt, Some(WhisperPrompt::Installing { .. })) {
+            effects.cancel_whisper_install = true;
+        }
+        self.state.checks.save_transcript = false;
+        self.state.whisper_prompt = None;
+        self.state.hover = None;
+        self.state.pressed = None;
+        self.state.focus = FocusTarget::Cancel;
+        self.reconcile_layout(effects);
+        effects.redraw = true;
     }
 
     fn switch_tab(&mut self, tab: SetupTab, focus_tab: bool, effects: &mut SetupEffects) {
@@ -784,6 +963,13 @@ impl<'a> SetupSession<'a> {
     fn confirm(&mut self, now: Instant, effects: &mut SetupEffects) {
         if now >= self.deadline {
             self.finish(SetupOutcome::TimedOut, effects);
+            return;
+        }
+        if self.state.whisper_prompt.is_some() {
+            return;
+        }
+        if self.state.checks.save_transcript && !self.state.whisper_installed {
+            self.open_whisper_missing_prompt(effects);
             return;
         }
         if let Some(answer) = self.state.build_answer(self.sources) {
@@ -904,6 +1090,33 @@ fn compute_layout(sources: &[Source], state: &SetupUiState, width: f32, height: 
     let cancel_w = 96.0;
     let start_rect = RectF::xywh(width - pad - start_w, btn_y, start_w, btn_h);
     let cancel_rect = RectF::xywh(start_rect.left - 12.0 - cancel_w, btn_y, cancel_w, btn_h);
+    let whisper_prompt = state.whisper_prompt.as_ref().map(|prompt| {
+        let card_w = (width - 64.0).clamp(400.0, 460.0);
+        let card_h = 200.0_f32;
+        let card_rect = RectF::xywh((width - card_w) * 0.5, (height - card_h) * 0.5, card_w, card_h);
+        let inner_pad = 22.0;
+        let p_btn_h = 36.0;
+        let p_btn_y = card_rect.bottom - 20.0 - p_btn_h;
+        let title_rect = RectF::xywh(card_rect.left + inner_pad, card_rect.top + 20.0, card_w - inner_pad * 2.0, 28.0);
+        let body_rect = RectF::new(card_rect.left + inner_pad, title_rect.bottom + 10.0, card_rect.right - inner_pad, p_btn_y - 14.0);
+        let keep_off_w = 176.0;
+        let install_w = 136.0;
+        let (install_rect, keep_off_rect) = if matches!(prompt, WhisperPrompt::Installing { .. }) {
+            (None, RectF::xywh(card_rect.right - inner_pad - keep_off_w, p_btn_y, keep_off_w, p_btn_h))
+        } else {
+            let install_rect = RectF::xywh(card_rect.right - inner_pad - install_w, p_btn_y, install_w, p_btn_h);
+            let keep_off_rect = RectF::xywh(install_rect.left - 12.0 - keep_off_w, p_btn_y, keep_off_w, p_btn_h);
+            (Some(install_rect), keep_off_rect)
+        };
+        WhisperPromptLayout {
+            backdrop_rect: RectF::xywh(0.0, 0.0, width, height),
+            card_rect,
+            title_rect,
+            body_rect,
+            install_rect,
+            keep_off_rect,
+        }
+    });
 
     SetupLayout {
         width,
@@ -922,6 +1135,7 @@ fn compute_layout(sources: &[Source], state: &SetupUiState, width: f32, height: 
         option_buttons,
         cancel_rect,
         start_rect,
+        whisper_prompt,
     }
 }
 
@@ -1245,5 +1459,184 @@ mod tests {
         }
         session.handle(SetupEvent::KeyDown(SetupKey::Digit3), now);
         assert_eq!(session.state().focus, FocusTarget::Tab(SetupTab::Audio));
+    }
+
+    fn new_session_without_whisper(
+        sources: &[Source],
+        initial: Option<usize>,
+        checks: SetupChecks,
+    ) -> (SetupSession<'_>, Instant) {
+        let now = Instant::now();
+        let session = SetupSession::with_whisper(
+            sources,
+            initial,
+            checks,
+            false,
+            now + Duration::from_secs(60),
+            DEFAULT_WIDTH,
+            DEFAULT_HEIGHT,
+        );
+        (session, now)
+    }
+
+    #[test]
+    fn missing_whisper_with_transcript_on_opens_prompt_blocks_background_and_keep_off_allows_confirm() {
+        let sources = sample_sources(2);
+        let (mut session, now) = new_session_without_whisper(&sources, Some(0), SetupChecks::default());
+        assert_eq!(session.state().whisper_prompt, Some(WhisperPrompt::Missing));
+        assert_eq!(session.state().focus, FocusTarget::WhisperKeepOff);
+        assert_eq!(session.option_tooltip(), None);
+
+        // Background controls (Start, option buttons, cards) are blocked while prompt is open.
+        let start_rect = session.layout().start_rect;
+        assert_eq!(session.layout().hit_test(start_rect.left + 8.0, start_rect.top + 8.0), None);
+        assert_eq!(session.confirm_now(now).outcome, None);
+
+        let prompt = session.layout().whisper_prompt.unwrap();
+        let keep_off = prompt.keep_off_rect;
+        assert_eq!(
+            session.layout().hit_test(keep_off.left + 8.0, keep_off.top + 8.0),
+            Some(HitTarget::WhisperKeepOff)
+        );
+        let fx = click(&mut session, keep_off.left + 8.0, keep_off.top + 8.0, now);
+        assert!(fx.redraw);
+        assert!(!fx.cancel_whisper_install);
+        assert_eq!(session.state().whisper_prompt, None);
+        assert!(!session.state().checks.save_transcript);
+        assert_eq!(session.state().focus, FocusTarget::Cancel);
+
+        let done = click(&mut session, start_rect.left + 8.0, start_rect.top + 8.0, now);
+        let Some(SetupOutcome::Confirmed(answer)) = done.outcome else {
+            panic!("expected Confirmed, got {done:?}");
+        };
+        assert!(!answer.save_transcript);
+    }
+
+    #[test]
+    fn missing_whisper_with_transcript_off_opens_prompt_only_on_toggle_and_escape_dismisses_once() {
+        let sources = sample_sources(2);
+        let checks = SetupChecks { save_transcript: false, ..SetupChecks::default() };
+        let (mut session, now) = new_session_without_whisper(&sources, Some(0), checks);
+        assert_eq!(session.state().whisper_prompt, None);
+
+        let tx_rect = session
+            .layout()
+            .option_buttons
+            .iter()
+            .find(|c| c.control == OptionControl::SaveTranscript)
+            .unwrap()
+            .rect;
+        let fx = click(&mut session, tx_rect.left + 8.0, tx_rect.top + 8.0, now);
+        assert!(fx.redraw);
+        assert_eq!(session.state().whisper_prompt, Some(WhisperPrompt::Missing));
+        assert!(!session.state().checks.save_transcript);
+
+        // First Escape dismisses the Whisper prompt without cancelling Capture Setup.
+        let fx = session.handle(SetupEvent::KeyDown(SetupKey::Escape), now);
+        assert_eq!(fx.outcome, None);
+        assert_eq!(session.state().whisper_prompt, None);
+        assert!(!session.state().checks.save_transcript);
+        assert_eq!(session.state().focus, FocusTarget::Cancel);
+
+        // Second Escape cancels Capture Setup as usual.
+        let fx = session.handle(SetupEvent::KeyDown(SetupKey::Escape), now);
+        assert_eq!(fx.outcome, Some(SetupOutcome::Cancelled));
+    }
+
+    #[test]
+    fn whisper_install_flow_transitions_through_installing_success_and_failure_retry() {
+        let sources = sample_sources(2);
+        let (mut session, now) = new_session_without_whisper(&sources, Some(0), SetupChecks::default());
+        let install_rect = session.layout().whisper_prompt.unwrap().install_rect.unwrap();
+
+        let fx = click(&mut session, install_rect.left + 8.0, install_rect.top + 8.0, now);
+        assert!(fx.start_whisper_install);
+        assert!(fx.redraw);
+        assert_eq!(
+            session.state().whisper_prompt,
+            Some(WhisperPrompt::Installing { status: "Starting Whisper installer...".into() })
+        );
+        assert_eq!(session.layout().whisper_prompt.unwrap().install_rect, None);
+
+        let fx = session.set_whisper_install_status("Downloading ggml-tiny-q5_1.bin (~32 MB)...".into());
+        assert!(fx.redraw);
+        assert_eq!(
+            session.state().whisper_prompt,
+            Some(WhisperPrompt::Installing { status: "Downloading ggml-tiny-q5_1.bin (~32 MB)...".into() })
+        );
+
+        // Failure shows error with Retry and Keep transcription off.
+        let fx = session.finish_whisper_install(Err("Network error".into()));
+        assert!(fx.redraw);
+        assert_eq!(
+            session.state().whisper_prompt,
+            Some(WhisperPrompt::Failed { error: "Network error".into() })
+        );
+        let retry_rect = session.layout().whisper_prompt.unwrap().install_rect.unwrap();
+        let fx = click(&mut session, retry_rect.left + 8.0, retry_rect.top + 8.0, now);
+        assert!(fx.start_whisper_install);
+
+        // Success enables transcription, marks installed, and closes the prompt.
+        let fx = session.finish_whisper_install(Ok(()));
+        assert!(fx.redraw);
+        assert!(session.state().whisper_installed);
+        assert!(session.state().checks.save_transcript);
+        assert_eq!(session.state().whisper_prompt, None);
+
+        let start_rect = session.layout().start_rect;
+        let done = click(&mut session, start_rect.left + 8.0, start_rect.top + 8.0, now);
+        let Some(SetupOutcome::Confirmed(answer)) = done.outcome else {
+            panic!("expected Confirmed, got {done:?}");
+        };
+        assert!(answer.save_transcript);
+    }
+
+    #[test]
+    fn cancelling_installing_prompt_emits_cancel_and_ignores_stale_completion() {
+        let sources = sample_sources(2);
+        let (mut session, now) = new_session_without_whisper(&sources, Some(0), SetupChecks::default());
+        let install_rect = session.layout().whisper_prompt.unwrap().install_rect.unwrap();
+        click(&mut session, install_rect.left + 8.0, install_rect.top + 8.0, now);
+
+        let keep_off = session.layout().whisper_prompt.unwrap().keep_off_rect;
+        let fx = click(&mut session, keep_off.left + 8.0, keep_off.top + 8.0, now);
+        assert!(fx.cancel_whisper_install);
+        assert_eq!(session.state().whisper_prompt, None);
+        assert!(!session.state().checks.save_transcript);
+
+        // Stale completion after user already chose Keep transcription off is ignored.
+        let stale = session.finish_whisper_install(Ok(()));
+        assert_eq!(stale, SetupEffects::default());
+        assert!(!session.state().whisper_installed);
+        assert!(!session.state().checks.save_transcript);
+    }
+
+    #[test]
+    fn keyboard_navigation_and_compact_layout_work_inside_whisper_prompt() {
+        let sources = sample_sources(2);
+        let (mut session, now) = new_session_without_whisper(&sources, Some(0), SetupChecks::default());
+        assert_eq!(session.state().focus, FocusTarget::WhisperKeepOff);
+
+        session.handle(SetupEvent::KeyDown(SetupKey::Tab { reverse: false }), now);
+        assert_eq!(session.state().focus, FocusTarget::WhisperInstall);
+
+        session.handle(SetupEvent::KeyDown(SetupKey::Left), now);
+        assert_eq!(session.state().focus, FocusTarget::WhisperKeepOff);
+
+        session.handle(SetupEvent::KeyDown(SetupKey::Right), now);
+        assert_eq!(session.state().focus, FocusTarget::WhisperInstall);
+
+        let fx = session.handle(SetupEvent::KeyDown(SetupKey::Enter), now);
+        assert!(fx.start_whisper_install);
+        assert_eq!(session.state().focus, FocusTarget::WhisperKeepOff);
+
+        for (w, h) in [(640.0, 400.0), (680.0, 520.0), (DEFAULT_WIDTH, DEFAULT_HEIGHT)] {
+            session.handle(SetupEvent::Resize { width: w, height: h }, now);
+            let prompt = session.layout().whisper_prompt.unwrap();
+            assert!(prompt.card_rect.left >= 0.0 && prompt.card_rect.right <= w);
+            assert!(prompt.card_rect.top >= 0.0 && prompt.card_rect.bottom <= h);
+            assert!(prompt.keep_off_rect.right <= prompt.card_rect.right);
+            assert!(prompt.keep_off_rect.bottom <= prompt.card_rect.bottom);
+        }
     }
 }

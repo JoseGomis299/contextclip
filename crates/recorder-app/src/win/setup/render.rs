@@ -26,8 +26,8 @@ use windows::Win32::Graphics::{
         DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
         DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_REGULAR,
         DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-        DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TRIMMING,
-        DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+        DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
         DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory, IDWriteFactory,
         IDWriteTextFormat,
     },
@@ -58,7 +58,8 @@ use windows_numerics::{Matrix3x2, Vector2};
 use crate::camera::{CameraFrame, render_camera_window};
 use crate::control::shown;
 use crate::setup_ui::{
-    CardLayout, FocusTarget, HitTarget, OptionControl, RectF, SetupLayout, SetupTab, SetupUiState, camera_preview_rect,
+    CardLayout, FocusTarget, HitTarget, OptionControl, RectF, SetupLayout, SetupTab, SetupUiState,
+    WhisperPrompt, WhisperPromptLayout, camera_preview_rect,
 };
 use crate::sources::{AudioOnlyMode, ScreenRect, Source, SourceKind};
 use crate::theme;
@@ -69,6 +70,7 @@ use super::preview::{CardPreview, PreviewPool, PreviewStatus, Thumbnail, fit};
 const BG_CHROME: D2D1_COLOR_F = solid(theme::SHELL);
 const BG_BODY: D2D1_COLOR_F = solid(theme::WORK_AREA);
 const BG_WELL: D2D1_COLOR_F = solid(theme::WELL);
+const BG_BACKDROP: D2D1_COLOR_F = rgba(theme::WELL, 0.72);
 const BG_PILL: D2D1_COLOR_F = solid(theme::CONTROL);
 const BG_HOVER: D2D1_COLOR_F = solid(theme::HOVER);
 const BG_SELECTED: D2D1_COLOR_F = solid(theme::SELECTED);
@@ -131,6 +133,7 @@ struct TextFormats {
     button: IDWriteTextFormat,
     center_muted: IDWriteTextFormat,
     audio_title: IDWriteTextFormat,
+    prompt_body: IDWriteTextFormat,
 }
 
 pub(super) struct Renderer {
@@ -397,6 +400,9 @@ impl Renderer {
             self.draw_tabs(state, layout);
             self.draw_viewport(sources, state, layout, previews, &live_bitmaps, camera_bitmap.as_ref());
             self.draw_footer(sources, state, layout);
+            if let (Some(prompt), Some(prompt_layout)) = (&state.whisper_prompt, layout.whisper_prompt) {
+                self.draw_whisper_prompt(prompt, prompt_layout, state);
+            }
 
             self.ctx.EndDraw(None, None)?;
             self.swap_chain.Present(1, DXGI_PRESENT(0)).ok()?;
@@ -1099,6 +1105,73 @@ impl Renderer {
             }
         }
     }
+
+    unsafe fn draw_whisper_prompt(
+        &self,
+        prompt: &WhisperPrompt,
+        layout: WhisperPromptLayout,
+        state: &SetupUiState,
+    ) {
+        unsafe {
+            self.fill_rect(layout.backdrop_rect, BG_BACKDROP);
+            self.fill_round(layout.card_rect, 12.0, BG_CHROME);
+            self.stroke_round(layout.card_rect, 12.0, 1.0, BORDER);
+
+            let (title, body, install_label) = match prompt {
+                WhisperPrompt::Missing => (
+                    "Whisper is not installed",
+                    "Transcription requires local Whisper. Install it now, or keep transcription off.",
+                    Some("Install Whisper"),
+                ),
+                WhisperPrompt::Installing { status } => (
+                    "Installing Whisper…",
+                    status.as_str(),
+                    None,
+                ),
+                WhisperPrompt::Failed { error } => (
+                    "Whisper installation failed",
+                    error.as_str(),
+                    Some("Retry install"),
+                ),
+            };
+
+            self.draw_text(title, &self.fonts.title, layout.title_rect, TEXT_PRIMARY);
+            self.draw_text(body, &self.fonts.prompt_body, layout.body_rect, TEXT_SECONDARY);
+
+            let keep_hover = state.hover == Some(HitTarget::WhisperKeepOff);
+            let keep_pressed = keep_hover && state.pressed == Some(HitTarget::WhisperKeepOff);
+            let keep_bg = if keep_pressed {
+                BG_WELL
+            } else if keep_hover {
+                BG_HOVER
+            } else {
+                BG_PILL
+            };
+            self.fill_round(layout.keep_off_rect, 8.0, keep_bg);
+            self.stroke_round(layout.keep_off_rect, 8.0, 1.0, BORDER);
+            self.draw_text("Keep transcription off", &self.fonts.button, layout.keep_off_rect, TEXT_PRIMARY);
+            if state.focus == FocusTarget::WhisperKeepOff {
+                self.draw_focus_ring(layout.keep_off_rect, 2.0, 9.5);
+            }
+
+            if let (Some(install_rect), Some(label)) = (layout.install_rect, install_label) {
+                let install_hover = state.hover == Some(HitTarget::WhisperInstall);
+                let install_pressed = install_hover && state.pressed == Some(HitTarget::WhisperInstall);
+                let install_bg = if install_pressed {
+                    BG_START_PRESSED
+                } else if install_hover {
+                    BG_START_HOVER
+                } else {
+                    BG_START
+                };
+                self.fill_round(install_rect, 8.0, install_bg);
+                self.draw_text(label, &self.fonts.button, install_rect, TEXT_PRIMARY);
+                if state.focus == FocusTarget::WhisperInstall {
+                    self.draw_focus_ring(install_rect, 2.0, 9.5);
+                }
+            }
+        }
+    }
 }
 
 /// Card status worth showing: why a source cannot be previewed, never loading.
@@ -1171,6 +1244,7 @@ impl TextFormats {
             button: make(DWRITE_FONT_WEIGHT_SEMI_BOLD, 12.5, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
             center_muted: make(DWRITE_FONT_WEIGHT_MEDIUM, 14.0, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true)?,
             audio_title: make(DWRITE_FONT_WEIGHT_SEMI_BOLD, 15.0, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
+            prompt_body: make(DWRITE_FONT_WEIGHT_REGULAR, 13.0, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, true)?,
         })
     }
 }

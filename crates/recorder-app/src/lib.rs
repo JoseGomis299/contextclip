@@ -29,5 +29,6 @@ mod theme;
 pub mod toolbar;
 pub mod tooltip;
 pub mod transcription;
+pub mod whisper_install;
 #[cfg(windows)]
 pub mod win;

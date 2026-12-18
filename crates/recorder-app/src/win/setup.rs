@@ -35,6 +35,7 @@ use crate::setup_ui::{
 };
 use crate::sources::{ScreenRect, Source};
 use crate::theme;
+use crate::whisper_install::{self, InstallUpdate, WhisperInstaller};
 use recorder_interaction::Size;
 
 use super::{camera::CameraCapture, desktop, instance, tooltip::Tooltip};
@@ -62,6 +63,7 @@ struct Modal<'a> {
     camera_capture: RefCell<Option<Result<CameraCapture, String>>>,
     camera_sequence: Cell<u64>,
     preview: RefCell<Option<preview::PreviewPool>>,
+    whisper_installer: RefCell<Option<WhisperInstaller>>,
     picker_excluded: Cell<bool>,
     tracking_mouse: Cell<bool>,
     dirty: Cell<bool>,
@@ -210,6 +212,17 @@ impl<'a> Modal<'a> {
                 }
             }
         }
+        if effects.cancel_whisper_install
+            && let Some(installer) = self.whisper_installer.borrow_mut().take()
+        {
+            installer.cancel();
+        }
+        if effects.start_whisper_install {
+            if let Some(prev) = self.whisper_installer.borrow_mut().take() {
+                prev.cancel();
+            }
+            *self.whisper_installer.borrow_mut() = Some(WhisperInstaller::start());
+        }
         if effects.visible_sources_changed {
             self.sync_visible_previews();
         }
@@ -221,6 +234,27 @@ impl<'a> Modal<'a> {
         } else if effects.redraw {
             self.sync_camera(hwnd);
             self.sync_tooltip(hwnd);
+        }
+    }
+
+    fn poll_whisper_install(&self, hwnd: HWND) {
+        let updates = {
+            let mut slot = self.whisper_installer.borrow_mut();
+            let Some(installer) = slot.as_ref() else {
+                return;
+            };
+            let updates = installer.poll();
+            if updates.iter().any(|u| matches!(u, InstallUpdate::Finished(_))) {
+                slot.take();
+            }
+            updates
+        };
+        for update in updates {
+            let effects = match update {
+                InstallUpdate::Status(status) => self.session.borrow_mut().set_whisper_install_status(status),
+                InstallUpdate::Finished(result) => self.session.borrow_mut().finish_whisper_install(result),
+            };
+            self.apply_effects(hwnd, effects);
         }
     }
 
@@ -242,11 +276,25 @@ impl<'a> Modal<'a> {
         if !self.is_running() {
             return;
         }
+        match outcome {
+            SetupOutcome::Cancelled => {
+                if let Some(installer) = self.whisper_installer.borrow_mut().take() {
+                    installer.cancel();
+                }
+            }
+            SetupOutcome::TimedOut | SetupOutcome::Confirmed(_) => {
+                // Drop without cancelling so an in-progress install can finish in the background.
+                self.whisper_installer.borrow_mut().take();
+            }
+        }
         *self.outcome.borrow_mut() = Some(outcome);
         self.close(hwnd);
     }
 
     fn fail(&self, hwnd: HWND) {
+        if let Some(installer) = self.whisper_installer.borrow_mut().take() {
+            installer.cancel();
+        }
         self.failed.set(true);
         self.close(hwnd);
     }
@@ -266,12 +314,32 @@ pub(super) fn ask(
     deadline: Instant,
     camera: PreviewCamera<'_>,
 ) -> Result<SetupAnswer, Decision> {
+    ask_with_whisper(owner, sources, initial, checks, whisper_install::is_whisper_installed(), deadline, camera)
+}
+
+fn ask_with_whisper(
+    owner: HWND,
+    sources: &[Source],
+    initial: Option<usize>,
+    checks: SetupChecks,
+    whisper_installed: bool,
+    deadline: Instant,
+    camera: PreviewCamera<'_>,
+) -> Result<SetupAnswer, Decision> {
     if Instant::now() >= deadline {
         return Err(Decision::TimedOut);
     }
     register_class();
 
-    let session = SetupSession::new(sources, initial, checks, deadline, DEFAULT_WIDTH, DEFAULT_HEIGHT);
+    let session = SetupSession::with_whisper(
+        sources,
+        initial,
+        checks,
+        whisper_installed,
+        deadline,
+        DEFAULT_WIDTH,
+        DEFAULT_HEIGHT,
+    );
     let modal = Modal {
         sources,
         session: RefCell::new(session),
@@ -282,6 +350,7 @@ pub(super) fn ask(
         camera_capture: RefCell::default(),
         camera_sequence: Cell::new(0),
         preview: RefCell::new(None),
+        whisper_installer: RefCell::new(None),
         picker_excluded: Cell::new(false),
         tracking_mouse: Cell::new(false),
         dirty: Cell::new(true),
@@ -571,6 +640,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             WM_TIMER if wparam.0 == TIMER => {
                 modal.dispatch(hwnd, SetupEvent::TimerTick);
                 if modal.is_running() {
+                    modal.poll_whisper_install(hwnd);
+                }
+                if modal.is_running() {
                     // A moved source window can bring the PiP onto or off it.
                     modal.sync_camera(hwnd);
                 }
@@ -775,6 +847,7 @@ mod tests {
             camera_capture: RefCell::default(),
             camera_sequence: Cell::new(0),
             preview: RefCell::new(None),
+            whisper_installer: RefCell::new(None),
             picker_excluded: Cell::new(false),
             tracking_mouse: Cell::new(false),
             dirty: Cell::new(false),
@@ -945,11 +1018,12 @@ mod tests {
         for index in 0..sources.len() {
             let timer = unsafe { SetTimer(None, 0, 120, Some(drive)) };
             assert_ne!(timer, 0);
-            let result = ask(
+            let result = ask_with_whisper(
                 HWND::default(),
                 &sources,
                 Some(index),
                 SetupChecks::default(),
+                true,
                 Instant::now() + Duration::from_secs(3),
                 PreviewCamera { device: None, placement: &|bounds| bounds },
             );
@@ -987,5 +1061,104 @@ mod tests {
         assert_eq!(result.err(), Some(Decision::TimedOut));
         let elapsed = started.elapsed();
         assert!(elapsed >= timeout && elapsed < Duration::from_secs(10), "{elapsed:?}");
+    }
+
+    #[test]
+    fn native_wnd_proc_missing_whisper_prompt_dismisses_and_confirms_with_transcript_off() {
+        use crate::setup_ui::{RectF, WhisperPrompt};
+
+        struct HiddenWindow(HWND);
+        impl Drop for HiddenWindow {
+            fn drop(&mut self) {
+                unsafe {
+                    if IsWindow(Some(self.0)).as_bool() {
+                        let _ = DestroyWindow(self.0);
+                    }
+                }
+            }
+        }
+
+        fn center_lparam(rect: RectF) -> LPARAM {
+            let x = ((rect.left + rect.right) * 0.5).round() as i16 as isize;
+            let y = ((rect.top + rect.bottom) * 0.5).round() as i16 as isize;
+            LPARAM((y << 16) | (x & 0xFFFF))
+        }
+
+        fn send_click(hwnd: HWND, rect: RectF) {
+            let lparam = center_lparam(rect);
+            unsafe {
+                let _ = SendMessageW(hwnd, WM_LBUTTONDOWN, Some(WPARAM(0)), Some(lparam));
+                let _ = SendMessageW(hwnd, WM_LBUTTONUP, Some(WPARAM(0)), Some(lparam));
+            }
+        }
+
+        register_class();
+        let sources = vec![Source {
+            handle: 10,
+            name: "Display 1".into(),
+            kind: SourceKind::Monitor { primary: true },
+            bounds: ScreenRect { x: 0, y: 0, width: 1920, height: 1080 },
+        }];
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let modal = Modal {
+            sources: &sources,
+            session: RefCell::new(SetupSession::with_whisper(
+                &sources,
+                Some(0),
+                SetupChecks::default(),
+                false,
+                deadline,
+                DEFAULT_WIDTH,
+                DEFAULT_HEIGHT,
+            )),
+            dpi: Cell::new(96.0),
+            renderer: RefCell::new(None),
+            tooltip: RefCell::default(),
+            camera: PreviewCamera { device: None, placement: &|b| b },
+            camera_capture: RefCell::default(),
+            camera_sequence: Cell::new(0),
+            preview: RefCell::new(None),
+            whisper_installer: RefCell::new(None),
+            picker_excluded: Cell::new(false),
+            tracking_mouse: Cell::new(false),
+            dirty: Cell::new(false),
+            outcome: RefCell::new(None),
+            failed: Cell::new(false),
+        };
+
+        let hwnd = HiddenWindow(unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                SETUP_CLASS,
+                w!("TestWhisperPrompt"),
+                WS_POPUP,
+                0,
+                0,
+                DEFAULT_WIDTH as i32,
+                DEFAULT_HEIGHT as i32,
+                None,
+                None,
+                Some(instance()),
+                Some((&modal as *const Modal<'_>).cast()),
+            )
+            .expect("hidden setup window")
+        });
+
+        modal.dpi.set(96.0);
+        modal.dispatch(hwnd.0, SetupEvent::Resize { width: DEFAULT_WIDTH, height: DEFAULT_HEIGHT });
+        assert_eq!(modal.session.borrow().state().whisper_prompt, Some(WhisperPrompt::Missing));
+
+        let keep_off = modal.session.borrow().layout().whisper_prompt.unwrap().keep_off_rect;
+        send_click(hwnd.0, keep_off);
+        assert_eq!(modal.session.borrow().state().whisper_prompt, None);
+        assert!(!modal.session.borrow().state().checks.save_transcript);
+
+        let start_rect = modal.session.borrow().layout().start_rect;
+        send_click(hwnd.0, start_rect);
+        let outcome = modal.outcome.borrow().clone();
+        let Some(SetupOutcome::Confirmed(answer)) = outcome else {
+            panic!("expected Confirmed, got {outcome:?}");
+        };
+        assert!(!answer.save_transcript);
     }
 }
