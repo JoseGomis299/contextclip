@@ -559,7 +559,8 @@ fn screenshot_preview_exposes_the_single_saved_crop() {
     rig.backend.handle(Request::ToggleRecording).unwrap();
     let Ok(Outcome::PickRegion(frame)) = rig.backend.handle(Request::Screenshot) else { panic!("no frame") };
     let region = PixelRect { x: 1, y: 0, width: 3, height: 2 };
-    let (size, pixels) = rig.backend.save_screenshot_with_pixels(RegionCapture { frame, region }).unwrap();
+    let (size, pixels, number) = rig.backend.save_screenshot_with_pixels(RegionCapture { frame, region }).unwrap();
+    assert_eq!(number, 1);
     assert_eq!(size, Size::new(3, 2).unwrap());
     assert_eq!(pixels, [1, 0, 9, 255, 2, 0, 9, 255, 3, 0, 9, 255, 1, 1, 9, 255, 2, 1, 9, 255, 3, 1, 9, 255]);
     rig.backend.handle(Request::ToggleRecording).unwrap();

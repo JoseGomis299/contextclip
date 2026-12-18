@@ -725,8 +725,8 @@ impl<M: Media> RecordingSession<M> {
     }
 
     /// Saves the screenshot and returns the very same cropped BGRA pixels for
-    /// the in-app notice, only after the library has published the screenshot.
-    pub fn save_screenshot_with_pixels(&mut self, capture: RegionCapture<Vec<u8>>) -> Result<(Size, Vec<u8>), Refusal> {
+    /// the in-app notice, together with the number assigned by the library.
+    pub fn save_screenshot_with_pixels(&mut self, capture: RegionCapture<Vec<u8>>) -> Result<(Size, Vec<u8>, u32), Refusal> {
         let id = self.active.as_ref().ok_or(Refusal::NotRecording)?.package.id();
         let r = capture.region;
         let pixels = crop_bgra(&capture.frame, r)
@@ -734,10 +734,10 @@ impl<M: Media> RecordingSession<M> {
         let png = self.media.encode_png(r.width, r.height, &pixels)
             .map_err(|e| err(format!("screenshot not saved: {e}")))?;
         let region = PixelRegion { x: r.x, y: r.y, width: r.width, height: r.height };
-        self.library
+        let saved = self.library
             .add_screenshot(id, capture.frame.media_time, region, &png)
             .map_err(|error| err(format!("screenshot not saved: {error}")))?;
-        Ok((Size::new(r.width, r.height).expect("valid crop"), pixels))
+        Ok((Size::new(r.width, r.height).expect("valid crop"), pixels, saved.number))
     }
 
     /// Replaces the webcam Picture-in-Picture / fullscreen layer sent to the

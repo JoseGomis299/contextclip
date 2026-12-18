@@ -23,6 +23,7 @@ const MARGIN: u32 = 16;
 const PADDING: u32 = 10;
 const HEADER: u32 = 36;
 const CLOSE_SIZE: u32 = 26;
+const MAX_ATTACHED_SCREENSHOTS: u32 = 6;
 const PREVIEW_WELL: [u8; 4] = theme::bgra(theme::WELL, 255);
 
 pub(super) struct ScreenshotNotice {
@@ -32,14 +33,14 @@ pub(super) struct ScreenshotNotice {
 }
 
 impl ScreenshotNotice {
-    pub(super) fn show(area: ScreenRect, crop: Size, bgra: &[u8]) -> Result<Option<Self>> {
+    pub(super) fn show(area: ScreenRect, crop: Size, bgra: &[u8], number: u32) -> Result<Option<Self>> {
         let Some(bounds) = card_bounds(area) else { return Ok(None) };
         let overlay = Overlay::create(Kind::ScreenshotNotice, bounds)?;
         let size = overlay.size();
         let close = close_button(size);
         let mut dib = Dib::new(size, None)?;
         paint_card(size, close, crop, bgra, dib.pixels_mut());
-        draw_title(&mut dib, close.x)?;
+        draw_header(&mut dib, close.x, number)?;
         overlay.present_dib(&dib, None)?;
         Ok(Some(Self { overlay, close, deadline: Instant::now() + DISPLAY_FOR }))
     }
@@ -141,18 +142,31 @@ fn pixel_offset(width: u32, x: u32, y: u32) -> usize {
     (y as usize * width as usize + x as usize) * 4
 }
 
-fn draw_title(dib: &mut Dib, close_x: i32) -> Result<()> {
+fn attachment_label(number: u32) -> String {
+    if number <= MAX_ATTACHED_SCREENSHOTS {
+        format!("{number}/{MAX_ATTACHED_SCREENSHOTS} for /rec")
+    } else {
+        "Not attached by /rec".into()
+    }
+}
+
+fn draw_header(dib: &mut Dib, close_x: i32, number: u32) -> Result<()> {
     let dc = dib.dc();
-    let mut text: Vec<u16> = "Screenshot saved".encode_utf16().collect();
-    let mut rect = RECT { left: PADDING as i32, top: 0, right: close_x - 4, bottom: HEADER as i32 };
-    // SAFETY: `dc` is owned by this DIB; the stock font is owned by GDI,
-    // and the title and rectangle live through the synchronous draw.
+    let label = attachment_label(number);
+    let line_height = HEADER as i32 / 2;
+    // SAFETY: the DIB owns `dc`, GDI owns the font, and each text buffer and
+    // rectangle live through their synchronous draw.
     unsafe {
         let _ = SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT));
         let _ = SetBkMode(dc, TRANSPARENT);
-        let _ = SetTextColor(dc, theme::colorref(theme::TEXT));
-        if DrawTextW(dc, &mut text, &mut rect, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX) == 0 {
-            return Err(Error::from_win32());
+        for (row, (line, color)) in [("Screenshot saved", theme::TEXT), (label.as_str(), theme::MUTED)].into_iter().enumerate() {
+            let top = row as i32 * line_height;
+            let mut rect = RECT { left: PADDING as i32, top, right: close_x - 4, bottom: top + line_height };
+            let mut text: Vec<u16> = line.encode_utf16().collect();
+            let _ = SetTextColor(dc, theme::colorref(color));
+            if DrawTextW(dc, &mut text, &mut rect, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX) == 0 {
+                return Err(Error::from_win32());
+            }
         }
         GdiFlush().ok()?;
     }
@@ -166,6 +180,16 @@ fn draw_title(dib: &mut Dib, close_x: i32) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn screenshot_notice_reports_the_rec_attachment_limit_without_blocking_saves() {
+        assert_eq!(attachment_label(1), "1/6 for /rec");
+        assert_eq!(attachment_label(6), "6/6 for /rec");
+        assert_eq!(attachment_label(7), "Not attached by /rec");
+        let pi_staging = include_str!("../../../../extensions/pi-video-prompting/staging.ts");
+        assert!(pi_staging.lines().any(|line| line == format!("const MAX_ATTACHED_SCREENSHOTS = {MAX_ATTACHED_SCREENSHOTS};")));
+
+    }
 
     #[test]
     fn screenshot_notice_fits_the_work_area_and_only_the_close_button_dismisses() {
@@ -201,7 +225,7 @@ mod tests {
         assert_eq!(pixels[pixel(52, 36)..][..4], [0, 0, 117, 255]);
         assert_eq!(pixels[pixel(95, 57)..][..4], [97, 47, 117, 255]);
         assert_eq!(pixels[pixel(96, 57)..][..4], [24, 23, 23, 255]);
-        draw_title(&mut dib, close.x).unwrap();
+        draw_header(&mut dib, close.x, 1).unwrap();
         let pixels = dib.pixels_mut();
         assert!((1..HEADER).any(|y| {
             pixels[pixel(PADDING, y)..pixel(close.x as u32 - 4, y)]
