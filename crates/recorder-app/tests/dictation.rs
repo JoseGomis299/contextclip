@@ -146,9 +146,13 @@ impl Session {
 }
 
 fn pcm(sink: &AudioSink, samples: Vec<f32>) {
+    pcm_at_rate(sink, 1000, samples);
+}
+
+fn pcm_at_rate(sink: &AudioSink, sample_rate: u32, samples: Vec<f32>) {
     sink(AudioEvent::Chunk(AudioChunk {
         source: AudioSource::Microphone,
-        sample_rate: 1000,
+        sample_rate,
         channels: 1,
         samples,
         media_time: Duration::ZERO,
@@ -216,7 +220,7 @@ fn pause_releases_mic_before_inference_drains_then_resume_reuses_decoder() {
     session.record(r#"{"type":"paused"}"#);
     session.send(PAUSE); // Duplicate pause cannot produce another record.
     let sink = session.start();
-    pcm(&sink, vec![0.0; 600]);
+    pcm_at_rate(&sink, 2000, vec![0.0; 1200]); // a new turn can negotiate a new rate
     drop(sink);
     session.send(PAUSE);
     session.stopped.recv_timeout(WAIT).unwrap();
@@ -230,13 +234,26 @@ fn monologue_is_partitioned_once_and_whitespace_is_not_emitted() {
     let (decoded, decoding) = mpsc::channel();
     let mut session = Session::new(move |samples, _, _| {
         decoded.send(samples.len()).unwrap();
-        Ok(if samples.len() == 4000 { "sí\nvale" } else { " \t " }.into())
+        Ok(match samples.len() {
+            301 => "intro",
+            4000 => "sí\nvale",
+            _ => " \t ",
+        }.into())
     });
     let sink = session.start();
-    pcm(&sink, vec![0.5; 8_123]);
+    // Settle an intro to pace arrival, leaving 123 speech frames buffered.
+    // Each later 4 s packet must split mid-packet rather than at its edge.
+    let mut intro = vec![0.5];
+    intro.extend([0.0; 300]);
+    intro.extend([0.5; 123]);
+    pcm(&sink, intro);
+    session.record(r#"{"type":"text","text":"intro"}"#);
+    assert_eq!(decoding.recv_timeout(WAIT).unwrap(), 301);
+    for _ in 0..2 {
+        pcm(&sink, vec![0.5; 4000]);
+        session.record(r#"{"type":"text","text":"sí\nvale"}"#);
+    }
     drop(sink);
-    session.record(r#"{"type":"text","text":"sí\nvale"}"#);
-    session.record(r#"{"type":"text","text":"sí\nvale"}"#);
     session.send(PAUSE);
     session.stopped.recv_timeout(WAIT).unwrap();
     session.record(r#"{"type":"paused"}"#);
@@ -268,7 +285,7 @@ fn close_and_eof_stop_capture_and_cancel_inference() {
             result
         });
         let sink = session.start();
-        pcm(&sink, vec![0.5; 6000]);
+        pcm(&sink, vec![0.5; 4000]);
         decoding.recv_timeout(WAIT).unwrap();
         let stopped = std::mem::replace(&mut session.stopped, mpsc::channel().1);
         session.finish(close);
@@ -279,23 +296,174 @@ fn close_and_eof_stop_capture_and_cancel_inference() {
 }
 
 #[test]
-fn capture_overflow_ends_session_with_an_error_instead_of_silent_loss() {
+fn one_window_of_short_packets_drains_in_order_after_busy_decoder() {
+    let (decoded, decoding) = mpsc::channel();
+    let (release, gate) = mpsc::channel();
+    let gate = Mutex::new(gate);
+    let mut session = Session::new(move |samples, rate, _| {
+        assert_eq!(rate, 1000);
+        decoded.send(samples.to_vec()).unwrap();
+        gate.lock().unwrap().recv_timeout(WAIT).unwrap();
+        Ok(if samples[0] == 0.5 { "first" } else { "second" }.into())
+    });
+    let sink = session.start();
+    let first = vec![0.5; 4000];
+    pcm(&sink, first.clone());
+    assert_eq!(decoding.recv_timeout(WAIT).unwrap(), first);
+
+    let mut pending = Vec::new();
+    for i in 0..400 {
+        let packet = vec![0.125 + i as f32 / 1000.0; 10]; // 10 ms each
+        pending.extend_from_slice(&packet);
+        pcm(&sink, packet);
+    }
+    for _ in 0..4097 {
+        pcm(&sink, Vec::new());
+    }
+    assert_eq!(session.stopped.try_recv(), Err(mpsc::TryRecvError::Empty));
+    session.send(PAUSE);
+    session.stopped.recv_timeout(WAIT).unwrap();
+    assert_eq!(session.output.try_recv(), Err(mpsc::TryRecvError::Empty));
+    drop(sink);
+    release.send(()).unwrap();
+    session.record(r#"{"type":"text","text":"first"}"#);
+    assert_eq!(decoding.recv_timeout(WAIT).unwrap(), pending);
+    release.send(()).unwrap();
+    session.record(r#"{"type":"text","text":"second"}"#);
+    session.record(r#"{"type":"paused"}"#);
+    assert_eq!(decoding.try_recv(), Err(mpsc::TryRecvError::Empty));
+    session.finish(true);
+}
+
+fn assert_window_boundary(rate: u32, packets: impl IntoIterator<Item = usize>, over: bool) {
+    let (decoded, decoding) = mpsc::channel();
+    let (release, gate) = mpsc::channel();
+    let gate = Mutex::new(gate);
+    let mut session = Session::new(move |samples, sample_rate, _| {
+        assert_eq!(sample_rate, rate);
+        decoded.send(samples.len()).unwrap();
+        if samples[0] == 0.5 {
+            gate.lock().unwrap().recv_timeout(WAIT).unwrap();
+            Ok("first".into())
+        } else {
+            Ok("queued".into())
+        }
+    });
+    let sink = session.start();
+    let mut phrase = vec![0.5; 10];
+    phrase.resize(10 + rate as usize * 300 / 1000, 0.0);
+    for packet in phrase.chunks(16_000) {
+        pcm_at_rate(&sink, rate, packet.to_vec());
+    }
+    assert_eq!(decoding.recv_timeout(WAIT).unwrap(), phrase.len());
+
+    for frames in packets {
+        pcm_at_rate(&sink, rate, vec![0.25; frames]);
+    }
+    // In the acceptance case pause stops the mic, but the backlog cannot be
+    // drained until the first decode is released. An overflow instead cancels it.
+    session.send(PAUSE);
+    session.stopped.recv_timeout(WAIT).unwrap();
+    drop(sink);
+    release.send(()).unwrap();
+    if over {
+        session.record(r#"{"type":"error","message":"Dictation audio could not keep up."}"#);
+        session.record(r#"{"type":"closed"}"#);
+        assert_eq!(session.output.recv_timeout(WAIT), Err(mpsc::RecvTimeoutError::Disconnected));
+        session.join.join().unwrap().unwrap();
+    } else {
+        session.record(r#"{"type":"text","text":"first"}"#);
+        assert_eq!(decoding.recv_timeout(WAIT).unwrap(), rate as usize * 4);
+        session.record(r#"{"type":"text","text":"queued"}"#);
+        session.record(r#"{"type":"paused"}"#);
+        session.finish(true);
+    }
+    assert_eq!(decoding.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+}
+
+#[test]
+fn single_pending_packet_is_limited_to_exactly_four_seconds() {
+    for extra in [0, 1] {
+        assert_window_boundary(8_000, [32_000 + extra], extra != 0);
+    }
+}
+
+#[test]
+fn fragmented_pending_audio_is_limited_to_exactly_four_seconds() {
+    for extra in [0, 1] {
+        // 3,940 packets. Rounding each 389-frame packet down to nanoseconds
+        // hides more than one 384 kHz frame across the entire backlog.
+        let packets = std::iter::repeat_n(389, 3939).chain([3729 + extra]);
+        assert_window_boundary(384_000, packets, extra != 0);
+    }
+}
+
+#[test]
+fn changing_the_sample_rate_during_capture_reports_a_mic_error() {
+    let mut session = Session::new(|_, rate, _| {
+        assert_eq!(rate, 1000);
+        Ok("first".into())
+    });
+    let sink = session.start();
+    pcm(&sink, vec![0.5; 4000]);
+    session.record(r#"{"type":"text","text":"first"}"#);
+    pcm_at_rate(&sink, 2000, vec![0.25; 20]);
+    session.stopped.recv_timeout(WAIT).unwrap();
+    session.record(r#"{"type":"error","message":"Microphone capture failed."}"#);
+    session.record(r#"{"type":"closed"}"#);
+    assert_eq!(session.output.recv_timeout(WAIT), Err(mpsc::RecvTimeoutError::Disconnected));
+    session.join.join().unwrap().unwrap();
+}
+
+fn assert_capture_overflow(rate: u32, fill: impl FnOnce(&AudioSink)) {
     let (entered, decoding) = mpsc::channel();
     let mut session = Session::new(move |_, _, cancel| {
         entered.send(()).unwrap();
         wait_for_cancellation(cancel)
     });
     let sink = session.start();
-    pcm(&sink, vec![0.5; 6000]);
+    let mut phrase = vec![0.5; 10];
+    phrase.resize(10 + (rate as usize * 300).div_ceil(1000), 0.0);
+    pcm_at_rate(&sink, rate, phrase);
     decoding.recv_timeout(WAIT).unwrap();
-    for _ in 0..512 {
-        pcm(&sink, vec![0.5; 50]);
-    }
-    drop(sink);
+    fill(&sink);
+    // Keep the callback and stdin alive: a fault must stop the session itself.
     session.stopped.recv_timeout(WAIT).unwrap();
     session.record(r#"{"type":"error","message":"Dictation audio could not keep up."}"#);
     let Session { output, join, .. } = session;
     record(&output, r#"{"type":"closed"}"#);
     assert_eq!(output.recv_timeout(WAIT), Err(mpsc::RecvTimeoutError::Disconnected));
     join.join().unwrap().unwrap();
+    drop(sink);
+}
+
+#[test]
+fn capture_overflow_ends_session_with_an_error_instead_of_silent_loss() {
+    assert_capture_overflow(1000, |sink| {
+        for _ in 0..80 {
+            pcm(sink, vec![0.5; 50]);
+        }
+        pcm(sink, vec![0.5]); // one frame over a full window, below the other limits
+    });
+}
+
+#[test]
+fn capture_overflow_counts_allocated_pcm_bytes() {
+    assert_capture_overflow(1000, |sink| {
+        for _ in 0..128 {
+            let mut samples = Vec::with_capacity(32_768);
+            samples.push(0.5);
+            pcm(sink, samples);
+        }
+        pcm(sink, vec![0.5]); // under a second of audio, but past 16 MiB
+    });
+}
+
+#[test]
+fn capture_overflow_bounds_tiny_packet_metadata() {
+    assert_capture_overflow(48_000, |sink| {
+        for _ in 0..4097 {
+            pcm_at_rate(sink, 48_000, vec![0.5]); // < 100 ms and < 17 KiB of samples total
+        }
+    });
 }

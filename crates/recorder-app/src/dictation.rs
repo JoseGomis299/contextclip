@@ -1,7 +1,7 @@
 //! Private, transient microphone dictation over a child's inherited pipes.
 
 use std::io::{self, BufRead, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, OnceLock, Weak};
 use std::thread::{self, JoinHandle};
@@ -10,11 +10,14 @@ use recorder_audio::{AudioChunk, AudioEvent, AudioSource};
 use serde::{Deserialize, Serialize};
 
 const MAX_REQUEST: usize = 1024;
-const PCM_PACKETS: usize = 128;
 const MAX_PACKET_SAMPLES: usize = 32_768;
 const MAX_SAMPLE_RATE: u32 = 384_000;
 // Match the existing preview profile's ~4 s windows (5.12 s audio context).
 const MAX_CHUNK_SECONDS: usize = 4;
+// While one window is decoding, queue another. Keep the old 16 MiB PCM
+// allocation ceiling and independently cap records (room for 1 ms packets).
+const PCM_PACKETS: usize = 4096;
+const PCM_SAMPLE_CAPACITY: u64 = 16 * 1024 * 1024 / size_of::<f32>() as u64;
 const QUIET_MS: usize = 300;
 const QUIET_PEAK: f32 = 0.008;
 const MIC_ERROR: &str = "Microphone capture failed.";
@@ -112,6 +115,51 @@ fn read_actions(mut input: impl BufRead, inbox: SyncSender<Event>) {
 pub type AudioSink = Box<dyn Fn(AudioEvent) + Send + Sync>;
 type PcmSender = SyncSender<Option<AudioChunk>>;
 
+#[derive(Default)]
+struct PcmBudget {
+    sample_rate: AtomicU32,
+    pending_frames: AtomicU64,
+    sample_capacity: AtomicU64,
+}
+
+impl PcmBudget {
+    fn reserve(&self, chunk: &AudioChunk) -> Result<(), &'static str> {
+        // WASAPI fixes the mix format for one capture. Check the rate before
+        // reserving so all pending frames are measured in the same units.
+        let rate = chunk.sample_rate;
+        if self.sample_rate.compare_exchange(0, rate, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err_and(|current| current != rate)
+        {
+            return Err(MIC_ERROR);
+        }
+        let frames = chunk.frames() as u64;
+        if !try_charge(&self.pending_frames, frames, u64::from(rate) * MAX_CHUNK_SECONDS as u64) {
+            return Err(PCM_OVERFLOW);
+        }
+        if !try_charge(&self.sample_capacity, chunk.samples.capacity() as u64, PCM_SAMPLE_CAPACITY) {
+            self.pending_frames.fetch_sub(frames, Ordering::Relaxed);
+            return Err(PCM_OVERFLOW);
+        }
+        Ok(())
+    }
+
+    fn release(&self, chunk: &AudioChunk) {
+        self.pending_frames.fetch_sub(chunk.frames() as u64, Ordering::Relaxed);
+        self.sample_capacity.fetch_sub(chunk.samples.capacity() as u64, Ordering::Relaxed);
+    }
+}
+
+fn try_charge(counter: &AtomicU64, amount: u64, limit: u64) -> bool {
+    let mut used = counter.load(Ordering::Relaxed);
+    while amount <= limit.saturating_sub(used) {
+        match counter.compare_exchange_weak(used, used + amount, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(current) => used = current,
+        }
+    }
+    false
+}
+
 struct Turn<M> {
     mic: Option<M>,
     // Only the capture callback owns the sender. Pause drains until it has
@@ -126,7 +174,7 @@ impl<M> Turn<M> {
     }
 }
 
-fn enqueue_pcm(event: AudioEvent, pcm: &PcmSender, fault: &Fault) {
+fn enqueue_pcm(event: AudioEvent, pcm: &PcmSender, budget: &PcmBudget, fault: &Fault) {
     if fault.message.get().is_some() {
         return;
     }
@@ -143,10 +191,23 @@ fn enqueue_pcm(event: AudioEvent, pcm: &PcmSender, fault: &Fault) {
         fault.signal(MIC_ERROR);
         return;
     }
+    if chunk.samples.is_empty() {
+        return;
+    }
     // Never block a WASAPI callback on inference. A live source cannot wait
     // for the decoder without risking loss in the driver; fail visibly instead.
-    if matches!(pcm.try_send(Some(chunk)), Err(TrySendError::Full(_))) {
-        fault.signal(PCM_OVERFLOW);
+    if let Err(message) = budget.reserve(&chunk) {
+        fault.signal(message);
+        return;
+    }
+    match pcm.try_send(Some(chunk)) {
+        Ok(()) => {}
+        Err(TrySendError::Full(Some(packet))) => {
+            budget.release(&packet);
+            fault.signal(PCM_OVERFLOW);
+        }
+        Err(TrySendError::Disconnected(Some(packet))) => budget.release(&packet),
+        Err(_) => unreachable!("capture sends only PCM packets"),
     }
 }
 
@@ -198,11 +259,15 @@ where
                     let callback_pcm = Arc::new(tx);
                     let pcm = Arc::downgrade(&callback_pcm);
                     let callback_fault = fault.clone();
-                    match open_mic(Box::new(move |event| enqueue_pcm(event, &callback_pcm, &callback_fault))) {
+                    let budget = Arc::new(PcmBudget::default());
+                    let callback_budget = budget.clone();
+                    match open_mic(Box::new(move |event| {
+                        enqueue_pcm(event, &callback_pcm, &callback_budget, &callback_fault);
+                    })) {
                         Ok(mic) => {
                             let (tx, cancel) = (inbox.clone(), cancel.clone());
                             let worker = thread::spawn(move || {
-                                let drained = transcribe(rx, &*decode, &cancel, &tx);
+                                let drained = transcribe(rx, &budget, &*decode, &cancel, &tx);
                                 let _ = tx.send(Event::Drained(drained));
                             });
                             turn = Some(Turn { mic: Some(mic), pcm, decoder: worker });
@@ -258,6 +323,7 @@ where
 
 fn transcribe(
     pcm: Receiver<Option<AudioChunk>>,
+    budget: &PcmBudget,
     decode: &impl Fn(&[f32], u32, &AtomicBool) -> Result<String, ()>,
     cancel: &AtomicBool,
     events: &SyncSender<Event>,
@@ -279,11 +345,10 @@ fn transcribe(
     };
     for packet in pcm {
         let Some(packet) = packet else { return Ok(()) };
+        // The worker now owns this packet, even if it stalls decoding some of it.
+        budget.release(&packet);
         if cancel.load(Ordering::Acquire) {
             return Ok(());
-        }
-        if rate != 0 && rate != packet.sample_rate {
-            return Err(MIC_ERROR); // WASAPI fixes the mix format for one capture.
         }
         rate = packet.sample_rate;
         let cap = rate as usize * MAX_CHUNK_SECONDS;

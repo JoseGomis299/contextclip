@@ -90,10 +90,13 @@ Malformed requests and redundant transitions are ignored. Failures use
 `{"type":"error","message":"…"}` without paths or audio/text content.
 If Whisper is unavailable or the microphone cannot open, the client can
 retry `start`; a capture, inference, or queue failure during a turn ends
-the session. The audio queue is bounded; overload is reported rather than
-silently dropping packets and continuing. A quiet interval (~300 ms at a
-fixed amplitude threshold) can end a phrase; continuous speech is split
-after at most four seconds of audio. This is not a word-boundary guarantee.
+the session. The queue holds at most four seconds of pending audio while
+inference is busy, with separate memory and packet-count limits. If the queue
+cannot accept more audio, the child reports
+`Dictation audio could not keep up.` and closes rather than silently dropping
+speech. A quiet interval (~300 ms at a fixed amplitude threshold) can end a
+phrase; continuous speech is split after at most four seconds of audio. This
+is not a word-boundary guarantee.
 Pause drains frames already accepted from WASAPI, not unread device buffers.
 
 ## AI control channel (MCP)
