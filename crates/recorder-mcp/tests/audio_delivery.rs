@@ -413,18 +413,16 @@ fn inline_rejects_an_unsupported_wav_before_approval() {
 }
 
 #[test]
-fn auto_inlines_only_for_gemini_cli() {
+fn auto_never_infers_audio_capability_from_client_identity() {
     let root = TempRoot::new();
     let narration = pcm16_wav(48_000, 2, &samples(48_000, 2, 3.0, tone));
     let id = audio_recording(root.path(), 3, Some(&narration), None);
     let args = json!({"id": id, "from_ms": 500, "to_ms": 1_500, "delivery": "auto"});
-
     let app = FakeApp::answering(Ok(true));
-    let gemini = call_as(root.path(), &app, GEMINI_CLI, "get_audio", args.clone());
-    assert_eq!(inline_samples(&gemini).len(), 16_000);
 
-    // Modern per-request clientInfo is honoured too.
-    let replies = exchange(root.path(), &app, &[json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {
+    let gemini = call_as(root.path(), &app, GEMINI_CLI, "get_audio", args.clone());
+    let other = call_as(root.path(), &app, "pi", "get_audio", args.clone());
+    let modern = exchange(root.path(), &app, &[json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {
         "name": "get_audio", "arguments": args.clone(),
         "_meta": {
             "io.modelcontextprotocol/protocolVersion": "2026-07-28",
@@ -432,30 +430,28 @@ fn auto_inlines_only_for_gemini_cli() {
             "io.modelcontextprotocol/clientCapabilities": {}
         }
     }})]);
-    assert_eq!(inline_samples(&replies[0]["result"]).len(), 16_000);
+    assert_eq!(gemini["isError"], false);
+    assert_eq!(kinds(&gemini), ["text", "resource_link"]);
+    assert_eq!(gemini, other);
+    assert_eq!(gemini, modern[0]["result"]);
+    assert_eq!(gemini, call(root.path(), &app, json!({"id": id, "from_ms": 500, "to_ms": 1_500, "delivery": "link"})));
 
-    for client in ["pi", "claude-code", "Gemini CLI", "gemini-cli-mcp-client-fork"] {
-        let other = call_as(root.path(), &app, client, "get_audio", args.clone());
-        assert_eq!(other["isError"], false, "{client}: {other}");
-        assert_eq!(kinds(&other), vec!["text", "resource_link"], "{client}");
-        assert!(!other.to_string().contains("\"data\""), "{client}: never inline");
-        assert!(
-            text_of(&other).ends_with(" The link covers the whole track; the requested range is 00:00.500 to 00:01.500."),
-            "{client}: {other}"
-        );
-    }
-    let details: Vec<String> = app
-        .requests
-        .borrow()
-        .iter()
-        .map(|r| match r {
-            ControlRequest::AuthorizeShare { content: ShareContent::Audio, detail, .. } => detail.clone(),
-            other => panic!("{other:?}"),
-        })
-        .collect();
-    let inline = "microphone audio clip of \"Voice note\" from 00:00.500 to 00:01.500 (about 32 KB, inline 16 kHz mono WAV)";
-    let link = "microphone audio file of \"Voice note\"";
-    assert_eq!(details, vec![inline, inline, link, link, link, link]);
+    // Unknown clients can request inline explicitly when their model can listen.
+    let inline = call_as(root.path(), &app, "arbitrary-client", "get_audio", json!({
+        "id": id, "from_ms": 500, "to_ms": 1_500, "delivery": "inline"
+    }));
+    assert_eq!(inline_samples(&inline).len(), 16_000);
+    let details: Vec<String> = app.requests.borrow().iter().map(|r| match r {
+        ControlRequest::AuthorizeShare { content: ShareContent::Audio, detail, .. } => detail.clone(),
+        other => panic!("{other:?}"),
+    }).collect();
+    assert_eq!(details, [
+        "microphone audio file of \"Voice note\"",
+        "microphone audio file of \"Voice note\"",
+        "microphone audio file of \"Voice note\"",
+        "microphone audio file of \"Voice note\"",
+        "microphone audio clip of \"Voice note\" from 00:00.500 to 00:01.500 (about 32 KB, inline 16 kHz mono WAV)",
+    ]);
 }
 
 #[test]
@@ -465,7 +461,6 @@ fn auto_falls_back_to_the_link_without_a_range_or_over_the_cap() {
     let id = audio_recording(root.path(), 90, Some(&narration), None);
     let path = recorder_library::RecordingPackage::new(root.path(), id.parse().unwrap()).narration();
     let (uri, size) = (file_uri(&path), narration.len());
-    let hint = "For inline audio, pass `from_ms`/`to_ms` spanning at most 60 s.";
     let link = |caption: String| {
         json!({
             "resultType": "complete",
@@ -485,7 +480,7 @@ fn auto_falls_back_to_the_link_without_a_range_or_over_the_cap() {
     let app = FakeApp::answering(Ok(true));
 
     let missing = call_as(root.path(), &app, GEMINI_CLI, "get_audio", json!({"id": id, "delivery": "auto"}));
-    assert_eq!(missing.to_string(), link(format!("{base} {hint}")));
+    assert_eq!(missing.to_string(), link(base.clone()));
     let over = call_as(
         root.path(),
         &app,
@@ -494,17 +489,16 @@ fn auto_falls_back_to_the_link_without_a_range_or_over_the_cap() {
         json!({"id": id, "delivery": "auto", "from_ms": 0, "to_ms": 60_001}),
     );
     let ranged = " The link covers the whole track; the requested range is 00:00.000 to 01:00.001.";
-    assert_eq!(over.to_string(), link(format!("{base}{ranged} {hint}")));
+    assert_eq!(over.to_string(), link(format!("{base}{ranged}")));
     let tail = call_as(root.path(), &app, GEMINI_CLI, "get_audio", json!({"id": id, "delivery": "auto", "from_ms": 20_000}));
     let ranged = " The link covers the whole track; the requested range is 00:20.000 to 01:30.000.";
-    assert_eq!(tail.to_string(), link(format!("{base}{ranged} {hint}")));
+    assert_eq!(tail.to_string(), link(format!("{base}{ranged}")));
 
     // A short recording without a range also links: auto never guesses a range.
     let short_root = TempRoot::new();
     let short = audio_recording(short_root.path(), 1, Some(&narration), None);
     let result = call_as(short_root.path(), &app, GEMINI_CLI, "get_audio", json!({"id": short, "delivery": "auto"}));
     assert_eq!(kinds(&result), vec!["text", "resource_link"], "{result}");
-    assert!(text_of(&result).ends_with(hint), "{result}");
 
     // Every fallback asked for the link, never for a clip.
     let details: Vec<String> = app

@@ -7,6 +7,7 @@
 //! per-call approval from the desktop app through [`AppControl`].
 
 mod audio;
+mod clip;
 mod control;
 mod frames;
 mod tools;

@@ -197,9 +197,9 @@ fn tools_list_names_every_tool_with_an_object_schema() {
     let mut names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     names.sort();
     assert_eq!(names, vec![
-        "get_audio", "get_events", "get_frames", "get_latest_recording", "get_recording",
-        "get_screenshot", "get_transcript", "get_video", "list_recordings", "save_review",
-        "search_recordings", "start_recording",
+        "get_audio", "get_clip", "get_events", "get_frames", "get_latest_recording", "get_overview",
+        "get_recording", "get_screenshot", "get_transcript", "get_video", "list_recordings",
+        "save_review", "search_recordings", "start_recording",
     ]);
     for tool in tools {
         assert_eq!(tool["inputSchema"]["type"], "object", "{tool}");
@@ -590,7 +590,7 @@ fn screenshots_and_video_are_shared_only_when_approved() {
     assert_eq!(link["mimeType"], "video/mp4");
     assert!(!video.to_string().contains("\"data\""), "never inline: {video}");
 
-    let too_many = call(root.path(), &app, "get_frames", json!({"id": id.to_string(), "from_ms": 0, "to_ms": 10_000, "count": 9}));
+    let too_many = call(root.path(), &app, "get_frames", json!({"id": id.to_string(), "from_ms": 0, "to_ms": 10_000, "count": 33}));
     assert_eq!(too_many["isError"], true);
     assert_eq!(app.requests.borrow().len(), 2, "count is validated before asking");
 }
@@ -685,8 +685,9 @@ fn frame_requests_are_bounded_and_spread_over_the_range() {
         "never silently clamped"
     );
     assert_eq!(plan_frames(0, 30_000, 8, 30_000).unwrap().len(), 8);
+    assert_eq!(plan_frames(0, 30_000, 32, 30_000).unwrap().len(), 32);
     assert!(plan_frames(0, 1_000, 0, 30_000).is_err());
-    assert!(plan_frames(0, 1_000, 9, 30_000).is_err());
+    assert!(plan_frames(0, 1_000, 33, 30_000).is_err());
     assert!(plan_frames(5_000, 5_000, 1, 30_000).is_err());
     assert!(plan_frames(30_000, 31_000, 1, 30_000).is_err(), "starts after the end");
 }
@@ -1110,7 +1111,7 @@ fn decode_base64(input: &str) -> Vec<u8> {
 
 #[cfg(windows)]
 #[test]
-fn get_frames_returns_png_by_default_and_jpeg_when_requested() {
+fn get_frames_defaults_to_jpeg_and_returns_png_when_requested() {
     let root = TempRoot::new();
     let library = Library::open(root.path()).unwrap();
     let pkg = library
@@ -1135,7 +1136,7 @@ fn get_frames_returns_png_by_default_and_jpeg_when_requested() {
     let id = pkg.id().to_string();
     let app = FakeApp::answering(Ok(true));
 
-    // Default (omitting `format`) stays PNG.
+    // Default (omitting `format` and `detail`) is low-quality JPEG.
     let default_res = call(
         root.path(),
         &app,
@@ -1150,15 +1151,15 @@ fn get_frames_returns_png_by_default_and_jpeg_when_requested() {
         .filter(|c| c["type"] == "image")
         .collect();
     assert_eq!(default_imgs.len(), 2);
-    let mut png_bytes = 0usize;
+    let mut jpeg_bytes = 0usize;
     for img in &default_imgs {
-        assert_eq!(img["mimeType"], "image/png");
+        assert_eq!(img["mimeType"], "image/jpeg");
         let raw = decode_base64(img["data"].as_str().unwrap());
-        assert!(raw.starts_with(b"\x89PNG\r\n\x1a\n"));
-        png_bytes += raw.len();
+        assert!(raw.starts_with(&[0xFF, 0xD8, 0xFF]));
+        jpeg_bytes += raw.len();
     }
 
-    // Explicit `format: "jpeg"` returns image/jpeg with valid JPEG bytes.
+    // Explicit `format: "jpeg"` matches the default JPEG contract.
     let jpeg_res = call(
         root.path(),
         &app,
@@ -1173,28 +1174,57 @@ fn get_frames_returns_png_by_default_and_jpeg_when_requested() {
         .filter(|c| c["type"] == "image")
         .collect();
     assert_eq!(jpeg_imgs.len(), 2);
-    let mut jpeg_bytes = 0usize;
     for img in &jpeg_imgs {
         assert_eq!(img["mimeType"], "image/jpeg");
         let raw = decode_base64(img["data"].as_str().unwrap());
         assert!(raw.starts_with(&[0xFF, 0xD8, 0xFF]));
-        jpeg_bytes += raw.len();
+    }
+
+    // Explicit `format: "png"` succeeds with image/png (up to 8 frames).
+    let explicit_png = call(
+        root.path(),
+        &app,
+        "get_frames",
+        json!({"id": id, "from_ms": 0, "to_ms": 1_000, "count": 2, "format": "png"}),
+    );
+    assert_eq!(explicit_png["isError"], false, "{explicit_png}");
+    let png_imgs: Vec<&Value> = explicit_png["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["type"] == "image")
+        .collect();
+    assert_eq!(png_imgs.len(), 2);
+    let mut png_bytes = 0usize;
+    for img in &png_imgs {
+        assert_eq!(img["mimeType"], "image/png");
+        let raw = decode_base64(img["data"].as_str().unwrap());
+        assert!(raw.starts_with(b"\x89PNG\r\n\x1a\n"));
+        png_bytes += raw.len();
     }
     assert!(
         jpeg_bytes < png_bytes,
         "expected JPEG ({jpeg_bytes} bytes) smaller than PNG ({png_bytes} bytes)"
     );
 
-    // Explicit `format: "png"` also succeeds with image/png.
-    let explicit_png = call(
+    // `detail: "high"` returns PNG and caps the count at 8.
+    let high = call(
         root.path(),
         &app,
         "get_frames",
-        json!({"id": id, "from_ms": 0, "to_ms": 1_000, "count": 1, "format": "png"}),
+        json!({"id": id, "from_ms": 0, "to_ms": 1_000, "count": 1, "detail": "high"}),
     );
-    assert_eq!(explicit_png["isError"], false, "{explicit_png}");
-    let img = explicit_png["content"].as_array().unwrap().iter().find(|c| c["type"] == "image").unwrap();
+    assert_eq!(high["isError"], false, "{high}");
+    let img = high["content"].as_array().unwrap().iter().find(|c| c["type"] == "image").unwrap();
     assert_eq!(img["mimeType"], "image/png");
+    let too_many = call(
+        root.path(),
+        &app,
+        "get_frames",
+        json!({"id": id, "from_ms": 0, "to_ms": 1_000, "count": 9, "detail": "high"}),
+    );
+    assert_eq!(too_many["isError"], true);
+    assert_eq!(text_of(&too_many), "`count` must be from 1 to 8 with `detail: \"high\"`");
 }
 
 #[test]

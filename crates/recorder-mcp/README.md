@@ -5,8 +5,8 @@ Video Prompting recording library. An AI client can list and search recordings, 
 their metadata, ask the user to share content, ask the user to start a recording,
 and save a review.
 
-Content (transcripts, events, screenshots, frames, the video and audio files, inline
-audio clips) is disclosed **only after
+Content (transcripts, events, screenshots, overview grids, frames, video clips,
+the video and audio files, inline audio clips) is disclosed **only after
 the user approves that one call in the desktop app**. The server never starts
 capture itself.
 
@@ -35,7 +35,8 @@ capture itself.
 - Arguments are validated before the app is asked. A recording id, range, `count`
   or screenshot number that is invalid never produces an approval prompt. Ranges must
   lie within the recording: `from_ms` before the end, `to_ms` not after it, and
-  `to_ms > from_ms`. Nothing is clamped silently.
+  `to_ms > from_ms`. Nothing is clamped silently. Frame requests accept 1–32 frames
+  (1–8 with PNG or `detail: "high"`), and clips span at most 60,000 ms.
 - Error texts never contain local paths or URIs. Library I/O errors, damaged files
   and control-channel failures get a generic message, and the details go to stderr.
 
@@ -60,9 +61,11 @@ official Rust SDK (`rmcp`) needs Tokio for stdio. A loop over `serde_json` is ab
 | `search_recordings(query, limit?)` | no | hits: `recording_id`, `field` (`title`, `review_summary`, `key_moment`, `transcript`), `media_time_ms`. A `snippet` is included only for titles and reviews. |
 | `get_transcript(id, from_ms?, to_ms?)` | yes | segments overlapping `[from_ms, to_ms)`, ordered by start time, about 16 KB per page (see paging below) |
 | `get_screenshot(id, number)` | yes | an `image` block (base64 PNG) plus the media time and region |
-| `get_frames(id, from_ms, to_ms, count?, format?)` | yes | 1–8 (default 4) frames at the centres of equal slices of the range, as PNG (default) or JPEG (`format: "jpeg"`, smaller on the test fixture; actual savings vary) `image` blocks, at most 1280 px wide |
+| `get_overview(id, page?)` | yes | page 1 default: one JPEG overview grid of up to 16 timestamped key moments, as an `image` block, with `structuredContent` `{page, pages, from_ms, to_ms, keyframes[{number, media_time_ms, reasons}], dropped_near_duplicates}`. One approval per page; unavailable until keyframe extraction is ready |
+| `get_frames(id, from_ms, to_ms, count?, format?, detail?)` | yes | up to 32 (default 4) frames at the centres of equal slices of the range, with near-duplicates dropped and reported as `dropped_near_duplicates`. Default JPEG (up to 768 px wide, also when `count > 8`). `detail: "high"` returns PNG up to 1280 px wide, at most 8 frames; explicit `format: "png"` also allows at most 8. Stored `keyframes/` are served directly when they cover the range |
+| `get_clip(id, from_ms, to_ms)` | yes | an MP4 clip of `[from_ms, to_ms)` (video recordings only): starts at the preceding keyframe and lasts at most 60 s. Returned as an embedded `resource` block (`video/mp4`, base64) plus a caption with the disk path; `structuredContent` gives `path`, keyframe-aligned `from_ms`/`to_ms`, `duration_ms` and `bytes`. Remuxed without re-encoding |
 | `get_video(id)` | yes | a `resource_link` to the `file:///…/video.mp4` URI, never base64 |
-| `get_audio(id, track?, from_ms?, to_ms?, delivery?)` | yes | `delivery: "link"` (default): a `resource_link` to `narration.wav` or `system.wav`. `"inline"`: a caption plus an MCP `audio` block (`audio/wav`, 16 kHz mono 16-bit) of `[from_ms, to_ms)`, at most 60 s. `"auto"`: inline for Gemini CLI given a range of at most 60 s, otherwise the link (see inline audio below) |
+| `get_audio(id, track?, from_ms?, to_ms?, delivery?)` | yes | `delivery: "link"` (default) or `"auto"`: a `resource_link` to `narration.wav` or `system.wav` (the whole track). `"inline"`: a caption plus an MCP `audio` block (`audio/wav`, 16 kHz mono 16-bit) of `[from_ms, to_ms)`, at most 60 s (see inline audio below) |
 | `start_recording(description)` | app confirmation | `{accepted}`; capture starts only if the user accepts in the app |
 | `save_review(id, summary, key_moments?)` | no | appends one review (reviewer = client name) |
 
@@ -97,13 +100,10 @@ Inline audio (`get_audio` with `delivery`):
   `delivery` fails before the app is asked. The approval detail names the track,
   range and approximate size, for example
   `microphone audio clip of "Demo" from 00:01.000 to 00:03.000 (about 63 KB, inline 16 kHz mono WAV)`.
-- `auto` inlines only when `clientInfo.name` (from `initialize` or the per-request
-  `_meta` clientInfo) is `gemini-cli-mcp-client`, the name Gemini CLI sends
-  (`packages/core/src/tools/mcp-client.ts`), which forwards MCP audio to the model.
-  MCP has no capability flag for this, so every other client gets the link.
-- `auto` is best effort. With no `from_ms`/`to_ms`, or a range longer than 60 s,
-  it returns the link instead, with one extra caption sentence asking for a range
-  of at most 60 s for inline audio. Explicit `inline` keeps the strict errors.
+- `auto` is kept as an alias for `link` and always returns the whole-track link,
+  even when a range of at most 60 s is supplied. Audio capability is never
+  inferred from the client name or from `clientCapabilities`; the model requests
+  `inline` explicitly when it can listen to audio.
 - Models that cannot listen to audio should keep using `get_transcript`.
 
 Metadata includes `id`, `title`, `target`, `audio`, `created_at_ms`,
@@ -194,7 +194,7 @@ Then run `pi mcp list` to check the connection. Tools appear as
 
 ```sh
 cargo test --manifest-path crates/recorder-mcp/Cargo.toml
-# Real Media Foundation frame extraction:
+# Real MP4 tests (Media Foundation frame extraction and clip remux/decode):
 VIDEO_PROMPTING_SAMPLE_MP4='C:\path\to\clip.mp4' \
   cargo test --manifest-path crates/recorder-mcp/Cargo.toml -- --ignored
 # Synthetic 1080p30 frame-extraction benchmark (generate clip via recorder-capture):
