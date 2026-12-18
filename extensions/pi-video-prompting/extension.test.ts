@@ -6,7 +6,7 @@ import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { createVideoPromptingExtension } from "./index.ts";
 import { listFinalizedIds, loadRecording, waitForNewRecording, waitForTranscript } from "./library.ts";
-import { waitForProcessing } from "./status.ts";
+import { readAppStatus, waitForProcessing } from "./status.ts";
 import { requestPrune, requestRecording, resolveAppExecutable, type RequestRecordingOptions } from "./pipe.ts";
 import {
 	buildStagedRecording,
@@ -404,14 +404,19 @@ test("prune sends only id and type to the running app and validates the reply", 
 	}
 });
 
-function mountRec(t: TestContext, deps: NonNullable<Parameters<typeof createVideoPromptingExtension>[0]>) {
+function mountRec(
+	t: TestContext,
+	deps: NonNullable<Parameters<typeof createVideoPromptingExtension>[0]>,
+	supportsComponents = true,
+) {
 	const root = makeTempRoot();
 	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
 	let command!: (args: string, ctx: unknown) => Promise<void>;
-	let shortcut!: (ctx: unknown) => Promise<void>;
+	const shortcuts = new Map<string, (ctx: unknown) => Promise<void>>();
 	const events = new Map<string, (event: unknown, ctx: unknown) => unknown>();
 	const widgets = new Map<string, unknown>();
 	const notifications: Array<[string, string]> = [];
+	const previews: Array<[string, string]> = [];
 	let status: string | undefined;
 	let editor = "draft";
 	const ctx = {
@@ -421,7 +426,15 @@ function mountRec(t: TestContext, deps: NonNullable<Parameters<typeof createVide
 			pasteToEditor: (text: string) => { editor += text; },
 			notify: (message: string, kind: string) => notifications.push([message, kind]),
 			setStatus: (_key: string, value: string | undefined) => { status = value; },
-			setWidget: (key: string, content: unknown) => widgets.set(key, content),
+			setWidget: (key: string, content: unknown) => {
+				if (!supportsComponents && typeof content === "function") throw new Error("Component widgets unavailable");
+				if (content === undefined) widgets.delete(key);
+				else widgets.set(key, content);
+			},
+			editor: async (title: string, content: string) => {
+				previews.push([title, content]);
+				return "Ignored edits";
+			},
 			select: async () => undefined,
 		},
 	};
@@ -430,9 +443,9 @@ function mountRec(t: TestContext, deps: NonNullable<Parameters<typeof createVide
 			assert.equal(name, "rec");
 			command = def.handler;
 		},
-		registerShortcut(key: string, def: { handler: typeof shortcut }) {
-			assert.equal(key, "alt+r");
-			shortcut = def.handler;
+		registerShortcut(key: string, def: { handler: (ctx: unknown) => Promise<void> }) {
+			assert.equal(shortcuts.has(key), false);
+			shortcuts.set(key, def.handler);
 		},
 		on(event: string, fn: (event: unknown, ctx: unknown) => unknown) {
 			events.set(event, fn);
@@ -441,9 +454,13 @@ function mountRec(t: TestContext, deps: NonNullable<Parameters<typeof createVide
 		sendUserMessage() { assert.fail("Recording must not auto-send"); },
 	} as never);
 	return {
-		root, widgets, notifications, status: () => status,
+		root, widgets, notifications, previews, status: () => status,
 		run: (args: string) => command(args, ctx),
-		shortcut: () => shortcut(ctx),
+		shortcut: (key = "alt+r") => {
+			const action = shortcuts.get(key);
+			assert.ok(action, `Missing shortcut: ${key}`);
+			return action(ctx);
+		},
 		emit: (event: string, data = {}) => events.get(event)?.(data, ctx),
 		editor: () => editor,
 		input: () => events.get("input")?.({ text: editor }, ctx),
@@ -543,7 +560,7 @@ test("direct arguments and aliases retain their request modes and descriptions",
 	await rec.run("setup");
 	assert.deepEqual(requests, []);
 	assert.deepEqual(rec.notifications, [[
-		"Usage: /rec [video|audio|mic|audio+sys|system|attach [id]|clear|ready|prune]", "warning",
+		"Usage: /rec [video|audio|mic|audio+sys|system|attach [id]|show|clear|ready|prune]", "warning",
 	]]);
 });
 
@@ -573,8 +590,126 @@ test("ready skips the transcript wait and a live watch blocks another start", as
 
 const recordingId = "dddddddddddddddddddddddddddddddd";
 const whisperStatus = "⏳ Waiting for Whisper transcript (/rec ready to skip)…";
-const stagedHint = "   Edit your message and press Enter to send with attachments, or run /rec clear to detach.";
+const stagedHint = "   Enter: send · /rec show: view · /rec clear: detach";
 const nextTurn = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+function clickStagedAction(rec: ReturnType<typeof mountRec>, label: "[✕]" | "[View]") {
+	type Component = {
+		render: (width: number) => string[];
+		handleMouse: (event: { type: string; button: string; x: number; y: number; width: number }) => unknown;
+	};
+	const factories = Array.from(rec.widgets.values()).filter((value) => typeof value === "function");
+	assert.equal(factories.length, 1, "staging installs one clickable component");
+	const component = (factories[0] as (tui: unknown, theme: unknown) => Component)(
+		{}, { fg: (_color: string, text: string) => text },
+	);
+	const width = 80;
+	const lines = component.render(width);
+	const y = lines.findIndex((line) => line.includes(label));
+	assert.notEqual(y, -1, `Missing visible action: ${label}`);
+	const x = lines[y]!.indexOf(label);
+	assert.deepEqual(component.handleMouse({ type: "click", button: "left", x, y, width }), { handled: true });
+}
+
+for (const detach of ["click", "alt+x", "clear"]) {
+	test(`detach with ${detach} clears a staged recording and aborts the current watch`, async (t) => {
+		t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+		let watchSignal: AbortSignal | undefined;
+		let finishWatch!: () => void;
+		const rec = mountRec(t, {
+			requestRecording: async () => ({ id: "1", approved: true }),
+			waitForNewRecording: (root, _baseline, options) => {
+				watchSignal = options?.signal;
+				return new Promise((resolve) => { finishWatch = () => resolve(loadRecording(root, recordingId)); });
+			},
+		});
+		writeRecording(rec.root, recordingId, { screenshot: true });
+		await rec.run("attach");
+		await rec.run("video");
+		assert.equal(rec.status(), recStatus);
+		assert.ok(watchSignal && !watchSignal.aborted);
+		if (detach === "click") clickStagedAction(rec, "[✕]");
+		else if (detach === "clear") await rec.run("clear");
+		else await rec.shortcut(detach);
+		assert.equal(watchSignal.aborted, true);
+		assert.equal(rec.status(), undefined);
+		assert.equal(rec.widgets.size, 0);
+		assert.deepEqual(rec.notifications.at(-1), ["Detached staged Video Prompting recording.", "info"]);
+		finishWatch();
+		await nextTurn();
+		assert.equal(rec.status(), undefined);
+		assert.equal(rec.widgets.size, 0);
+		assert.equal(rec.editor(), "draft");
+		assert.deepEqual(rec.input(), { action: "continue" });
+	});
+}
+
+for (const view of ["click", "alt+w", "show"]) {
+	test(`view with ${view} displays the staged data locally without consuming it`, async (t) => {
+		const rec = mountRec(t, {}, view !== "show");
+		writeRecording(rec.root, recordingId, {
+			title: "Checkout bug", transcriptText: "Review checkout", screenshot: true, events: true, systemAudio: true,
+			audio: ["microphone", "system"],
+		});
+		await rec.run("attach");
+		const initialWidgets = Array.from(rec.widgets.entries());
+		assert.ok(initialWidgets.length > 0);
+		assert.deepEqual(rec.emit("input", { text: "/rec show" }), { action: "continue" });
+
+		if (view === "click") clickStagedAction(rec, "[View]");
+		else if (view === "show") await rec.run("show");
+		else await rec.shortcut(view);
+		await nextTurn();
+
+		const dir = path.join(rec.root, recordingId);
+		const attachment = [
+			`<video-prompting-recording id="${recordingId}" media="video" title="Checkout bug" duration="00:15">`,
+			'target: monitor "Monitor 1" (1920x1080)',
+			`video: ${path.join(dir, "video.mp4")}`,
+			`narration_wav: ${path.join(dir, "narration.wav")}`,
+			`system_wav: ${path.join(dir, "system.wav")}`,
+			"screenshots_attached_as_images: #1 @ 00:15 (10,20 100x80)",
+			"transcript:",
+			"[00:00 microphone] Review checkout",
+			"input_events:",
+			"[00:01] click(left @ 300,200)",
+			"[00:02] key(Ctrl+S)",
+			"</video-prompting-recording>",
+		].join("\n");
+		assert.deepEqual(rec.previews, [[
+			"Attached Video Prompting recording (preview only; edits are discarded)",
+			`${attachment}\n\nAudio sources: microphone, system\nAttached screenshots: 1\n${path.join(dir, "screenshots", "1.png")}`,
+		]]);
+		assert.deepEqual(Array.from(rec.widgets.entries()), initialWidgets);
+		assert.equal(rec.status(), undefined);
+		assert.equal(rec.editor(), "draft Review checkout");
+		assert.deepEqual(rec.input(), {
+			action: "transform",
+			text: `draft Review checkout\n\n${attachment}`,
+			images: [{ type: "image", data: PNG_1X1.toString("base64"), mimeType: "image/png" }],
+		});
+		assert.equal(rec.widgets.size, 0);
+	});
+}
+
+test("/rec show explains when there is no attachment and rejects extra arguments without changing it", async (t) => {
+	const rec = mountRec(t, {});
+	await rec.run("show");
+	assert.deepEqual(rec.notifications.pop(), ["No staged Video Prompting recording.", "info"]);
+	assert.equal(rec.widgets.size, 0);
+	assert.deepEqual(rec.input(), { action: "continue" });
+
+	writeRecording(rec.root, recordingId);
+	await rec.run("attach");
+	const initialWidgets = Array.from(rec.widgets.entries());
+	await rec.run("show extra");
+	assert.deepEqual(rec.notifications.pop(), ["Usage: /rec show (no arguments)", "warning"]);
+	assert.deepEqual(rec.previews, []);
+	assert.deepEqual(Array.from(rec.widgets.entries()), initialWidgets);
+	assert.equal(rec.status(), undefined);
+	assert.equal(rec.editor(), "draft");
+	assert.equal((rec.input() as { action: string }).action, "transform");
+});
 
 for (const source of ["system", "application"]) {
 	test(`/rec waits after finalize for ${source} transcription and attaches it only on Enter`, async (t) => {
@@ -762,7 +897,6 @@ test("a failed request clears the transient status and releases the next request
 	]);
 });
 
-const liveKey = "video-prompting-live";
 const recStatus = "● REC (stop in Video Prompting to attach to chat)";
 const oldId = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
 
@@ -773,7 +907,7 @@ function statusFile(root: string): string {
 function writeStatus(root: string, status: Record<string, unknown> | string) {
 	fs.mkdirSync(path.join(root, ".status"), { recursive: true });
 	fs.writeFileSync(statusFile(root), typeof status === "string" ? status : JSON.stringify({
-		version: 1, recording_id: recordingId, step: null, live_text: null, updated_unix_ms: 1, ...status,
+		version: 1, recording_id: recordingId, step: null, updated_unix_ms: 1, ...status,
 	}));
 }
 
@@ -784,11 +918,15 @@ async function advance(t: TestContext, ms: number, step = 250) {
 	}
 }
 
-function liveLine(text: string): string[] {
-	return [`🎙 Live (provisional, not sent): ${text}`];
-}
+test("status parsing ignores legacy live_text", (t) => {
+	const rec = mountRec(t, {});
+	writeStatus(rec.root, { state: "processing", step: "Finishing recording", live_text: "Old app caption" });
+	assert.deepEqual(readAppStatus(rec.root), {
+		recordingId, state: "processing", step: "Finishing recording",
+	});
+});
 
-test("status file live text shows only while this recording runs, tolerates bad files, and clears when it ends", async (t) => {
+test("no live text widget appears while recording, but the app processing step still appears", async (t) => {
 	t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
 	const rec = mountRec(t, { requestRecording: async () => ({ id: "1", approved: true }) });
 	writeRecording(rec.root, oldId);
@@ -796,46 +934,37 @@ test("status file live text shows only while this recording runs, tolerates bad 
 	writeRecording(rec.root, recordingId, { state: "recording" });
 	await rec.run("audio");
 	await advance(t, 500);
-	assert.equal(rec.widgets.get(liveKey), undefined, "a recording finalized before /rec is ignored");
+	assert.equal(rec.widgets.size, 0);
 
 	writeStatus(rec.root, { state: "recording", live_text: "Hola" });
 	await advance(t, 250);
-	assert.deepEqual(rec.widgets.get(liveKey), liveLine("Hola"));
+	assert.equal(rec.widgets.size, 0);
 	assert.equal(rec.status(), recStatus);
 	assert.equal(rec.editor(), "draft");
 	assert.deepEqual(rec.input(), { action: "continue" });
 
-	writeStatus(rec.root, { state: "recording", live_text: "Hola\n\u001b[31m  mundo " });
-	await advance(t, 250);
-	assert.deepEqual(rec.widgets.get(liveKey), liveLine("Hola [31m mundo"));
-
 	for (const bad of [
 		'{"version":1,"state":"rec',
 		"not json",
-		JSON.stringify({ version: 2, recording_id: recordingId, state: "recording", live_text: "Future", updated_unix_ms: 2 }),
-		JSON.stringify({ version: 1, recording_id: recordingId, state: "bogus", live_text: "Bogus", updated_unix_ms: 2 }),
-		JSON.stringify({ version: 1, recording_id: "../x", state: "recording", live_text: "Bad id", updated_unix_ms: 2 }),
+		JSON.stringify({ version: 2, recording_id: recordingId, state: "processing", step: "Future" }),
+		JSON.stringify({ version: 1, recording_id: recordingId, state: "bogus", step: "Bogus" }),
+		JSON.stringify({ version: 1, recording_id: "../x", state: "processing", step: "Bad id" }),
 		"missing",
 	]) {
 		if (bad === "missing") fs.rmSync(statusFile(rec.root));
 		else writeStatus(rec.root, bad);
 		await advance(t, 250);
-		assert.deepEqual(rec.widgets.get(liveKey), liveLine("Hola [31m mundo"), bad);
+		assert.equal(rec.widgets.size, 0, bad);
 		assert.equal(rec.status(), recStatus);
 	}
 
-	const long = `${"a".repeat(300)} fin`;
-	writeStatus(rec.root, { state: "recording", live_text: long });
+	writeStatus(rec.root, { recording_id: oldId, state: "processing", step: "Another recording" });
 	await advance(t, 250);
-	assert.deepEqual(rec.widgets.get(liveKey), liveLine(`…${long.slice(-159)}`));
+	assert.equal(rec.status(), recStatus);
 
-	writeStatus(rec.root, { recording_id: oldId, state: "recording", live_text: "Another recording" });
+	writeStatus(rec.root, { state: "processing", step: "Finishing recording", live_text: "Ignore me" });
 	await advance(t, 250);
-	assert.deepEqual(rec.widgets.get(liveKey), liveLine(`…${long.slice(-159)}`));
-
-	writeStatus(rec.root, { state: "processing", step: "Finishing recording" });
-	await advance(t, 250);
-	assert.equal(rec.widgets.get(liveKey), undefined);
+	assert.equal(rec.widgets.size, 0);
 	assert.equal(rec.status(), "⏳ Video Prompting: Finishing recording…");
 	assert.equal(rec.editor(), "draft");
 	assert.deepEqual(rec.input(), { action: "continue" });
@@ -848,23 +977,23 @@ for (const end of ["clear", "session_shutdown"]) {
 		const rec = mountRec(t, { requestRecording: async () => ({ id: "1", approved: true }) });
 		writeRecording(rec.root, recordingId, { state: "recording" });
 		await rec.run("audio");
-		writeStatus(rec.root, { state: "recording", live_text: "Hola" });
+		writeStatus(rec.root, { state: "recording" });
 		await advance(t, 250);
-		assert.deepEqual(rec.widgets.get(liveKey), liveLine("Hola"));
+		writeStatus(rec.root, { state: "processing", step: "Before detach" });
+		await advance(t, 250);
+		assert.equal(rec.status(), "⏳ Video Prompting: Before detach…");
 
 		if (end === "clear") await rec.run("clear");
 		else rec.emit("session_shutdown");
 		const statusAfterEnd = rec.status();
-		assert.equal(statusAfterEnd, end === "clear" ? undefined : recStatus);
-		assert.deepEqual(rec.widgets.get(liveKey), end === "clear" ? undefined : liveLine("Hola"));
+		assert.equal(statusAfterEnd, end === "clear" ? undefined : "⏳ Video Prompting: Before detach…");
 
-		writeStatus(rec.root, { state: "recording", live_text: "Later" });
+		writeStatus(rec.root, { state: "processing", step: "Too late" });
 		await advance(t, 500);
 		writeRecording(rec.root, recordingId, { transcriptText: "Too late" });
 		writeStatus(rec.root, { state: "done" });
 		await advance(t, 1_000);
-		assert.deepEqual(rec.widgets.get(liveKey), end === "clear" ? undefined : liveLine("Hola"));
-		assert.equal(rec.widgets.get("video-prompting"), undefined);
+		assert.equal(rec.widgets.size, 0);
 		assert.equal(rec.status(), statusAfterEnd);
 		assert.equal(rec.editor(), "draft");
 		assert.deepEqual(rec.input(), { action: "continue" });
@@ -877,14 +1006,12 @@ for (const exit of ["done", "failed", "ready"]) {
 		const rec = mountRec(t, { requestRecording: async () => ({ id: "1", approved: true }) });
 		writeRecording(rec.root, recordingId, { state: "recording" });
 		await rec.run("audio");
-		writeStatus(rec.root, { state: "recording", live_text: "Arregla" });
+		writeStatus(rec.root, { state: "recording" });
 		await advance(t, 250);
-		assert.deepEqual(rec.widgets.get(liveKey), liveLine("Arregla"));
 
 		writeRecording(rec.root, recordingId);
 		writeStatus(rec.root, { state: "processing", step: "Transcribing 10%" });
 		await advance(t, 500);
-		assert.equal(rec.widgets.get(liveKey), undefined);
 		assert.equal(rec.status(), "⏳ Video Prompting: Transcribing 10% (/rec ready to skip)…");
 
 		// A transcript written mid-processing is not staged until the app reports done.

@@ -9,7 +9,6 @@ export interface AppStatus {
 	recordingId: string | null;
 	state: AppState;
 	step: string | null;
-	liveText: string | null;
 }
 
 const STATES: readonly AppState[] = ["idle", "recording", "processing", "done", "failed"];
@@ -43,7 +42,6 @@ export function readAppStatus(root: string): AppStatus | undefined {
 		recordingId: id,
 		state: data.state as AppState,
 		step: optionalText(data.step),
-		liveText: optionalText(data.live_text),
 	};
 }
 
