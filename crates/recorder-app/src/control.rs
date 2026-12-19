@@ -84,11 +84,51 @@ pub struct RecordingRequest {
     pub mode: RecordingMode,
 }
 
+/// Only Start requests permission. Add and Finish need the session capability.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(tag = "type", deny_unknown_fields)]
+pub enum CaptureCommand {
+    #[serde(rename = "request_annotated_capture")]
+    Start {
+        #[serde(rename = "id")]
+        _id: Value,
+        client: String,
+        description: String,
+        kind: recorder_interaction::annotation::CaptureKind,
+    },
+    #[serde(rename = "add_capture_annotation")]
+    Add {
+        #[serde(rename = "id")]
+        _id: Value,
+        session_id: recorder_library::RecordingId,
+        annotation: recorder_interaction::annotation::Annotation,
+    },
+    #[serde(rename = "finish_annotated_capture")]
+    Finish {
+        #[serde(rename = "id")]
+        _id: Value,
+        session_id: recorder_library::RecordingId,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum CaptureResult {
+    Started { session_id: recorder_library::RecordingId },
+    Added {},
+    Finished {
+        recording_id: recorder_library::RecordingId,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        screenshot_number: Option<u32>,
+    },
+}
+
 /// A validated request, to be put to the person at the desk.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Question {
     Share(ShareRequest),
     Recording(RecordingRequest),
+    Capture(CaptureCommand),
     Prune,
 }
 
@@ -107,6 +147,7 @@ pub enum Decision {
     /// The user accepted (and, for a recording, capture started).
     Approved,
     Pruned(PruneResult),
+    Capture(CaptureResult),
     Declined,
     /// Nobody answered within [`ANSWER_TIMEOUT`]; a refusal.
     TimedOut,
@@ -161,20 +202,25 @@ pub struct Reply {
     pub error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prune: Option<PruneResult>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<CaptureResult>,
 }
 
 impl Reply {
     fn error(id: Value, error: impl Into<String>) -> Self {
-        Self { id, approved: false, error: Some(error.into()), prune: None }
+        Self { id, approved: false, error: Some(error.into()), prune: None, result: None }
     }
 
     fn decided(id: Value, decision: Decision) -> Self {
+        let mut reply = Self { id, approved: true, error: None, prune: None, result: None };
         match decision {
-            Decision::Approved => Self { id, approved: true, error: None, prune: None },
-            Decision::Pruned(result) => Self { id, approved: true, error: None, prune: Some(result) },
-            Decision::Declined | Decision::TimedOut => Self { id, approved: false, error: None, prune: None },
-            Decision::Failed(reason) => Self::error(id, reason),
+            Decision::Approved => {},
+            Decision::Pruned(result) => reply.prune = Some(result),
+            Decision::Capture(result) => reply.result = Some(result),
+            Decision::Declined | Decision::TimedOut => reply.approved = false,
+            Decision::Failed(reason) => return Self::error(reply.id, reason),
         }
+        reply
     }
 
     /// The JSON object followed by `\n`.
@@ -210,6 +256,27 @@ pub fn handle_line(line: &[u8], decider: &dyn Decider) -> Reply {
             Reply::decided(id, decider.decide(&Question::Prune))
         } else {
             Reply::error(id, "malformed request: request_prune accepts only id and type")
+        };
+    }
+    if matches!(request.get("type").and_then(Value::as_str), Some(
+        "request_annotated_capture" | "add_capture_annotation" | "finish_annotated_capture"
+    )) {
+        let Ok(command) = serde_json::from_slice::<CaptureCommand>(line) else {
+            return Reply::error(id, "malformed annotated capture request");
+        };
+        let valid = match &command {
+            CaptureCommand::Start { client, description, .. } => {
+                !client.trim().is_empty() && client.chars().count() <= MAX_CLIENT_CHARS
+                    && !description.trim().is_empty() && description.chars().count() <= 500
+                    && !description.chars().any(char::is_control)
+            }
+            CaptureCommand::Add { annotation, .. } => annotation.validate().is_ok(),
+            CaptureCommand::Finish { .. } => true,
+        };
+        return if valid {
+            Reply::decided(id, decider.decide(&Question::Capture(command)))
+        } else {
+            Reply::error(id, "invalid annotated capture arguments")
         };
     }
     match parse(&request) {

@@ -20,7 +20,7 @@ pub use writer::{EncoderInfo, EncoderKind};
 
 use windows::{
     Graphics::Imaging::{BitmapEncoder, SoftwareBitmap},
-    Storage::Streams::{DataReader, InMemoryRandomAccessStream},
+    Storage::Streams::{Buffer, DataReader, InMemoryRandomAccessStream},
     Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED, RO_INIT_TYPE},
 };
 
@@ -222,10 +222,43 @@ fn capture(item: &GraphicsCaptureItem) -> ProbeResult<SoftwareBitmap> {
     result
 }
 
+fn bitmap_frame(bitmap: &SoftwareBitmap) -> Result<ComposedFrame, RecorderError> {
+    let (width, height) = (bitmap.PixelWidth()?, bitmap.PixelHeight()?);
+    if !(1..=MAX_VIDEO_DIMENSION as i32).contains(&width) || !(1..=MAX_VIDEO_DIMENSION as i32).contains(&height) {
+        return Err(RecorderError::Unsupported("unsupported screenshot size"));
+    }
+    let size = FrameSize::new(width as u32, height as u32);
+    let bytes = u32::try_from(size.byte_len()).map_err(|_| RecorderError::Unsupported("screenshot is too large"))?;
+    let buffer = Buffer::Create(bytes)?;
+    buffer.SetLength(bytes)?;
+    bitmap.CopyToBuffer(&buffer)?;
+    let mut bgra = vec![0; bytes as usize];
+    DataReader::FromBuffer(&buffer)?.ReadBytes(&mut bgra)?;
+    for pixel in bgra.chunks_exact_mut(4) {
+        pixel[3] = 255;
+    }
+    Ok(ComposedFrame { size, bgra, media_time: Duration::ZERO })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use windows::Graphics::Imaging::BitmapPixelFormat;
+
+    #[test]
+    fn one_shot_bitmap_has_tightly_packed_bgra_rows() -> Result<(), Box<dyn std::error::Error>> {
+        let _apartment = Apartment::new(RO_INIT_MULTITHREADED)?;
+        let writer = windows::Storage::Streams::DataWriter::new()?;
+        let pixels: Vec<u8> = (0..6).flat_map(|x| [x, x + 7, x + 20, 0]).collect();
+        writer.WriteBytes(&pixels)?;
+        let bitmap = SoftwareBitmap::CreateCopyFromBuffer(&writer.DetachBuffer()?, BitmapPixelFormat::Bgra8, 3, 2)?;
+        let frame = bitmap_frame(&bitmap)?;
+        let expected: Vec<u8> = (0..6).flat_map(|x| [x, x + 7, x + 20, 255]).collect();
+        assert_eq!(frame.size, FrameSize::new(3, 2));
+        assert_eq!(frame.media_time, Duration::ZERO);
+        assert_eq!(frame.bgra, expected);
+        Ok(())
+    }
 
     #[test]
     fn encodes_a_source_frame_as_png() -> Result<(), Box<dyn std::error::Error>> {

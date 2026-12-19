@@ -335,6 +335,7 @@ struct Active<S> {
     save_transcript: bool,
     restore_source: Option<Option<Source>>,
     restore_camera: Option<bool>,
+    restore_input_overlay: Option<bool>,
 }
 
 pub struct RecordingSession<M: Media> {
@@ -348,6 +349,7 @@ pub struct RecordingSession<M: Media> {
     state: ShellState,
     camera: Option<Arc<RgbaLayer>>,
     marks: Option<Arc<RgbaLayer>>,
+    agent_marks: Option<Arc<RgbaLayer>>,
     trail: Option<Arc<RgbaLayer>>,
     input_hud: Option<Arc<RgbaLayer>>,
     /// Capture shows the exact current layers, so clearing an absent one is a no-op.
@@ -381,6 +383,7 @@ impl<M: Media> RecordingSession<M> {
             },
             camera: None,
             marks: None,
+            agent_marks: None,
             trail: None,
             input_hud: None,
             synced: false,
@@ -701,15 +704,67 @@ impl<M: Media> RecordingSession<M> {
             save_transcript: plan.save_transcript,
             restore_source,
             restore_camera,
+            restore_input_overlay: None,
         });
         Ok(Outcome::Started)
     }
 
-    /// Ends the recording whatever happens: a session that fails to stop or
-    /// finalize is reported as a notice, and the shell returns to idle.
+    pub fn start_agent_video(&mut self, source: Source) -> Result<RecordingId, Refusal> {
+        if source.is_audio_only() {
+            return Err(err("annotated capture needs a display or window").into());
+        }
+        self.start_with_plan(StartPlan {
+            source: Some(source),
+            audio: Some(AudioSettings { microphone: false, application: false, system: false }),
+            camera: Some(false),
+            save_transcript: false,
+        })?;
+        let active = self.active.as_mut().expect("start has succeeded");
+        active.restore_input_overlay = Some(std::mem::replace(&mut self.state.input_overlay, false));
+        self.input_hud = None;
+        Ok(active.package.id())
+    }
+
+    pub(crate) fn active_id(&self) -> Option<RecordingId> {
+        self.active.as_ref().map(|active| active.package.id())
+    }
+
+    pub fn append_agent_mark(&mut self, recording: RecordingId, mark: RgbaLayer) -> Result<(), Refusal> {
+        if !self.matches_agent_video(recording) || self.state.phase != Phase::Recording {
+            return Err(Refusal::NotRecording);
+        }
+        if self.frame_size() != Some(mark.size()) {
+            return Err(err("annotation dimensions do not match the recorded frame").into());
+        }
+        let next = match &self.agent_marks {
+            Some(previous) => blend_stack(&[previous, &mark]).ok_or_else(|| err("cannot compose annotations"))?,
+            None => mark,
+        };
+        self.agent_marks = Some(Arc::new(next));
+        self.push_overlay();
+        Ok(())
+    }
+
+    pub fn finish_agent_video(&mut self, recording: RecordingId) -> Result<RecordingId, Refusal> {
+        if !self.matches_agent_video(recording) {
+            return Err(Refusal::NotRecording);
+        }
+        self.stop_recording()?.ok_or_else(|| err("recording could not be finalized").into())
+    }
+
+    fn matches_agent_video(&self, recording: RecordingId) -> bool {
+        self.active.as_ref().is_some_and(|active| active.restore_input_overlay.is_some() && active.package.id() == recording)
+    }
+
     fn stop(&mut self) -> Result<Outcome, Refusal> {
-        let Active { package, mut session, events, canvas_ms, save_transcript, restore_source, restore_camera } =
+        self.stop_recording().map(|_| Outcome::Stopped)
+    }
+
+    /// Ends the recording even after a failure, returning its id only if it was finalized.
+    fn stop_recording(&mut self) -> Result<Option<RecordingId>, Refusal> {
+        let Active { package, mut session, events, canvas_ms, save_transcript, restore_source, restore_camera, restore_input_overlay } =
             self.active.take().ok_or(Refusal::NotRecording)?;
+        let id = package.id();
         // Key frames are planned in the finalizing write itself, so `pending`
         // is visible as soon as the recording is.
         let extracts = self.coordinator.extracts_keyframes();
@@ -726,6 +781,7 @@ impl<M: Media> RecordingSession<M> {
         }
         self.camera = None;
         self.input_hud = None;
+        self.agent_marks = None;
 
         self.report_status_failure(self.status.step(package.id(), StatusState::Processing, STEP_FINALIZING));
         for notice in session.take_notices().into_iter().chain(session.closing_notices()) {
@@ -741,17 +797,19 @@ impl<M: Media> RecordingSession<M> {
         let finalized = stopped.and_then(|report| {
             self.library.finalize_with_keyframes(package.id(), report, keyframes).map_err(|error| error.to_string())
         });
-        match finalized {
+        let saved = match finalized {
             Ok(metadata) => {
                 let extraction = (extracts && video).then_some(canvas_ms);
                 self.coordinator
                     .finish_recording(save_transcript, self.library.clone(), package, metadata.audio, extraction);
+                Some(id)
             }
             Err(error) => {
                 self.notify(format!("Recording could not be finalized: {error}"));
                 self.report_status_failure(self.status.step(package.id(), StatusState::Failed, STEP_FINALIZE_FAILED));
+                None
             }
-        }
+        };
 
         self.state.phase = Phase::Idle;
         self.state.audio_only = false;
@@ -762,7 +820,35 @@ impl<M: Media> RecordingSession<M> {
         if let Some(prev_camera) = restore_camera {
             self.state.camera = prev_camera;
         }
-        Ok(Outcome::Stopped)
+        if let Some(prev) = restore_input_overlay {
+            self.state.input_overlay = prev;
+        }
+        Ok(saved)
+    }
+
+    pub fn save_agent_screenshot(&self, source: &Source, frame: Frame) -> Result<(RecordingId, u32), Refusal> {
+        if self.state.phase != Phase::Idle {
+            return Err(Refusal::AlreadyRecording);
+        }
+        let (width, height) = (frame.size.width(), frame.size.height());
+        let png = self.media.encode_png(width, height, &frame.image).map_err(err)?;
+        let package = self.library.create_recording(NewRecording {
+            title: source.title(), source: source.description(), audio: vec![],
+        }).map_err(|error| err(error.to_string()))?;
+        let id = package.id();
+        let saved = self.library.add_screenshot(id, Duration::ZERO, PixelRegion { x: 0, y: 0, width, height }, &png)
+            .and_then(|screenshot| self.library.finalize(id, Finalization {
+                duration: Duration::ZERO, encoder: "PNG".into(), frames_written: 1, frames_dropped: 0,
+            }).map(|_| screenshot.number));
+        match saved {
+            Ok(number) => Ok((id, number)),
+            Err(error) => {
+                if let Err(cleanup) = std::fs::remove_dir_all(package.directory()) {
+                    self.notify(format!("Cannot clean up unfinished screenshot: {cleanup}"));
+                }
+                Err(err(error.to_string()).into())
+            }
+        }
     }
 
     pub fn save_screenshot(&mut self, capture: RegionCapture<Vec<u8>>) -> Result<(), Refusal> {
@@ -891,7 +977,7 @@ impl<M: Media> RecordingSession<M> {
 
     /// Layers bottom to top.
     fn layers(&self) -> impl Iterator<Item = &Arc<RgbaLayer>> {
-        [&self.camera, &self.trail, &self.input_hud, &self.marks].into_iter().flatten()
+        [&self.camera, &self.trail, &self.input_hud, &self.agent_marks, &self.marks].into_iter().flatten()
     }
 
     /// `changed` is false when an absent layer was cleared again: the HUD and

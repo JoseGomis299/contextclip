@@ -9,6 +9,8 @@ pub mod control;
 mod hooks;
 mod layered;
 mod processing;
+mod agent_annotation;
+mod agent_capture;
 mod screenshot_notice;
 mod setup;
 mod tooltip;
@@ -199,6 +201,7 @@ struct App {
     setup_store: SetupStore,
     /// Requests from the control pipe that need the recording library.
     remote: Option<mpsc::Receiver<RemoteJob>>,
+    agent_capture: Option<agent_capture::AgentCapture>,
     processing: mpsc::Receiver<ProcessingUpdate>,
     processing_overlay: ProcessingOverlay,
 }
@@ -303,6 +306,7 @@ pub fn run(
         selected_camera: None,
         setup_store: SetupStore::from_appdata(std::env::var_os("LOCALAPPDATA")),
         remote,
+        agent_capture: None,
         processing,
         processing_overlay: ProcessingOverlay::default(),
     };
@@ -561,6 +565,7 @@ impl App {
                     log(&format!("recording request from {:?}: {decision:?}", start.request.client));
                     decision
                 }
+                RemoteRequest::Capture(command, deadline) => self.remote_capture(command, deadline),
                 RemoteRequest::Prune(deadline) => {
                     let decision = self.session.prune_recordings(
                         self.config.retention_days(), deadline,
@@ -673,6 +678,7 @@ impl App {
     }
 
     fn sync_overlays(&mut self) {
+        self.sync_agent_capture();
         let plan = self.overlays.reconcile(self.session.state());
         match plan.trail {
             LifecycleAction::Open => self.open_trail(),
@@ -824,6 +830,9 @@ impl App {
                 let _ = AppendMenuW(menu, flags, *id, PCWSTR(text.as_ptr()));
             }
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+            if self.pending_agent_screenshot() {
+                let _ = AppendMenuW(menu, MF_STRING, 10, w!("Discard pending AI screenshot"));
+            }
             let _ = AppendMenuW(menu, MF_STRING, 9, w!("Quit"));
             let mut at = POINT::default();
             let _ = GetCursorPos(&mut at);
@@ -841,6 +850,7 @@ impl App {
             6 => self.request(Request::ToggleInputOverlay),
             7 => self.trigger_audio_only(),
             8 => self.request(Request::ToggleCamera),
+            10 if self.pending_agent_screenshot() => self.agent_capture = None,
             id if id >= CAMERA_MENU_BASE as i32 => self.choose_camera(id as usize - CAMERA_MENU_BASE),
             id if id >= SOURCE_MENU_BASE as i32 => self.choose_source(id as usize - SOURCE_MENU_BASE),
             9 => {

@@ -100,6 +100,9 @@ See the [Windows visual style guide](docs/visual-style.md) for shared app chrome
 | `get_video` | Yes | A resource link to `video.mp4` (never base64) |
 | `get_audio` | Yes | Whole-track link by default; `delivery: "inline"` returns a 16 kHz mono WAV clip of at most 60 s |
 | `start_recording` | App confirmation | Asks you in the app to start a new recording; capture starts only if you accept |
+| `start_annotated_capture` | App confirmation | Starts a screenshot or silent video session for the display or window selected in the app |
+| `add_capture_annotation` | Existing session | Adds a stroke, arrow, or text label in the captured frame |
+| `finish_annotated_capture` | Existing session | Saves the annotated PNG or video and returns its recording ID, without sharing the media |
 | `save_review` | No | Appends a review with a summary and optional key moments |
 
 Request validation happens before any approval prompt: bad IDs, out-of-range slices, oversized clips and undeclared arguments fail without asking. Error messages never contain local paths. The server also embeds the full interpretation guide in MCP `instructions` and exposes the `review_recording` prompt.

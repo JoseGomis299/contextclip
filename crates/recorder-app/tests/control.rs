@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use recorder_app::control::{
-    Decider, Decision, MAX_REQUEST_BYTES, OneAtATime, PruneResult, Question, RecordingMode, RecordingRequest, ShareContent,
+    CaptureResult, Decider, Decision, MAX_REQUEST_BYTES, OneAtATime, PruneResult, Question, RecordingMode, RecordingRequest, ShareContent,
     ShareRequest, handle_line, recording_prompt, serve, share_prompt,
 };
 
@@ -47,6 +47,44 @@ const RECORDING_LINE: &str =
 
 fn reply(line: &str, decider: &dyn Decider) -> String {
     handle_line(line.as_bytes(), decider).to_line()
+}
+
+#[test]
+fn annotated_start_can_be_declined_without_issuing_a_session() {
+    let fake = Fake::new(Decision::Declined);
+    let line = r#"{"id":7,"type":"request_annotated_capture","kind":"screenshot","client":"pi","description":"label the checkout"}"#;
+    assert_eq!(reply(line, &fake), "{\"id\":7,\"approved\":false}\n");
+    assert_eq!(fake.asked().len(), 1);
+}
+
+#[test]
+fn approved_annotated_finish_returns_only_the_saved_media_key() {
+    let fake = Fake::new(Decision::Capture(CaptureResult::Finished {
+        recording_id: ID.parse().unwrap(), screenshot_number: Some(1),
+    }));
+    let request = r#"{"id":7,"type":"finish_annotated_capture","session_id":"abcdef0123456789abcdef0123456789"}"#;
+    assert_eq!(reply(request, &fake), format!(
+        "{{\"id\":7,\"approved\":true,\"result\":{{\"recording_id\":\"{ID}\",\"screenshot_number\":1}}}}\n"
+    ));
+    assert_eq!(fake.asked().len(), 1);
+}
+
+#[test]
+fn invalid_annotated_commands_do_not_reach_the_app() {
+    let fake = Fake::new(Decision::Approved);
+    for input in [
+        r#"{"id":7,"type":"request_annotated_capture","kind":"video","client":"pi","description":"review","approved":true}"#.to_owned(),
+        r#"{"id":7,"type":"finish_annotated_capture","session_id":"not-an-id"}"#.to_owned(),
+        format!(r#"{{"id":7,"type":"add_capture_annotation","session_id":"{ID}","annotation":{{"kind":"arrow","from":[0,0],"to":[1001,500]}}}}"#),
+        format!(r#"{{"id":7,"type":"finish_annotated_capture","session_id":"{ID}","session_id":"{ID}"}}"#),
+    ] {
+        let response: serde_json::Value = serde_json::from_str(&reply(&input, &fake)).unwrap();
+        assert_eq!(response["id"], 7);
+        assert_eq!(response["approved"], false);
+        assert!(response["error"].is_string());
+        assert!(response.get("result").is_none());
+    }
+    assert!(fake.asked().is_empty());
 }
 
 #[test]

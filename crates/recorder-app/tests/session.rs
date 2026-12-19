@@ -535,6 +535,54 @@ fn pause_freeze_and_overlay_calls_reach_the_session_and_stop_works_while_paused(
 }
 
 #[test]
+fn annotated_video_is_silent_and_bound_to_its_own_recording() {
+    let mut rig = rig(Script::default(), TranscriptOutcome::Unavailable("no whisper".into()));
+    let id = rig.backend.start_agent_video(window()).unwrap();
+    assert!(rig.requests.borrow()[0].is_empty());
+    assert!(!rig.backend.state().input_overlay);
+    let layer = RgbaLayer::new(Size::new(4, 2).unwrap());
+    let wrong = "0123456789abcdef0123456789abcdef".parse().unwrap();
+    assert_eq!(rig.backend.append_agent_mark(wrong, layer.clone()), Err(Refusal::NotRecording));
+    assert_eq!(rig.backend.finish_agent_video(wrong), Err(Refusal::NotRecording));
+    assert!(rig.overlay_ptrs.borrow().is_empty());
+    assert!(rig.library.latest().unwrap().is_none());
+    rig.backend.append_agent_mark(id, layer.clone()).unwrap();
+    assert_eq!(rig.overlay_ptrs.borrow().len(), 1);
+    assert!(rig.overlay_ptrs.borrow()[0].is_some());
+    assert_eq!(rig.backend.finish_agent_video(id), Ok(id));
+    assert!(rig.library.get(id).unwrap().has_video);
+    assert!(rig.backend.state().input_overlay);
+    assert_eq!(rig.backend.finish_agent_video(id), Err(Refusal::NotRecording));
+    rig.backend.handle(Request::ToggleRecording).unwrap();
+    assert_eq!(rig.backend.append_agent_mark(id, layer), Err(Refusal::NotRecording));
+    assert_eq!(rig.overlay_ptrs.borrow().len(), 1);
+}
+
+#[test]
+fn annotated_screenshot_finalizes_only_a_png() {
+    let rig = rig(
+        Script { reject_next_screenshot: Cell::new(true), ..Script::default() },
+        TranscriptOutcome::Unavailable("no whisper".into()),
+    );
+    let source = window();
+    let mut frame = frame();
+    frame.image[0..4].copy_from_slice(&[0, 0, 255, 255]);
+    assert_eq!(rig.backend.save_agent_screenshot(&source, frame.clone()),
+        Err(Refusal::Failed("invalid input: screenshot is not a PNG image".into())));
+    assert!(rig.library.list().unwrap().recordings.is_empty());
+    let mut expected = b"\x89PNG\r\n\x1a\n4x2:".to_vec();
+    expected.extend(&frame.image);
+    let (id, number) = rig.backend.save_agent_screenshot(&source, frame).unwrap();
+    assert_eq!(number, 1);
+    let details = rig.library.get(id).unwrap();
+    assert!(!details.has_video);
+    let [shot] = details.screenshots.as_slice() else { panic!("expected one screenshot") };
+    assert_eq!(shot.media_time_ms, 0);
+    assert_eq!(std::fs::read(&shot.image).unwrap(), expected);
+    assert_eq!(*rig.calls.borrow(), ["encode:4x2", "encode:4x2"]);
+}
+
+#[test]
 fn screenshot_saves_the_cropped_region_at_the_invocation_media_time() {
     let mut rig = rig(recorded_mic(), TranscriptOutcome::Unavailable("no whisper".into()));
     rig.backend.handle(Request::ToggleRecording).unwrap();

@@ -32,7 +32,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BOOL, PCWSTR, PWSTR};
 
-use crate::control::{ANSWER_TIMEOUT, Decider, Decision, Question, RecordingRequest, share_prompt};
+use crate::control::{ANSWER_TIMEOUT, CaptureCommand, Decider, Decision, Question, RecordingRequest, share_prompt};
 
 use super::{WM_REMOTE, log, wide};
 
@@ -342,6 +342,7 @@ pub(crate) struct RemoteStart {
 
 pub(crate) enum RemoteRequest {
     Start(RemoteStart),
+    Capture(CaptureCommand, Instant),
     Prune(Instant),
 }
 
@@ -370,6 +371,7 @@ impl Decider for AppDecider {
                 };
             }
             Question::Recording(request) => RemoteRequest::Start(RemoteStart { request: request.clone(), deadline }),
+            Question::Capture(command) => RemoteRequest::Capture(command.clone(), deadline),
             Question::Prune => RemoteRequest::Prune(deadline),
         };
         let (reply, decision) = mpsc::channel();

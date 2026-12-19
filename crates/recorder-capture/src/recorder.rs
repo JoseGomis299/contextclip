@@ -120,6 +120,14 @@ impl CaptureTarget {
         })
     }
 
+    /// Takes one frame from this target and closes the capture session. No encoder is opened.
+    pub fn capture_frame(self) -> Result<ComposedFrame, RecorderError> {
+        on_mta(move || {
+            let bitmap = crate::capture(&self.item).map_err(|_| RecorderError::NoSourceFrame)?;
+            crate::bitmap_frame(&bitmap)
+        })
+    }
+
     pub fn display_name(&self) -> Option<String> {
         self.item.DisplayName().ok().map(|name| name.to_string())
     }

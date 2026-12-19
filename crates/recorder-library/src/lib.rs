@@ -36,7 +36,7 @@ pub struct InvalidRecordingId;
 
 impl RecordingId {
     /// A fresh random 128-bit id from the operating system's generator.
-    pub(crate) fn generate() -> std::io::Result<Self> {
+    pub fn generate() -> std::io::Result<Self> {
         let mut bytes = [0u8; 16];
         getrandom::fill(&mut bytes).map_err(|e| std::io::Error::other(e.to_string()))?;
         Ok(Self(u128::from_le_bytes(bytes)))
