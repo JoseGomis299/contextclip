@@ -1,5 +1,7 @@
 //! Tool definitions and handlers.
 
+mod annotated;
+
 use crate::RpcError;
 use crate::audio::{MAX_INLINE_AUDIO_MS, TrackError, WavTrack, clip_wav_len};
 use crate::clip::{ClipPlan, MAX_CLIP_MS};
@@ -68,6 +70,7 @@ fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> 
 pub(crate) fn definitions() -> Value {
     let id = json!({"type": "string", "description": "Recording id: 32 lowercase hex characters"});
     let ms = |what: &str| json!({"type": "integer", "minimum": 0, "description": what});
+    let [start_annotated, add_annotation, finish_annotated] = annotated::definitions();
     json!([
         tool("list_recordings", "List finalized recordings, newest first: id, title, target, times, duration, screenshots (media time and region), transcript/events status and review count. Metadata only; no approval needed.", json!({}), &[]),
         tool("get_latest_recording", "Metadata of the most recently finalized recording (never one still recording).", json!({}), &[]),
@@ -82,6 +85,9 @@ pub(crate) fn definitions() -> Value {
         tool("get_video", "A file link to the recording's video.mp4 (never inline; unavailable for audio-only recordings). Needs the user's approval in the app.", json!({"id": id}), &["id"]),
         tool("get_audio", "A recording's WAV audio track (narration.wav for microphone or system.wav for system capture). delivery=\"link\" (default) or \"auto\" returns a file link to the whole track. delivery=\"inline\" returns [from_ms, to_ms) as a 16 kHz mono 16-bit WAV MCP audio block (at most 60 s per call); request inline only if you can listen to audio input, otherwise use get_transcript. Needs the user's approval in the app.", json!({"id": id, "track": {"type": "string", "enum": ["microphone", "system"], "description": "Optional track to open; defaults to microphone (narration.wav) if present, else system (system.wav)"}, "from_ms": ms("Clip start for inline delivery, default 0"), "to_ms": ms("Clip end (exclusive) for inline delivery, default end of recording; at most 60000 ms after from_ms"), "delivery": {"type": "string", "enum": ["link", "inline", "auto"], "description": "\"link\" (default) or \"auto\": file link to the whole track. \"inline\": base64 16 kHz mono WAV clip of the range, only if you can listen to audio."}}), &["id"]),
         tool("start_recording", "Ask the user, in the app, to start a new recording. Returns whether they accepted; capture never starts without their confirmation.", json!({"description": {"type": "string", "description": "What to record and why, shown to the user"}}), &["description"]),
+        start_annotated,
+        add_annotation,
+        finish_annotated,
         tool("save_review", "Append your completed review of a recording: a short summary and key moments. Call once per review; this is the only way a review is saved.", json!({"id": id, "summary": {"type": "string"}, "key_moments": {"type": "array", "items": {"type": "object", "properties": {"at_ms": ms("Media time"), "note": {"type": "string"}}, "required": ["at_ms", "note"], "additionalProperties": false}}}), &["id", "summary"]),
     ])
 }
@@ -115,6 +121,9 @@ pub(crate) fn call<C: AppControl>(cx: &Context<C>, params: &Value) -> Result<Val
         "get_video" => get_video(cx, args),
         "get_audio" => get_audio(cx, args),
         "start_recording" => start_recording(cx, args),
+        "start_annotated_capture" => annotated::start(cx, args),
+        "add_capture_annotation" => annotated::add(cx, args),
+        "finish_annotated_capture" => annotated::finish(cx, args),
         "save_review" => save_review(cx, args),
         _ => return Err(RpcError::new(-32602, format!("Unknown tool: {name}"))),
     };

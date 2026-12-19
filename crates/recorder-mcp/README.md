@@ -2,8 +2,8 @@
 
 `video-prompting-mcp` is a Model Context Protocol server over stdio for the local
 Video Prompting recording library. An AI client can list and search recordings, read
-their metadata, ask the user to share content, ask the user to start a recording,
-and save a review.
+their metadata, ask the user to share content or start a capture, add marks during
+an approved annotated capture, and save a review.
 
 Content (transcripts, events, screenshots, overview grids, frames, video clips,
 the video and audio files, inline audio clips) is disclosed **only after
@@ -66,8 +66,40 @@ official Rust SDK (`rmcp`) needs Tokio for stdio. A loop over `serde_json` is ab
 | `get_clip(id, from_ms, to_ms)` | yes | an MP4 clip of `[from_ms, to_ms)` (video recordings only): starts at the preceding keyframe and lasts at most 60 s. Returned as an embedded `resource` block (`video/mp4`, base64) plus a caption with the disk path; `structuredContent` gives `path`, keyframe-aligned `from_ms`/`to_ms`, `duration_ms` and `bytes`. Remuxed without re-encoding |
 | `get_video(id)` | yes | a `resource_link` to the `file:///…/video.mp4` URI, never base64 |
 | `get_audio(id, track?, from_ms?, to_ms?, delivery?)` | yes | `delivery: "link"` (default) or `"auto"`: a `resource_link` to `narration.wav` or `system.wav` (the whole track). `"inline"`: a caption plus an MCP `audio` block (`audio/wav`, 16 kHz mono 16-bit) of `[from_ms, to_ms)`, at most 60 s (see inline audio below) |
-| `start_recording(description)` | app confirmation | `{accepted}`; capture starts only if the user accepts in the app |
+| `start_recording(description)` | app confirmation | `{accepted}`; starts a regular recording only if the user accepts in the app |
+| `start_annotated_capture(kind, description)` | app confirmation | `{session_id}` after the user starts a `screenshot` or `video` session in the app |
+| `add_capture_annotation(session_id, annotation)` | active approved session | `{}` after adding one mark to the held screenshot frame or live video |
+| `finish_annotated_capture(session_id)` | active approved session | `{recording_id, screenshot_number: 1}` for a screenshot or `{recording_id}` for a video |
 | `save_review(id, summary, key_moments?)` | no | appends one review (reviewer = client name) |
+
+For an annotated capture, choose a display or window in the Windows app's
+**Source** menu first. The app asks the user to approve capture of that source.
+The description must be nonblank, at most 500 characters, and contain no control
+characters. A screenshot holds one frame for annotation before saving a PNG.
+A video starts without audio and includes marks added while it records. Marks
+are part of the output, not drawn on the desktop.
+
+Use the `session_id` issued by the app. It is a 32-character lowercase
+hexadecimal capability, not a recording ID or client name. Treat it as private.
+The session ends when it is finished, when the user stops the video or discards
+an unfinished screenshot in the tray menu, or when the app quits. If the user
+declines or the session is unavailable, the tool returns an error.
+
+| Annotation | Shape | Constraints |
+| - | - | - |
+| Stroke | `{"kind":"stroke","points":[[0,0],[1000,1000]]}` | 2–128 points |
+| Arrow | `{"kind":"arrow","from":[100,200],"to":[300,400]}` | endpoints must differ |
+| Text | `{"kind":"text","at":[50,100],"text":"Checkout"}` | 1–120 characters, nonblank, one line, no control characters |
+
+Points are pairs of integers from 0 to 1000, inclusive, relative to the captured
+frame: `[0,0]` is the top-left, and `[1000,1000]` the bottom-right. They are never
+desktop coordinates. Extra fields, file paths as arguments, and executable
+or automation actions are not supported.
+
+All three tools return metadata only, never an image, video, file path or
+resource link. Use `get_screenshot(id, number)` or `get_video(id)` with the saved
+`recording_id` (and `screenshot_number` for a screenshot); reading that media
+requires its own approval in the app.
 
 Transcript paging works as follows:
 
@@ -157,7 +189,28 @@ when:
   auto-decline.
 
 For `request_recording`, `approved: true` means the user accepted the local
-confirmation and the app started capture.
+confirmation and the app started capture. This legacy request does not accept annotations.
+
+Annotated capture uses these requests on the same pipe:
+
+```json
+{"id":"4242-3","type":"request_annotated_capture","kind":"screenshot","description":"Highlight checkout","client":"pi"}
+{"id":"4242-4","type":"add_capture_annotation","session_id":"1123456789abcdef0123456789abcdef","annotation":{"kind":"text","at":[50,100],"text":"Checkout"}}
+{"id":"4242-5","type":"finish_annotated_capture","session_id":"1123456789abcdef0123456789abcdef"}
+```
+
+Each approved reply must contain the matching `id` and exactly the result object
+for that operation. For the requests above:
+
+```json
+{"id":"4242-3","approved":true,"result":{"session_id":"1123456789abcdef0123456789abcdef"}}
+{"id":"4242-4","approved":true,"result":{}}
+{"id":"4242-5","approved":true,"result":{"recording_id":"0123456789abcdef0123456789abcdef","screenshot_number":1}}
+```
+
+For video, omit `screenshot_number` (do not send `null`). A refusal has
+`approved: false` and no `result`. Extra fields in these replies or their result
+objects are rejected; any `error` field still fails closed, including `error: null`.
 
 The app should auto-decline a confirmation that the user leaves unanswered, for
 example after 120 s, so the MCP call does not hang. The trait is

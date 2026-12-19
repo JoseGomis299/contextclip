@@ -12,7 +12,9 @@ mod control;
 mod frames;
 mod tools;
 
-pub use control::{AppControl, ControlRequest, PIPE_NAME, PipeControl, ShareContent};
+pub use control::{
+    AnnotatedCaptureRequest, AnnotatedCaptureResult, AppControl, ControlRequest, PIPE_NAME, PipeControl, ShareContent,
+};
 pub use frames::{FrameFormat, MAX_FRAME_WIDTH, MAX_FRAMES, extract_frames, extract_frames_with_format, plan_frames};
 
 use serde_json::{Value, json};

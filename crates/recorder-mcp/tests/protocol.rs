@@ -4,7 +4,7 @@ use recorder_library::{
     AudioSource, Finalization, KeyMoment, Library, NewRecording, NewReview, PixelRegion,
     RecordingId, Transcript, TranscriptSegment,
 };
-use recorder_mcp::{AppControl, ControlRequest, Server};
+use recorder_mcp::{AnnotatedCaptureRequest, AnnotatedCaptureResult, AppControl, ControlRequest, Server};
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -58,7 +58,7 @@ impl AppControl for FakeApp {
     }
 }
 
-fn exchange(root: &Path, app: &FakeApp, messages: &[Value]) -> Vec<Value> {
+fn exchange(root: &Path, app: &impl AppControl, messages: &[Value]) -> Vec<Value> {
     let input: String = messages.iter().map(|m| format!("{m}\n")).collect();
     let mut output = Vec::new();
     Server::new(root, app).serve(input.as_bytes(), &mut output).unwrap();
@@ -81,7 +81,7 @@ fn initialized() -> Value {
 }
 
 /// Runs one `tools/call` after the legacy handshake and returns its `result`.
-fn call(root: &Path, app: &FakeApp, tool: &str, arguments: Value) -> Value {
+fn call(root: &Path, app: &impl AppControl, tool: &str, arguments: Value) -> Value {
     let replies = exchange(root, app, &[initialize(), initialized(), json!({
         "jsonrpc": "2.0", "id": 2, "method": "tools/call",
         "params": {"name": tool, "arguments": arguments}
@@ -197,13 +197,54 @@ fn tools_list_names_every_tool_with_an_object_schema() {
     let mut names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     names.sort();
     assert_eq!(names, vec![
-        "get_audio", "get_clip", "get_events", "get_frames", "get_latest_recording", "get_overview",
-        "get_recording", "get_screenshot", "get_transcript", "get_video", "list_recordings",
-        "save_review", "search_recordings", "start_recording",
+        "add_capture_annotation", "finish_annotated_capture", "get_audio", "get_clip",
+        "get_events", "get_frames", "get_latest_recording", "get_overview", "get_recording",
+        "get_screenshot", "get_transcript", "get_video", "list_recordings", "save_review",
+        "search_recordings", "start_annotated_capture", "start_recording",
     ]);
     for tool in tools {
         assert_eq!(tool["inputSchema"]["type"], "object", "{tool}");
         assert!(tool["description"].as_str().is_some_and(|d| !d.is_empty()), "{tool}");
+    }
+    let schema = |name| &tools.iter().find(|t| t["name"] == name).unwrap()["inputSchema"];
+    for (name, required) in [
+        ("start_annotated_capture", json!(["kind", "description"])),
+        ("add_capture_annotation", json!(["session_id", "annotation"])),
+        ("finish_annotated_capture", json!(["session_id"])),
+    ] {
+        let schema = schema(name);
+        assert_eq!(schema["required"], required);
+        assert_eq!(schema["additionalProperties"], false);
+        assert_eq!(schema["properties"].as_object().unwrap().len(), required.as_array().unwrap().len());
+    }
+    assert_eq!(schema("start_recording")["properties"].as_object().unwrap().len(), 1);
+    let start = &schema("start_annotated_capture")["properties"];
+    assert_eq!(start["kind"]["enum"], json!(["screenshot", "video"]));
+    assert_eq!(start["description"]["maxLength"], 500);
+    let add = &schema("add_capture_annotation")["properties"];
+    assert_eq!(add["session_id"]["pattern"], "^[0-9a-f]{32}$");
+    assert_eq!(add["session_id"], schema("finish_annotated_capture")["properties"]["session_id"]);
+    let variants = add["annotation"]["oneOf"].as_array().unwrap();
+    assert_eq!(variants.len(), 3);
+    for (variant, (kind, fields)) in variants.iter().zip([
+        ("stroke", json!(["kind", "points"])),
+        ("arrow", json!(["kind", "from", "to"])),
+        ("text", json!(["kind", "at", "text"])),
+    ]) {
+        assert_eq!(variant["properties"]["kind"]["const"], kind);
+        assert_eq!(variant["required"], fields);
+        assert_eq!(variant["additionalProperties"], false);
+    }
+    assert_eq!(variants[0]["properties"]["points"]["minItems"], 2);
+    assert_eq!(variants[0]["properties"]["points"]["maxItems"], 128);
+    assert_eq!(variants[2]["properties"]["text"]["maxLength"], 120);
+    for point in [
+        &variants[0]["properties"]["points"]["items"], &variants[1]["properties"]["from"],
+        &variants[1]["properties"]["to"], &variants[2]["properties"]["at"],
+    ] {
+        assert_eq!(point["minItems"], 2);
+        assert_eq!(point["maxItems"], 2);
+        assert_eq!(point["items"], json!({"type":"integer", "minimum": 0, "maximum": 1000}));
     }
 }
 
@@ -617,6 +658,185 @@ fn start_recording_reports_the_users_answer_and_fails_closed() {
     assert_eq!(result["isError"], true);
     assert!(text_of(&result).contains("could not be reached"), "{result}");
     assert!(!text_of(&result).contains("app not found"), "control details stay in the log: {result}");
+}
+
+#[test]
+fn legacy_start_recording_rejects_an_annotation_without_asking() {
+    let root = TempRoot::new();
+    let app = FakeApp::answering(Ok(true));
+    assert_eq!(call(root.path(), &app, "start_recording", json!({
+        "description": "checkout", "annotation": {"kind": "text", "at": [0, 0], "text": "checkout"},
+    })), capture_error("unknown argument `annotation` for start_recording (accepted: description)"));
+    assert!(app.requests.borrow().is_empty());
+}
+
+const SESSION: &str = "1123456789abcdef0123456789abcdef";
+const START: &str = "start_annotated_capture";
+const ADD: &str = "add_capture_annotation";
+const FINISH: &str = "finish_annotated_capture";
+
+struct CaptureApp {
+    answers: RefCell<std::collections::VecDeque<Result<Option<AnnotatedCaptureResult>, String>>>,
+    requests: RefCell<Vec<Value>>,
+}
+
+impl CaptureApp {
+    fn new(answers: impl IntoIterator<Item = Result<Option<AnnotatedCaptureResult>, String>>) -> Self {
+        Self { answers: RefCell::new(answers.into_iter().collect()), requests: RefCell::new(Vec::new()) }
+    }
+}
+
+impl AppControl for CaptureApp {
+    fn request(&self, _: &ControlRequest) -> Result<bool, String> {
+        panic!("annotated tools must not call legacy control")
+    }
+
+    fn request_annotated(&self, request: &AnnotatedCaptureRequest) -> Result<Option<AnnotatedCaptureResult>, String> {
+        self.requests.borrow_mut().push(serde_json::to_value(request).unwrap());
+        self.answers.borrow_mut().pop_front().expect("unexpected annotated control dispatch")
+    }
+}
+
+fn capture_error(message: &str) -> Value {
+    json!({"resultType": "complete", "content": [{"type": "text", "text": message}], "isError": true})
+}
+
+fn capture_success(body: Value) -> Value {
+    json!({"resultType": "complete", "content": [{"type": "text", "text": body.to_string()}],
+           "structuredContent": body, "isError": false})
+}
+
+#[test]
+fn annotated_capture_validates_before_dispatch() {
+    let root = TempRoot::new();
+    let app = CaptureApp::new([]);
+    let description = "`description` must be a nonblank string of at most 500 characters without control characters";
+    for input in [json!(null), json!(4), json!(""), json!("  \u{2003}"), json!("\ncheckout"), json!("é".repeat(501))] {
+        assert_eq!(call(root.path(), &app, START, json!({"kind": "video", "description": input})), capture_error(description));
+    }
+    assert_eq!(call(root.path(), &app, START, json!({"kind": "window", "description": "checkout"})),
+        capture_error("`kind` must be \"screenshot\" or \"video\""));
+    for (tool, args, allowed) in [
+        (START, json!({"kind": "video", "description": "checkout", "path": "anything"}), "description, kind"),
+        (ADD, json!({"session_id": SESSION, "annotation": {}, "path": "anything"}), "annotation, session_id"),
+        (FINISH, json!({"session_id": SESSION, "path": "anything"}), "session_id"),
+    ] {
+        assert_eq!(call(root.path(), &app, tool, args),
+            capture_error(&format!("unknown argument `path` for {tool} (accepted: {allowed})")));
+    }
+    for session in [json!(null), json!("../x"), json!("pi"), json!(SESSION.to_ascii_uppercase()), json!(&SESSION[..31])] {
+        for (tool, args) in [
+            (ADD, json!({"session_id": session, "annotation": {"kind": "text", "at": [0, 0], "text": "x"}})),
+            (FINISH, json!({"session_id": session})),
+        ] {
+            assert_eq!(call(root.path(), &app, tool, args),
+                capture_error("`session_id` must be 32 lowercase hexadecimal characters"));
+        }
+    }
+    for annotation in [
+        json!(null), json!({"kind": "click", "at": [0, 0]}), json!({"kind": "stroke", "points": [[0, 0], [1, 1]], "color": "red"}),
+        json!({"kind": "arrow", "from": [0, 0], "to": [1, 1], "path": "x"}),
+        json!({"kind": "text", "at": [0, 0], "text": "x", "command": "x"}),
+        json!({"kind": "text", "at": [0.5, 0], "text": "x"}), json!({"kind": "text", "at": [0, 0, 0], "text": "x"}),
+    ] {
+        assert_eq!(call(root.path(), &app, ADD, json!({"session_id": SESSION, "annotation": annotation})),
+            capture_error("`annotation` must be a stroke, arrow or text in the advertised format"), "{annotation}");
+    }
+    let points = "a stroke must have 2 to 128 points";
+    let coordinates = "annotation coordinates must be between 0 and 1000";
+    let visible_text = "annotation text must be 1 to 120 characters of visible single-line text without controls";
+    for (annotation, reason) in [
+        (json!({"kind": "stroke", "points": [[0, 0]]}), points),
+        (json!({"kind": "stroke", "points": vec![[0, 0]; 129]}), points),
+        (json!({"kind": "stroke", "points": [[0, -1], [1, 1]]}), coordinates),
+        (json!({"kind": "arrow", "from": [0, 0], "to": [1001, 0]}), coordinates),
+        (json!({"kind": "arrow", "from": [1, 1], "to": [1, 1]}), "an arrow must have distinct endpoints"),
+        (json!({"kind": "text", "at": [-1, 0], "text": "x"}), coordinates),
+        (json!({"kind": "text", "at": [0, 0], "text": ""}), visible_text),
+        (json!({"kind": "text", "at": [0, 0], "text": "  \u{200b}"}), visible_text),
+        (json!({"kind": "text", "at": [0, 0], "text": "é".repeat(121)}), visible_text),
+        (json!({"kind": "text", "at": [0, 0], "text": "x\ny"}), visible_text),
+        (json!({"kind": "text", "at": [0, 0], "text": "x\u{7f}"}), visible_text),
+    ] {
+        assert_eq!(call(root.path(), &app, ADD, json!({"session_id": SESSION, "annotation": annotation})),
+            capture_error(&format!("invalid annotation: {reason}")), "{annotation}");
+    }
+    assert!(app.requests.borrow().is_empty());
+    assert_eq!(call(root.path(), &app, "list_recordings", json!({})),
+        capture_success(json!({"recordings": [], "skipped_entries": 0})));
+}
+
+#[test]
+fn annotated_capture_dispatches_exact_fields_and_returns_only_metadata() {
+    let root = TempRoot::new();
+    let (_library, recording_id) = demo_library(root.path());
+    let session_id = SESSION.parse().unwrap();
+    let marks = [
+        json!({"kind": "stroke", "points": [[0, 0], [1000, 1000]]}),
+        json!({"kind": "stroke", "points": (0..128).map(|x| [x, x]).collect::<Vec<_>>()}),
+        json!({"kind": "arrow", "from": [1000, 0], "to": [0, 1000]}),
+        json!({"kind": "text", "at": [0, 1000], "text": "é".repeat(120)}),
+    ];
+    for (kind, finish, body) in [
+        ("screenshot", AnnotatedCaptureResult::Screenshot { recording_id }, json!({"recording_id": recording_id, "screenshot_number": 1})),
+        ("video", AnnotatedCaptureResult::Video { recording_id }, json!({"recording_id": recording_id})),
+    ] {
+        let app = CaptureApp::new(std::iter::once(Ok(Some(AnnotatedCaptureResult::Started { session_id })))
+            .chain(marks.iter().map(|_| Ok(Some(AnnotatedCaptureResult::Added))))
+            .chain([Ok(Some(finish))]));
+        let description = format!(" {} ", "é".repeat(498));
+        let calls = std::iter::once((START, json!({"kind": kind, "description": description}), json!({"session_id": SESSION})))
+            .chain(marks.iter().map(|annotation| (ADD, json!({"session_id": SESSION, "annotation": annotation}), json!({}))))
+            .chain([(FINISH, json!({"session_id": SESSION}), body)]);
+        let mut messages = vec![initialize(), initialized()];
+        let mut expected_replies = Vec::new();
+        for (i, (tool, arguments, body)) in calls.enumerate() {
+            let id = i + 2;
+            messages.push(json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": tool, "arguments": arguments}}));
+            expected_replies.push(json!({"jsonrpc": "2.0", "id": id, "result": capture_success(body)}));
+        }
+        assert_eq!(exchange(root.path(), &app, &messages)[1..], expected_replies);
+        let expected = std::iter::once(json!({"type": "request_annotated_capture", "kind": kind, "description": description, "client": "pi"}))
+            .chain(marks.iter().map(|annotation| json!({"type": "add_capture_annotation", "session_id": SESSION, "annotation": annotation})))
+            .chain([json!({"type": "finish_annotated_capture", "session_id": SESSION})]).collect::<Vec<_>>();
+        assert_eq!(*app.requests.borrow(), expected);
+        assert!(app.answers.borrow().is_empty());
+    }
+}
+
+#[test]
+fn annotated_capture_declines_unavailable_or_mismatched_results() {
+    let root = TempRoot::new();
+    let unconfirmed = capture_error("The Video Prompting app did not confirm the annotated capture request (details are in the server log).");
+    let legacy = FakeApp::answering(Ok(true));
+    let start = json!({"kind": "screenshot", "description": "checkout"});
+    assert_eq!(call(root.path(), &legacy, START, start.clone()), unconfirmed);
+    assert!(legacy.requests.borrow().is_empty());
+    let cases = [
+        (START, start),
+        (ADD, json!({"session_id": SESSION, "annotation": {"kind": "text", "at": [0, 0], "text": "x"}})),
+        (FINISH, json!({"session_id": SESSION})),
+    ];
+    for (tool, arguments) in cases {
+        let declined = CaptureApp::new([Ok(None)]);
+        assert_eq!(call(root.path(), &declined, tool, arguments.clone()),
+            capture_error("The annotated capture request was declined or the session is not available."));
+        assert_eq!(declined.requests.borrow().len(), 1);
+        let failed = CaptureApp::new([Err(r"unexpected C:\private\capture".into())]);
+        assert_eq!(call(root.path(), &failed, tool, arguments), unconfirmed);
+        assert_eq!(failed.requests.borrow().len(), 1);
+    }
+    let mismatched = CaptureApp::new([Ok(Some(AnnotatedCaptureResult::Video { recording_id: SESSION.parse().unwrap() }))]);
+    assert_eq!(call(root.path(), &mismatched, FINISH, json!({"session_id": SESSION})), unconfirmed);
+    let wrong_operation = CaptureApp::new([Ok(Some(AnnotatedCaptureResult::Added))]);
+    assert_eq!(call(root.path(), &wrong_operation, FINISH, json!({"session_id": SESSION})), unconfirmed);
+
+    let echoed_client = CaptureApp::new([Ok(Some(AnnotatedCaptureResult::Started { session_id: SESSION.parse().unwrap() }))]);
+    let replies = exchange(root.path(), &echoed_client, &[json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {
+        "name": START, "arguments": {"kind": "video", "description": "checkout"},
+        "_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientInfo": {"name": SESSION, "version": "5"}}
+    }})]);
+    assert_eq!(replies, [json!({"jsonrpc": "2.0", "id": 7, "result": unconfirmed})]);
 }
 
 #[test]

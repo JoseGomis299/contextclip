@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 recorder-library = { path = "../recorder-library" }
+recorder-interaction = { path = "../recorder-interaction" }
 # Shared Media Foundation frame decode / WIC encode (one owner, also used by the app).
 recorder-frames = { path = "../recorder-frames" }
 # Shared downmix/resampler for inline audio clips (one owner of that filter).

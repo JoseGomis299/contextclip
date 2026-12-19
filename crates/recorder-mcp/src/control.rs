@@ -2,10 +2,13 @@
 //!
 //! Wire format (see README): newline-delimited JSON over a named pipe. The
 //! server writes one request object and reads one response line
-//! `{"id", "approved", "error"?}`. Anything other than an explicit approval
-//! for the same id is a refusal.
+//! `{"id", "approved", "error"?}`. An approved annotated capture reply
+//! also carries an operation-specific `result` object.
 
-use serde::Serialize;
+use recorder_interaction::annotation::{Annotation, CaptureKind};
+use recorder_library::RecordingId;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
@@ -48,15 +51,47 @@ pub enum ControlRequest {
     RequestRecording { client: String, description: String },
 }
 
+/// Requests for a separately consented capture session. Only Start carries
+/// client identity; the other operations require the app-issued capability.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(tag = "type")]
+pub enum AnnotatedCaptureRequest {
+    #[serde(rename = "request_annotated_capture")]
+    Start { kind: CaptureKind, description: String, client: String },
+    #[serde(rename = "add_capture_annotation")]
+    Add { session_id: RecordingId, annotation: Annotation },
+    #[serde(rename = "finish_annotated_capture")]
+    Finish { session_id: RecordingId },
+}
+
+/// The validated metadata returned by the app, never a path or media block.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum AnnotatedCaptureResult {
+    Started { session_id: RecordingId },
+    Added,
+    Screenshot { recording_id: RecordingId },
+    Video { recording_id: RecordingId },
+}
+
 pub trait AppControl {
     /// `Ok(true)` only when the user approved; `Err` when the app could not be
     /// asked (callers must fail closed).
     fn request(&self, request: &ControlRequest) -> Result<bool, String>;
+
+    /// `Ok(None)` for an explicit refusal; legacy controls cannot approve
+    /// annotated capture and reject it by default.
+    fn request_annotated(&self, _: &AnnotatedCaptureRequest) -> Result<Option<AnnotatedCaptureResult>, String> {
+        Err("annotated capture is not supported by this app control".into())
+    }
 }
 
 impl<T: AppControl + ?Sized> AppControl for &T {
     fn request(&self, request: &ControlRequest) -> Result<bool, String> {
         (**self).request(request)
+    }
+
+    fn request_annotated(&self, request: &AnnotatedCaptureRequest) -> Result<Option<AnnotatedCaptureResult>, String> {
+        (**self).request_annotated(request)
     }
 }
 
@@ -76,6 +111,71 @@ fn parse_response(line: &str, id: &str) -> Result<bool, String> {
         .get("approved")
         .and_then(Value::as_bool)
         .ok_or_else(|| "invalid reply from the app: `approved` is not a boolean".into())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AnnotatedReply<T> {
+    id: String,
+    approved: bool,
+    result: Option<T>,
+}
+
+fn annotated_reply<T: DeserializeOwned>(line: &str, id: &str) -> Result<Option<T>, String> {
+    // Serde structs also accept positional arrays. Require JSON objects on
+    // the wire, and don't let Option interpret an explicit null as absence.
+    // Deserialize the original line for strict field and duplicate checking.
+    let invalid = |e| format!("invalid annotated capture reply from the app: {e}");
+    if !line.ends_with('\n') {
+        return Err("incomplete or oversized annotated capture reply from the app".into());
+    }
+    let shape: Value = serde_json::from_str(line).map_err(invalid)?;
+    if !shape.is_object() || shape.get("result").is_some_and(|result| !result.is_object()) {
+        return Err("invalid annotated capture reply object".into());
+    }
+    // No `error` field is declared: even `error: null` makes this invalid.
+    let reply: AnnotatedReply<T> = serde_json::from_str(line).map_err(invalid)?;
+    if reply.id != id {
+        return Err("the app answered a different request".into());
+    }
+    if reply.approved != reply.result.is_some() {
+        return Err("annotated capture approval and result do not agree".into());
+    }
+    Ok(reply.result)
+}
+
+fn parse_annotated_response(
+    line: &str,
+    id: &str,
+    request: &AnnotatedCaptureRequest,
+) -> Result<Option<AnnotatedCaptureResult>, String> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Started {
+        session_id: RecordingId,
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Added {}
+    #[derive(Deserialize)]
+    #[serde(untagged, deny_unknown_fields)]
+    enum Finished {
+        Screenshot { recording_id: RecordingId, screenshot_number: u32 },
+        Video { recording_id: RecordingId },
+    }
+
+    use AnnotatedCaptureResult as ResultKind;
+    match request {
+        AnnotatedCaptureRequest::Start { .. } => Ok(annotated_reply::<Started>(line, id)?
+            .map(|r| ResultKind::Started { session_id: r.session_id })),
+        AnnotatedCaptureRequest::Add { .. } => Ok(annotated_reply::<Added>(line, id)?.map(|_| ResultKind::Added)),
+        AnnotatedCaptureRequest::Finish { .. } => match annotated_reply::<Finished>(line, id)? {
+            None => Ok(None),
+            Some(Finished::Screenshot { recording_id, screenshot_number: 1 }) => Ok(Some(ResultKind::Screenshot { recording_id })),
+            Some(Finished::Video { recording_id }) => Ok(Some(ResultKind::Video { recording_id })),
+            Some(Finished::Screenshot { .. }) => Err("invalid annotated capture screenshot number".into()),
+        },
+    }
 }
 
 /// Longer than the app's 120 s auto-decline, so the app normally answers first.
@@ -162,10 +262,8 @@ impl PipeControl {
         eprintln!("video-prompting-mcp: launched {}", app.display());
         Ok(())
     }
-}
 
-impl AppControl for PipeControl {
-    fn request(&self, request: &ControlRequest) -> Result<bool, String> {
+    fn exchange(&self, request: &impl Serialize) -> Result<(String, String), String> {
         let pipe = self.connect()?;
         let id = format!("{}-{}", std::process::id(), self.next_id.fetch_add(1, Ordering::Relaxed));
         let mut message = serde_json::to_value(request).map_err(|e| e.to_string())?;
@@ -188,13 +286,75 @@ impl AppControl for PipeControl {
             Ok(Err(error)) => return Err(format!("cannot read from {}: {error}", self.pipe)),
             Err(_) => return Err(format!("no answer from the app within {} s", self.reply_deadline.as_secs())),
         };
+        Ok((line, id))
+    }
+}
+
+impl AppControl for PipeControl {
+    fn request(&self, request: &ControlRequest) -> Result<bool, String> {
+        let (line, id) = self.exchange(request)?;
         parse_response(&line, &id)
+    }
+
+    fn request_annotated(&self, request: &AnnotatedCaptureRequest) -> Result<Option<AnnotatedCaptureResult>, String> {
+        let (line, id) = self.exchange(request)?;
+        parse_annotated_response(&line, &id, request)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::parse_response;
+    use super::*;
+
+    #[test]
+    fn annotated_replies_require_correlated_explicit_approval_and_exact_results() {
+        let session = "1123456789abcdef0123456789abcdef";
+        let recording = "0123456789abcdef0123456789abcdef";
+        let session_id = session.parse().unwrap();
+        let recording_id = recording.parse().unwrap();
+        let start = AnnotatedCaptureRequest::Start { kind: CaptureKind::Video, client: "pi".into(), description: "test".into() };
+        let add = AnnotatedCaptureRequest::Add { session_id, annotation: Annotation::Text { at: [0, 0], text: "test".into() } };
+        let finish = AnnotatedCaptureRequest::Finish { session_id };
+        let approved = |body: &str| format!("{{\"id\":\"7-1\",\"approved\":true,\"result\":{body}}}\n");
+        for (request, body, expected) in [
+            (&start, format!(r#"{{"session_id":"{session}"}}"#), AnnotatedCaptureResult::Started { session_id }),
+            (&add, "{}".into(), AnnotatedCaptureResult::Added),
+            (&finish, format!(r#"{{"recording_id":"{recording}","screenshot_number":1}}"#), AnnotatedCaptureResult::Screenshot { recording_id }),
+            (&finish, format!(r#"{{"recording_id":"{recording}"}}"#), AnnotatedCaptureResult::Video { recording_id }),
+        ] {
+            let line = approved(&body);
+            assert_eq!(parse_annotated_response(&line, "7-1", request), Ok(Some(expected)));
+            assert!(parse_annotated_response(&line, "7-2", request).is_err());
+            assert!(parse_annotated_response(line.trim_end(), "7-1", request).is_err());
+            for tail in [r#", "error":null"#, r#", "error":"denied"#, r#", "path":"hidden"#, r#", "approved":true"#] {
+                let line = format!("{}{tail}}}\n", line.trim_end().strip_suffix('}').unwrap());
+                assert!(parse_annotated_response(&line, "7-1", request).is_err(), "{line}");
+            }
+            for line in [
+                "not json", r#"{"id":"7-1","approved":true}"#, r#"{"id":"7-1","approved":false,"result":null}"#,
+                r#"{"id":"7-1","approved":false,"result":{}}"#, r#"{"id":"7-1","approved":"true","result":{}}"#,
+                r#"["7-1",true,{}]"#,
+            ] {
+                assert!(parse_annotated_response(&format!("{line}\n"), "7-1", request).is_err(), "{line}");
+            }
+            assert_eq!(parse_annotated_response("{\"id\":\"7-1\",\"approved\":false}\n", "7-1", request), Ok(None));
+        }
+        for (request, body) in [
+            (&start, "{}".into()),
+            (&start, format!(r#"["{session}"]"#)),
+            (&start, format!(r#"{{"session_id":"{session}","session_id":"{session}"}}"#)),
+            (&start, r#"{"session_id":"../capture"}"#.into()),
+            (&add, "null".into()),
+            (&add, "[]".into()),
+            (&add, format!(r#"{{"session_id":"{session}"}}"#)),
+            (&finish, format!(r#"{{"recording_id":"{recording}","screenshot_number":null}}"#)),
+            (&finish, format!(r#"{{"recording_id":"{recording}","screenshot_number":2}}"#)),
+            (&finish, format!(r#"{{"recording_id":"{recording}","uri":"file:///private"}}"#)),
+            (&finish, r#"{"recording_id":"invalid"}"#.into()),
+        ] {
+            assert!(parse_annotated_response(&approved(&body), "7-1", request).is_err(), "{body}");
+        }
+    }
 
     #[test]
     fn only_an_explicit_answer_to_the_same_request_counts() {
