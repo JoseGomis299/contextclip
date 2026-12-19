@@ -6,3 +6,4 @@ publish = false
 description = "Platform-free region selection and frozen-canvas state for the recorder"
 
 [dependencies]
+serde = { version = "1", features = ["derive"] }

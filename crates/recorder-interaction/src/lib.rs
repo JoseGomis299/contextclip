@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod annotation;
 mod canvas;
 mod geometry;
 mod region;
