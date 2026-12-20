@@ -4,7 +4,7 @@ description: "Triggers: Video Prompting recording, screen or audio recording rev
 license: Apache-2.0
 metadata:
   author: "joseg"
-  version: "0.1.1"
+  version: "0.2.1"
 ---
 
 Interpret local screen and audio-only recordings made with Video Prompting. Apply the same rules to `/rec` attachments and MCP reviews.
