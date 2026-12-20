@@ -128,7 +128,7 @@ fn execute(plan: Plan, offline: Option<&Path>, dry: bool, force: bool) -> Result
             "auto" => installed.unwrap_or_else(|| if hardware::detect().cuda() { "cuda" } else { "cpu" }),
             value => value,
         };
-        if whisper::is_installed(&destination, &model, backend) {
+        if installed == Some(backend) {
             println!("Whisper {model} ({backend}) is already installed and verified; skipping download and file copy.");
         } else {
             println!("Installing Whisper {model} ({backend})...");
