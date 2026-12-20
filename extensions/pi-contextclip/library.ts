@@ -70,7 +70,11 @@ export function resolveLibraryRoot(env: NodeJS.ProcessEnv = process.env): string
 	const configured = env.CONTEXTCLIP_LIBRARY?.trim();
 	if (configured) return configured;
 	const home = env.USERPROFILE || env.HOME || ".";
-	return path.join(home, "Videos", "ContextClip");
+	const current = path.join(home, "Videos", "ContextClip");
+	// Match the recorder's legacy::existing_library without merging libraries.
+	if (env.CONTEXTCLIP_LIBRARY !== undefined || fs.existsSync(current)) return current;
+	const legacy = path.join(home, "Videos", "VideoPrompting");
+	return fs.existsSync(legacy) ? legacy : current;
 }
 
 function readJson<T>(filePath: string): T | undefined {

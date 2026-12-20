@@ -31,7 +31,7 @@ receiving the list or authorizing deletion. There is no automatic pruning.
 
 ### Status file
 
-The app writes `<library_root>/.status/current.json` atomically: `{"version":1,"recording_id":"<32 hex>"|null,"state":"idle"|"recording"|"processing"|"done"|"failed","step":string|null,"updated_unix_ms":number}`. Pi polls it every 250 ms (no `fs.watch`) only while a `/rec` recording is pending, and follows only a recording that was not already finalized when `/rec` started. Missing, partial, or corrupt files and any `version` other than `1` are ignored; control characters in `step` are replaced before display. Legacy `live_text` fields are ignored. The library root is `CONTEXTCLIP_LIBRARY` or `%USERPROFILE%\Videos\ContextClip`.
+The app writes `<library_root>/.status/current.json` atomically: `{"version":1,"recording_id":"<32 hex>"|null,"state":"idle"|"recording"|"processing"|"done"|"failed","step":string|null,"updated_unix_ms":number}`. Pi polls it every 250 ms (no `fs.watch`) only while a `/rec` recording is pending, and follows only a recording that was not already finalized when `/rec` started. Missing, partial, or corrupt files and any `version` other than `1` are ignored; control characters in `step` are replaced before display. Legacy `live_text` fields are ignored. The library root is `CONTEXTCLIP_LIBRARY` or `%USERPROFILE%\Videos\ContextClip`. When the override is unset and that folder is absent, `/rec` and `/rec attach` use the existing `%USERPROFILE%\Videos\VideoPrompting` library, just like the recorder. No recordings are moved.
 
 ## Enable in Gentle Shell / Pi
 

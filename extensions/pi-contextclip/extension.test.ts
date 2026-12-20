@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { createContextClipExtension } from "./index.ts";
-import { listFinalizedIds, loadRecording, waitForNewRecording, waitForTranscript } from "./library.ts";
+import { listFinalizedIds, loadRecording, resolveLibraryRoot, waitForNewRecording, waitForTranscript } from "./library.ts";
 import { readAppStatus, waitForProcessing } from "./status.ts";
 import { requestPrune, requestRecording, resolveAppExecutable, type RequestRecordingOptions } from "./pipe.ts";
 import {
@@ -24,6 +24,23 @@ const PNG_1X1 = Buffer.from(
 function makeTempRoot(): string {
 	return fs.mkdtempSync(path.join(os.tmpdir(), "vp-pi-ext-test-"));
 }
+
+test("/rec finds finalized recordings in the recorder's legacy library without moving them", (t) => {
+	const home = makeTempRoot();
+	t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+	const env = { USERPROFILE: home };
+	const current = path.join(home, "Videos", "ContextClip");
+	const legacy = path.join(home, "Videos", "VideoPrompting");
+	assert.equal(resolveLibraryRoot(env), current);
+	const id = "a".repeat(32);
+	writeRecording(legacy, id, { video: true, state: "finalized" });
+	assert.deepEqual(listFinalizedIds(resolveLibraryRoot(env)).map((rec) => rec.id), [id]);
+	assert.equal(fs.existsSync(current), false);
+	assert.equal(resolveLibraryRoot({ ...env, CONTEXTCLIP_LIBRARY: current }), current);
+	fs.mkdirSync(current);
+	assert.equal(resolveLibraryRoot(env), current);
+	assert.deepEqual(listFinalizedIds(legacy).map((rec) => rec.id), [id]);
+});
 
 function writeRecording(
 	root: string,
