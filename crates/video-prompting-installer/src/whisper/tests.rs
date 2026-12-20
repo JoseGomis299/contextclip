@@ -216,6 +216,23 @@ fn non_file_occupant_is_not_replaced() {
 
 #[cfg(windows)]
 #[test]
+fn failed_retirement_restores_files_deleted_earlier() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let fixture = Fixture::new("Release/", true);
+    fixture.populate();
+    let before = snapshot(&fixture.dest);
+    let old = fixture.dest.join(OLD_MODEL);
+    let lock = fs::OpenOptions::new().read(true).share_mode(0).open(&old).unwrap();
+    let error = fixture.install(download, |_| Ok(())).unwrap_err();
+    drop(lock);
+    assert!(error.contains(OLD_MODEL), "{error}");
+    assert!(fixture.dest.join(OLD_MODEL).exists());
+    assert_eq!(snapshot(&fixture.dest), before);
+    fixture.assert_no_staging();
+}
+
+#[cfg(windows)]
+#[test]
 fn a_locked_file_never_disappears_and_retry_finishes_atomically() {
     use std::os::windows::fs::OpenOptionsExt;
     let fixture = Fixture::new("Release/", true);

@@ -272,13 +272,12 @@ fn promote(
     if !already_exists { fs::create_dir(dest).map_err(|error| path_error(dest, error))?; }
     let backup = stage.path().join("backup");
     fs::create_dir(&backup).map_err(|error| path_error(&backup, error))?;
-    let mut retire = Vec::new();
+    let mut retire: Vec<(usize, PathBuf)> = Vec::new();
     let mut pending: Vec<_> = changes.into_iter().collect();
     pending.sort_by_key(|(name, source)| (source.is_none(), name == INSTALL_RECORD));
     // Copy prior content without moving it out. Live paths remain present; an
     // ordinary failed rename can restore the prior installation from these.
-    for (index, (name, source)) in pending.iter().enumerate() {
-        if source.is_none() { continue; }
+    for (index, (name, _source)) in pending.iter().enumerate() {
         let target = dest.join(name);
         if let Some(info) = metadata(&target)? {
             if !info.is_file() || is_link(&info) {
@@ -291,7 +290,7 @@ fn promote(
     let mut failure = None;
     for (index, (name, source)) in pending.into_iter().enumerate() {
         let target = dest.join(name);
-        let Some(source) = source else { retire.push(target); continue };
+        let Some(source) = source else { retire.push((index, target)); continue };
         let saved = backup.join(index.to_string());
         let old = saved.exists().then_some(saved);
         if let Err(error) = fs::rename(&source, &target) {
@@ -301,17 +300,23 @@ fn promote(
         applied.push((target, old));
     }
     if failure.is_none() {
-        for target in retire {
+        for (index, target) in retire {
+            let saved = backup.join(index.to_string());
+            let old = saved.exists().then_some(saved);
             if let Err(error) = fs::remove_file(&target) { failure = Some(path_error(&target, error)); break; }
+            applied.push((target, old));
         }
     }
     if let Some(error) = failure {
         let mut restore_errors = Vec::new();
-        for (index, (target, old)) in applied.into_iter().rev().enumerate() {
+        for (_index, (target, old)) in applied.into_iter().rev().enumerate() {
             let result = match old {
                 Some(saved) => {
-                    let next = dest.join(format!(".vp-restore-{index}"));
-                    fs::copy(saved, &next).and_then(|_| fs::rename(&next, &target))
+                    let tmp = tempfile::Builder::new().prefix(".vp-restore-").tempfile_in(dest);
+                    tmp.and_then(|tmp| {
+                        let path = tmp.into_temp_path();
+                        fs::copy(saved, &path).and_then(|_| fs::rename(&path, &target))
+                    })
                 }
                 None => fs::remove_file(&target),
             };
