@@ -12,12 +12,14 @@ Run without arguments for the interactive wizard. For automation choose one acti
   --root PATH             Install directory (default: %LOCALAPPDATA%\\video-prompting)
   --release-dir PATH      Offline release ZIP and .sha256 directory
   --dry-run               Show plan without changes
+  --force                 Download and reapply the package even when already current
 
 Unattended capture consent can only be changed in the interactive wizard.
 The install and update actions expose `video-prompting` on your user PATH for opening this wizard.
 Restart clients after installation. Close the recorder before updating.";
 const ASSET: &str = "video-prompting-windows-x64.zip";
 const BASE: &str = "https://github.com/JoseGomis299/video-prompting/releases/latest/download";
+const LATEST_API: &str = "https://api.github.com/repos/JoseGomis299/video-prompting/releases/latest";
 
 fn selection(value: &str, allowed: &[&str]) -> Result<Vec<String>, String> {
     if value == "none" { return Ok(Vec::new()); }
@@ -44,6 +46,17 @@ fn release(dir: Option<&Path>, temp: &Path) -> Result<PathBuf,String> {
     Ok(out)
 }
 
+fn latest_version() -> Result<String,String> {
+    let text = archive::get_text(LATEST_API)?;
+    let meta: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("Release metadata: {e}"))?;
+    let tag = meta["tag_name"].as_str().ok_or("Release metadata is missing tag_name")?;
+    let version = tag.trim_start_matches('v');
+    if version.is_empty() || !version.chars().all(|c| c.is_ascii_alphanumeric() || ".-+".contains(c)) {
+        return Err("Invalid release tag".into());
+    }
+    Ok(version.to_owned())
+}
+
 fn version(root: &Path) -> Result<String,String> {
     let bytes = fs::read(root.join("release.json")).map_err(|e| e.to_string())?;
     let meta: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
@@ -54,7 +67,7 @@ fn version(root: &Path) -> Result<String,String> {
     Ok(v.to_owned())
 }
 
-fn execute(plan: Plan, offline: Option<&Path>, dry: bool) -> Result<(),String> {
+fn execute(plan: Plan, offline: Option<&Path>, dry: bool, force: bool) -> Result<(),String> {
     let root = &plan.root;
     payload::validate_destination(root)?;
     if dry {
@@ -63,16 +76,29 @@ fn execute(plan: Plan, offline: Option<&Path>, dry: bool) -> Result<(),String> {
     }
     let remove = plan.action == "uninstall";
     if !remove {
-        let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
-        let package = release(offline, tmp.path())?;
-        let latest = version(&package)?;
-        if plan.action == "check" {
-            let current = if root.join("release.json").exists() { version(root)? } else { "unknown".into() };
-            println!("Installed: {current}\nAvailable: {latest}");
+        let plugin = !plan.plugins.is_empty();
+        let current = version(root).ok();
+        if plan.action == "check" && offline.is_none() {
+            let latest = latest_version()?;
+            println!("Installed: {}\nAvailable: {latest}", current.as_deref().unwrap_or("unknown"));
             return Ok(());
         }
-        println!("Installing Video Prompting {latest}...");
-        payload::install(&package, root, !plan.plugins.is_empty())?;
+        let already_current = if !force && offline.is_none() && payload::is_complete(root, plugin) && current.is_some() {
+            latest_version().ok().is_some_and(|latest| Some(latest.as_str()) == current.as_deref())
+        } else { false };
+        if already_current {
+            println!("Video Prompting {} is already installed; skipping package download and file copy.", current.as_deref().unwrap_or_default());
+        } else {
+            let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+            let package = release(offline, tmp.path())?;
+            let latest = version(&package)?;
+            if plan.action == "check" {
+                println!("Installed: {}\nAvailable: {latest}", current.as_deref().unwrap_or("unknown"));
+                return Ok(());
+            }
+            println!("Installing Video Prompting {latest}...");
+            payload::install(&package, root, plugin)?;
+        }
     }
     for line in clients::apply(root, &plan.clients, &plan.plugins, plan.capture, remove)? { println!("{line}"); }
     if remove {
@@ -88,8 +114,13 @@ fn execute(plan: Plan, offline: Option<&Path>, dry: bool) -> Result<(),String> {
             "auto" => "cpu",
             value => value,
         };
-        println!("Installing Whisper {model} ({backend})...");
-        whisper::install(&root.join("whisper"), &model, backend)?;
+        let destination = root.join("whisper");
+        if whisper::is_installed(&destination, &model, backend) {
+            println!("Whisper {model} ({backend}) is already installed and verified; skipping download and file copy.");
+        } else {
+            println!("Installing Whisper {model} ({backend})...");
+            whisper::install(&destination, &model, backend)?;
+        }
         }
     }
     println!("Done. Restart Video Prompting and your AI clients to apply changes.");
@@ -111,15 +142,17 @@ fn run() -> Result<(),String> {
         }
         plan.clients = clients::detected();
         let choice = ui::wizard(plan, clients::CLIENTS, &plugins, clients::preference()?, &hardware::detect())?;
-        return match choice { Some(plan) => execute(plan, None, false), None => Ok(()) };
+        return match choice { Some(plan) => execute(plan, None, false, false), None => Ok(()) };
     };
     if !matches!(action.as_str(), "--install"|"--update"|"--check"|"--uninstall") { return Err("Choose an action. See --help.".into()); }
     plan.action = action[2..].to_string();
     let mut offline = None;
     let mut dry = false;
+    let mut force = false;
     let mut selected = None;
     while let Some(flag) = args.next() {
         if flag == "--dry-run" { dry = true; continue; }
+        if flag == "--force" { force = true; continue; }
         let value = args.next().ok_or_else(|| format!("Missing value for {flag}"))?;
         match flag.as_str() {
             "--clients" => selected = Some(value),
@@ -136,7 +169,7 @@ fn run() -> Result<(),String> {
         "all" => clients::CLIENTS.iter().map(|s| s.to_string()).collect(),
         value => selection(value, clients::CLIENTS)?,
     };
-    execute(plan, offline.as_deref(), dry)
+    execute(plan, offline.as_deref(), dry, force)
 }
 
 fn main() -> ExitCode {

@@ -105,6 +105,13 @@ fn staged_files(root: &Path) -> Result<Files, String> {
     Ok(files)
 }
 
+/// True when the release marker and requested installed entry points are present.
+pub fn is_complete(root: &Path, plugin: bool) -> bool {
+    let required = BINARIES.into_iter().chain([META, SKILL_ENTRY])
+        .chain(plugin.then_some(EXTENSION_ENTRY).into_iter());
+    required.into_iter().all(|name| file_exists(&root.join(name)).unwrap_or(false))
+}
+
 /// Check the destination before any client registration or removal.
 pub fn validate_destination(root: &Path) -> Result<(), String> {
     checked_destination(root).map(|_| ())

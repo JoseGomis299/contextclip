@@ -30,8 +30,9 @@ pub fn activate_with(root: &Path, executable: &Path, store: &mut dyn PathStore) 
     let dir = command_dir(root);
     fs::create_dir_all(&dir).map_err(|error| format!("{}: {error}", dir.display()))?;
     let target = dir.join(EXE);
-    let same = fs::canonicalize(executable).ok() == fs::canonicalize(&target).ok();
-    if !same {
+    let same_path = fs::canonicalize(executable).ok().is_some_and(|path| fs::canonicalize(&target).is_ok_and(|target| path == target));
+    let same_bytes = !same_path && fs::read(executable).ok().is_some_and(|bytes| fs::read(&target).ok().as_deref() == Some(bytes.as_slice()));
+    if !same_path && !same_bytes {
         let staging = dir.join(format!("{EXE}.new"));
         fs::copy(executable, &staging).map_err(|error| format!("{}: {error}", staging.display()))?;
         if target.exists() { fs::remove_file(&target).map_err(|error| format!("{}: {error}", target.display()))?; }

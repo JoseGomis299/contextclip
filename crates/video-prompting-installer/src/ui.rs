@@ -20,14 +20,14 @@ fn client_label(id: &str) -> String {
 const ACTIONS: [(&str, &str, &str); 4] = [
     ("install", "Install", "Set up Video Prompting on this PC."),
     ("update", "Update", "Refresh an existing installation."),
-    ("check", "Check", "Inspect the installation without changing it."),
-    ("uninstall", "Uninstall", "Remove Video Prompting and the selected integrations."),
+    ("check", "Check for updates", "Compare installed and latest versions without changing anything."),
+    ("uninstall", "Uninstall", "Remove Video Prompting and the integrations you select."),
 ];
 const MODELS: [(&str, &str, &str); 4] = [
-    ("", "Skip model download", "Do not download a Whisper model."),
-    ("tiny", "Tiny   ~32 MB", "Lowest memory and compute requirements; less accurate."),
-    ("small", "Small  ~190 MB", "Balances transcription accuracy and resource use."),
-    ("turbo", "Turbo  ~574 MB", "Higher accuracy; best suited to a capable NVIDIA GPU."),
+    ("", "Do not install Whisper", "No Whisper runtime, model or backend will be downloaded. You can add transcription later by running this wizard again."),
+    ("tiny", "Tiny (~32 MB)", "Model only. Lowest memory use; faster but less accurate."),
+    ("small", "Small (~190 MB)", "Model only. Balances transcription accuracy and resource use."),
+    ("turbo", "Turbo (~574 MB)", "Model only. Highest accuracy; best on a capable NVIDIA GPU."),
 ];
 const BACKENDS: [(&str, &str, &str); 3] = [
     ("auto", "Auto", "Select CUDA when detected; otherwise select CPU."),
@@ -47,22 +47,15 @@ enum Step {
 }
 
 impl Step {
-    const SETUP: [Self; 7] = [
-        Self::Action, Self::Clients, Self::Plugins, Self::Capture, Self::Model, Self::Backend,
-        Self::Review,
-    ];
-    const CHECK: [Self; 2] = [Self::Action, Self::Review];
-    const UNINSTALL: [Self; 4] = [Self::Action, Self::Clients, Self::Plugins, Self::Review];
-
     fn title(self) -> &'static str {
         match self {
             Self::Action => "Choose an action",
-            Self::Clients => "MCP client registrations",
+            Self::Clients => "AI client connections (MCP)",
             Self::Plugins => "Client plugins",
-            Self::Capture => "Allow unattended annotated capture?",
-            Self::Model => "Whisper model",
-            Self::Backend => "Whisper backend",
-            Self::Review => "Review the plan",
+            Self::Capture => "Unattended capture",
+            Self::Model => "Whisper transcription",
+            Self::Backend => "Whisper processor",
+            Self::Review => "Review and confirm",
         }
     }
 }
@@ -135,11 +128,14 @@ impl<'a> Session<'a> {
         }
     }
 
-    fn steps(&self) -> &[Step] {
+    fn setup(&self) -> bool { matches!(self.plan.action.as_str(), "install" | "update") }
+
+    fn steps(&self) -> Vec<Step> {
         match self.plan.action.as_str() {
-            "check" => &Step::CHECK,
-            "uninstall" => &Step::UNINSTALL,
-            _ => &Step::SETUP,
+            "check" => vec![Step::Action, Step::Review],
+            "uninstall" => vec![Step::Action, Step::Clients, Step::Plugins, Step::Review],
+            _ if self.plan.model.is_none() => vec![Step::Action, Step::Clients, Step::Plugins, Step::Capture, Step::Model, Step::Review],
+            _ => vec![Step::Action, Step::Clients, Step::Plugins, Step::Capture, Step::Model, Step::Backend, Step::Review],
         }
     }
 
@@ -209,7 +205,7 @@ impl<'a> Session<'a> {
     fn finish(mut self) -> Plan {
         self.plan.clients = Item::selected(&self.clients).map(str::to_owned).collect();
         self.plan.plugins = Item::selected(&self.plugins).map(str::to_owned).collect();
-        if self.steps() != Step::SETUP {
+        if !self.setup() {
             self.plan.capture = None;
             self.plan.model = None;
         }
@@ -220,12 +216,12 @@ impl<'a> Session<'a> {
         use Tone::{Normal, Warning};
         let index = self.cursor();
         match self.step {
-            Step::Action => vec![(Normal, ACTIONS[index].2)],
+            Step::Action => vec![(Normal, "Record your screen, annotate it and share evidence with AI assistants."), (Normal, ACTIONS[index].2)],
             Step::Clients if self.plan.action == "uninstall" => vec![(Normal, "Choose which MCP registrations to remove.")],
-            Step::Clients => vec![(Normal, "Choose MCP registrations. Detected clients start selected.")],
-            Step::Plugins if self.plan.action == "uninstall" => vec![(Normal, "Choose which plugins to remove, independently of MCP registrations.")],
-            Step::Plugins => vec![(Normal, "Choose plugins independently of MCP registrations.")],
-            Step::Capture => vec![(Warning, "Allowing this lets connected clients request a screenshot or recording without someone at the PC.")],
+            Step::Clients => vec![(Normal, "Space toggles a connection. Discovered clients start selected.")],
+            Step::Plugins if self.plan.action == "uninstall" => vec![(Normal, "Remove plugins separately from MCP registrations.")],
+            Step::Plugins => vec![(Normal, "Plugins are optional and independent of MCP registrations.")],
+            Step::Capture => vec![(Normal, "Approval is required by default when a client requests media."), (Warning, "Allowing this lets connected clients request a screenshot or recording without someone at the PC.")],
             Step::Model => vec![(Normal, &self.hardware_summary), (Normal, MODELS[index].2)],
             Step::Backend => vec![(Normal, BACKENDS[index].2), (Normal, self.cuda_note)],
             Step::Review => Vec::new(),
@@ -278,7 +274,7 @@ impl<'a> Session<'a> {
             row("MCP", &selected(&self.clients), Tone::Normal);
             row("Plugins", &selected(&self.plugins), Tone::Normal);
         }
-        if self.steps() == Step::SETUP {
+        if self.setup() {
             let capture = match (self.plan.capture, self.current_capture) {
                 (None, false) => "Keep disabled (no change)",
                 (None, true) => "Keep enabled (no change)",
@@ -288,8 +284,13 @@ impl<'a> Session<'a> {
                 (Some(false), true) => "Disable (currently enabled)",
             };
             row("Capture", capture, Tone::Normal);
-            row("Model", self.plan.model.as_deref().unwrap_or("Skip model download"), Tone::Normal);
-            row("Backend", BACKENDS[self.cursors[Step::Backend as usize]].1, Tone::Normal);
+            match self.plan.model.as_deref() {
+                None => row("Whisper", "Do not install", Tone::Normal),
+                Some(model) => {
+                    row("Whisper", model, Tone::Normal);
+                    row("Processor", BACKENDS[self.cursors[Step::Backend as usize]].1, Tone::Normal);
+                }
+            }
             if self.plan.capture == Some(true) {
                 row("Warning", "Connected clients can request unattended screenshots or recordings.", Tone::Warning);
             }
@@ -317,14 +318,14 @@ impl<'a> Session<'a> {
         } else {
             ACTIONS[self.cursors[Step::Action as usize]].1
         };
-        let header = format!("Video Prompting  /  {context}  /  {} of {}", index + 1, steps.len());
-        let header = if header.len() <= width {
-            header
-        } else {
-            format!("Video Prompting  /  {} of {}", index + 1, steps.len())
-        };
+        let progress = format!(
+            "Step {} of {}  [{}{}]  {}",
+            index + 1, steps.len(), "#".repeat(index + 1), ".".repeat(steps.len() - index - 1), context,
+        );
         frame.lines = vec![
-            Line::new(Tone::Normal, header),
+            Line::new(Tone::Accent, fit("VIDEO PROMPTING", width)),
+            Line::new(Tone::Title, fit(&progress, width)),
+            Line::new(Tone::Normal, ""),
             Line::new(Tone::Title, fit(self.step.title(), width)),
             Line::new(Tone::Normal, ""),
         ];
@@ -395,7 +396,7 @@ fn choice(focused: bool, checked: Option<bool>, name: &str, width: usize) -> Lin
 }
 
 #[derive(Clone, Copy)]
-enum Tone { Normal, Title, Focus, Warning, Footer }
+enum Tone { Normal, Title, Focus, Warning, Footer, Accent }
 
 struct Line { tone: Tone, text: String }
 

@@ -138,6 +138,21 @@ fn verified_staged_runtime_switches_only_managed_files() {
 }
 
 #[test]
+fn existing_installation_is_detected_without_downloads_and_tampering_invalidates_it() {
+    let fixture = Fixture::new("Release/", true);
+    assert!(!is_installed(&fixture.dest, "small", "cpu"));
+    fixture.install(download, |_| Ok(())).unwrap();
+    assert!(is_installed(&fixture.dest, "small", "cpu"));
+    assert!(!is_installed(&fixture.dest, "small", "cuda"));
+    assert!(!is_installed(&fixture.dest, "turbo", "cpu"));
+    fs::write(fixture.dest.join(CLI), b"changed").unwrap();
+    assert!(!is_installed(&fixture.dest, "small", "cpu"));
+    fs::write(fixture.dest.join(CLI), b"cli").unwrap();
+    fs::write(fixture.dest.join(NEW_MODEL), b"changed").unwrap();
+    assert!(!is_installed(&fixture.dest, "small", "cpu"));
+}
+
+#[test]
 fn a_corrupt_download_keeps_the_previous_install() {
     let fixture = Fixture::new("Release/", true);
     fixture.populate();

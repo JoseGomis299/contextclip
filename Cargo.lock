@@ -450,7 +450,7 @@ checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[package]]
 name = "recorder-app"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "recorder-audio",
  "recorder-capture",
@@ -468,7 +468,7 @@ dependencies = [
 
 [[package]]
 name = "recorder-audio"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "hound",
  "recorder-session",
@@ -478,7 +478,7 @@ dependencies = [
 
 [[package]]
 name = "recorder-capture"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "recorder-session",
  "windows",
@@ -487,21 +487,21 @@ dependencies = [
 
 [[package]]
 name = "recorder-frames"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "windows",
 ]
 
 [[package]]
 name = "recorder-interaction"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "recorder-library"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "getrandom 0.3.4",
  "serde",
@@ -510,7 +510,7 @@ dependencies = [
 
 [[package]]
 name = "recorder-mcp"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "recorder-frames",
  "recorder-interaction",
@@ -523,11 +523,11 @@ dependencies = [
 
 [[package]]
 name = "recorder-session"
-version = "0.2.0"
+version = "0.2.1"
 
 [[package]]
 name = "recorder-transcribe"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "hound",
  "recorder-library",
@@ -877,7 +877,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "video-prompting-installer"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "crossterm",
  "serde_json",

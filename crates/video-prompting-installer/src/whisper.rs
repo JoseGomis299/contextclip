@@ -46,6 +46,41 @@ pub fn install(dest: &Path, model: &str, backend: &str) -> Result<(), String> {
     install_with(dest, &selection, archive::download, smoke_test)
 }
 
+/// Checks an existing installation without executing it or downloading anything.
+pub fn is_installed(dest: &Path, model: &str, backend: &str) -> bool {
+    let Ok(selection) = pins::select(model, backend) else { return false };
+    let record_path = dest.join(INSTALL_RECORD);
+    if !regular_file(&record_path).unwrap_or(false)
+        || fs::metadata(&record_path).map(|m| m.len() > 1024 * 1024).unwrap_or(true)
+    {
+        return false;
+    }
+    let Ok(record) = fs::read(&record_path).and_then(|bytes| serde_json::from_slice::<Value>(&bytes).map_err(io::Error::other)) else { return false };
+    if record["version"].as_str() != Some(pins::VERSION) || record["backend"].as_str() != Some(backend) {
+        return false;
+    }
+    for artifact in [&selection.model, &selection.vad] {
+        let entry = &record[if artifact.name == selection.model.name { "model" } else { "vad" }];
+        if entry["name"].as_str() != Some(artifact.name) { return false; }
+        let Some(hash) = entry["sha256"].as_str() else { return false };
+        let path = dest.join(artifact.name);
+        if !regular_file(&path).unwrap_or(false) || archive::verify(&path, hash).is_err() {
+            return false;
+        }
+    }
+    let Some(exe_hashes) = record["exeHashes"].as_object() else { return false };
+    let Some(dll_hashes) = record["dllHashes"].as_object() else { return false };
+    if EXES.iter().any(|exe| !exe_hashes.contains_key(*exe)) || dll_hashes.is_empty() { return false; }
+    exe_hashes.iter().map(|(name, hash)| (name.as_str(), hash, EXES.contains(&name.as_str()) || is_dll_name(name)))
+        .chain(dll_hashes.iter().map(|(name, hash)| (name.as_str(), hash, is_dll_name(name))))
+        .all(|(name, hash, allowed)| {
+            allowed && hash.as_str().is_some_and(|hash| {
+                let path = dest.join(name);
+                regular_file(&path).unwrap_or(false) && archive::verify(&path, hash).is_ok()
+            })
+        })
+}
+
 fn install_with(
     dest: &Path,
     selection: &Selection<'_>,
@@ -211,6 +246,8 @@ fn write_record(
         "backend": selection.backend,
         "archiveName": selection.binary.name,
         "archiveSha256": selection.binary.sha256,
+        "model": {"name": selection.model.name, "sha256": selection.model.sha256},
+        "vad": {"name": selection.vad.name, "sha256": selection.vad.sha256},
         "exeHashes": exe_hashes,
         "dllHashes": dll_hashes,
     });

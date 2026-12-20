@@ -54,6 +54,21 @@ fn gentle_shell_users_can_identify_their_client_and_plugin() {
 }
 
 #[test]
+fn no_whisper_is_explicit_and_skips_runtime_backend_questions() {
+    let (plan, screens) = play(
+        session(install(vec![]), &[], &[], false),
+        &[Enter, Enter, Enter, Enter, Enter, CONFIRM],
+    );
+    assert_eq!(plan.unwrap().model, None);
+    let frames = screens.iter().map(|lines| lines.join("\n")).collect::<Vec<_>>();
+    assert!(frames.iter().any(|frame| frame.contains("> Do not install Whisper")));
+    assert!(!frames.iter().any(|frame| frame.contains("Whisper processor")));
+    let review = frames.last().unwrap();
+    assert!(review.contains("Whisper") && review.contains("Do not install"));
+    assert!(!review.contains("Processor"));
+}
+
+#[test]
 fn detected_registrations_and_plugins_can_be_changed_independently() {
     let plugins = [String::from("pi"), String::from("opencode")];
     let (plan, screens) = play(

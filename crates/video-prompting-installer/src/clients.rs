@@ -6,7 +6,7 @@ use std::{
 };
 
 use serde_json::{Map, Value, json};
-use toml_edit::{DocumentMut, ImDocument, Item, Table, value};
+use toml_edit::{DocumentMut, ImDocument, Item, Table, Value as TomlValue, value};
 
 mod files;
 use files::{Config, Skill, checked};
@@ -131,43 +131,65 @@ fn capture_doc(config: &Config) -> Result<ImDocument<&str>, String> {
         .map_err(|_| format!("Invalid TOML at {}", config.path.display()))
 }
 
-fn capture_value<'a>(doc: &'a Table, path: &Path) -> Result<Option<(bool, &'a Item)>, String> {
+fn capture_value(doc: &Table, path: &Path) -> Result<Option<bool>, String> {
     let Some(item) = doc.get("mcp") else { return Ok(None) };
-    let table = item.as_table().filter(|table| !table.is_dotted())
-        .ok_or_else(|| format!("Expected an [mcp] table at {}", path.display()))?;
-    table.get(CONSENT).map(|setting| {
-        setting.as_bool().map(|value| (value, setting))
-            .ok_or_else(|| format!("Invalid capture preference at {}: expected a boolean", path.display()))
-    }).transpose()
+    let invalid = || format!("Expected an [mcp] table at {}", path.display());
+    let setting = if let Some(table) = item.as_table().filter(|table| !table.is_dotted()) {
+        table.get(CONSENT).map(|setting| setting.as_bool())
+    } else if let Some(table) = item.as_value().and_then(TomlValue::as_inline_table) {
+        table.get(CONSENT).map(|setting| setting.as_bool())
+    } else {
+        return Err(invalid());
+    };
+    match setting {
+        None => Ok(None),
+        Some(Some(value)) => Ok(Some(value)),
+        Some(None) => Err(format!("Invalid capture preference at {}: expected a boolean", path.display())),
+    }
 }
 
 /// Current app-local capture consent; absence defaults to false. Malformed files are refused.
 pub fn preference() -> Result<bool, String> {
     let config = Config::read(app_config()?)?;
     let doc = capture_doc(&config)?;
-    Ok(capture_value(doc.as_table(), &config.path)?.is_some_and(|(choice, _)| choice))
+    Ok(capture_value(doc.as_table(), &config.path)?.unwrap_or(false))
+}
+
+fn preserve_newlines(old_text: &str, new: String) -> String {
+    if old_text.contains("\r\n") && old_text.matches('\n').count() == old_text.matches("\r\n").count() {
+        new.replace("\r\n", "\n").replace('\n', "\r\n")
+    } else {
+        new
+    }
 }
 
 fn plan_capture(choice: bool, plan: &mut Changes) -> Result<(), String> {
     let config = Config::read(app_config()?)?;
     let doc = capture_doc(&config)?;
     let old_text = config.old.as_deref().unwrap_or_default();
-    let new = if let Some((old, setting)) = capture_value(doc.as_table(), &config.path)? {
-        if old == choice { return Ok(()) }
-        // Rewrite only the literal, keeping original whitespace, CRLF and comments intact.
-        let span = setting.span().ok_or("Cannot locate capture preference in config")?;
+    if capture_value(doc.as_table(), &config.path)? == Some(choice) {
+        return Ok(());
+    }
+    // Existing boolean literals are replaced in place, preserving comments,
+    // whitespace, CRLF and whether the file uses a table or an inline table.
+    let literal_span = match doc.as_table().get("mcp") {
+        Some(Item::Table(table)) if !table.is_dotted() => table.get(CONSENT).and_then(Item::span),
+        Some(Item::Value(TomlValue::InlineTable(table))) => table.get(CONSENT).and_then(TomlValue::span),
+        None => None,
+        Some(_) => return Err(format!("Expected an [mcp] table at {}", config.path.display())),
+    };
+    let new = if let Some(span) = literal_span {
         let mut new = old_text.to_owned();
         new.replace_range(span, if choice { "true" } else { "false" });
         new
     } else {
         let mut doc = doc.into_mut();
-        doc["mcp"][CONSENT] = value(choice);
-        let new = doc.to_string();
-        if old_text.contains("\r\n") && old_text.matches('\n').count() == old_text.matches("\r\n").count() {
-            new.replace("\r\n", "\n").replace('\n', "\r\n")
+        if let Some(Item::Value(TomlValue::InlineTable(table))) = doc.as_table_mut().get_mut("mcp") {
+            table.insert(CONSENT, TomlValue::from(choice));
         } else {
-            new
+            doc["mcp"][CONSENT] = value(choice);
         }
+        preserve_newlines(old_text, doc.to_string())
     };
     plan.operations.push(Operation::Write(config, new));
     Ok(())

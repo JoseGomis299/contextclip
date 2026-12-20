@@ -51,6 +51,7 @@ impl<'a> Terminal<'a> {
         queue!(self.out, MoveTo(col, row))?;
         match line.tone {
             Tone::Normal => {}
+            Tone::Accent => queue!(self.out, SetForegroundColor(Color::Cyan))?,
             Tone::Title => queue!(self.out, SetAttribute(Attribute::Bold))?,
             Tone::Focus => queue!(self.out, SetForegroundColor(Color::Cyan), SetAttribute(Attribute::Bold))?,
             Tone::Warning => queue!(self.out, SetForegroundColor(Color::Yellow))?,

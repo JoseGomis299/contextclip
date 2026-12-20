@@ -1,6 +1,6 @@
 {
   "name": "video-prompting",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Windows setup wizard for Video Prompting, exposed as the video-prompting command.",
   "bin": {
     "video-prompting": "bin/video-prompting.js"
