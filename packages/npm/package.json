@@ -1,0 +1,36 @@
+{
+  "name": "video-prompting",
+  "version": "0.2.0",
+  "description": "Windows setup wizard for Video Prompting, exposed as the video-prompting command.",
+  "bin": {
+    "video-prompting": "bin/video-prompting.js"
+  },
+  "files": [
+    "bin",
+    "lib",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "os": [
+    "win32"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/JoseGomis299/video-prompting.git",
+    "directory": "packages/npm"
+  },
+  "homepage": "https://github.com/JoseGomis299/video-prompting#readme",
+  "bugs": "https://github.com/JoseGomis299/video-prompting/issues",
+  "keywords": [
+    "video-prompting",
+    "screen-recorder",
+    "mcp",
+    "installer",
+    "windows"
+  ]
+}
