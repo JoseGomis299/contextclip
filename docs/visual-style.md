@@ -7,6 +7,7 @@ Use familiar silhouettes within the existing targets: crop corners, pencil, poin
 | Surface | Treatment |
 |---|---|
 | Capture setup, its caption, source cards and preview wells | Shared palette for chrome; the option row uses accent icons and selected fill for on, muted icons and control fill for off. Source previews and app icons retain their own colors. The selected video preview scales the rounded camera PiP to the source image, with the camera warmup placeholder when no feed is available. Windows draws the caption controls. |
+| Whisper prompt in Capture Setup | Use the same graphite controls and distinct selection and focus states. The model picker offers Tiny, Small, and Turbo (recommended and selected initially). During download, replace the picker with status and a clearly labeled **Cancel download** button. Escape, the window close button, and the Capture Setup timeout do not dismiss an active download. |
 | Recording toolbar, drawing panel, color picker | Shared palette and consistent icons. Ink swatches, RGB tracks and marks show the actual pigments. |
 | Saved-screenshot confirmation, post-Stop processing status | Shared palette; screenshot thumbnail content stays unchanged. |
 | Camera PiP and warmup | Shared palette for the window frame and placeholder only; no tint on the camera feed. |

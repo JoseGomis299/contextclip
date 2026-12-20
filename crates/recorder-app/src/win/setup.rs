@@ -217,11 +217,11 @@ impl<'a> Modal<'a> {
         {
             installer.cancel();
         }
-        if effects.start_whisper_install {
+        if let Some(model) = effects.start_whisper_install {
             if let Some(prev) = self.whisper_installer.borrow_mut().take() {
                 prev.cancel();
             }
-            *self.whisper_installer.borrow_mut() = Some(WhisperInstaller::start());
+            *self.whisper_installer.borrow_mut() = Some(WhisperInstaller::start(model));
         }
         if effects.visible_sources_changed {
             self.sync_visible_previews();
@@ -276,16 +276,8 @@ impl<'a> Modal<'a> {
         if !self.is_running() {
             return;
         }
-        match outcome {
-            SetupOutcome::Cancelled => {
-                if let Some(installer) = self.whisper_installer.borrow_mut().take() {
-                    installer.cancel();
-                }
-            }
-            SetupOutcome::TimedOut | SetupOutcome::Confirmed(_) => {
-                // Drop without cancelling so an in-progress install can finish in the background.
-                self.whisper_installer.borrow_mut().take();
-            }
+        if let Some(installer) = self.whisper_installer.borrow_mut().take() {
+            installer.cancel();
         }
         *self.outcome.borrow_mut() = Some(outcome);
         self.close(hwnd);
@@ -731,19 +723,29 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     _ => None,
                 };
                 if let Some(key) = key {
+                    // Bit 30 indicates key repeat. Holding Install must not activate Cancel.
+                    if lparam.0 & (1 << 30) != 0
+                        && matches!(key, SetupKey::Enter | SetupKey::Space)
+                        && modal.session.borrow().is_whisper_installing()
+                    {
+                        return LRESULT(0);
+                    }
                     modal.dispatch(hwnd, SetupEvent::KeyDown(key));
                     return LRESULT(0);
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_CLOSE => {
-                modal.finish(hwnd, SetupOutcome::Cancelled);
+                modal.dispatch(hwnd, SetupEvent::CloseRequested);
                 LRESULT(0)
             }
             WM_DESTROY => {
                 modal.tooltip.borrow_mut().hide();
                 modal.camera_capture.borrow_mut().take();
                 let _ = KillTimer(Some(hwnd), TIMER);
+                if let Some(installer) = modal.whisper_installer.borrow_mut().take() {
+                    installer.cancel();
+                }
                 if modal.is_running() {
                     *modal.outcome.borrow_mut() = Some(SetupOutcome::Cancelled);
                 }
@@ -1148,7 +1150,34 @@ mod tests {
         modal.dispatch(hwnd.0, SetupEvent::Resize { width: DEFAULT_WIDTH, height: DEFAULT_HEIGHT });
         assert_eq!(modal.session.borrow().state().whisper_prompt, Some(WhisperPrompt::Missing));
 
-        let keep_off = modal.session.borrow().layout().whisper_prompt.unwrap().keep_off_rect;
+        // Enter the download state without applying the effect that starts PowerShell.
+        {
+            let mut session = modal.session.borrow_mut();
+            let now = Instant::now();
+            session.handle(SetupEvent::KeyDown(SetupKey::Tab { reverse: true }), now);
+            let start = session.handle(SetupEvent::KeyDown(SetupKey::Enter), now);
+            assert!(start.start_whisper_install.is_some());
+        }
+        unsafe {
+            let _ = SendMessageW(hwnd.0, WM_CLOSE, None, None);
+            let _ = SendMessageW(
+                hwnd.0, WM_KEYDOWN, Some(WPARAM(VK_RETURN.0 as usize)), Some(LPARAM(1 << 30)),
+            );
+            let _ = SendMessageW(hwnd.0, WM_KEYDOWN, Some(WPARAM(VK_ESCAPE.0 as usize)), None);
+            assert!(IsWindow(Some(hwnd.0)).as_bool());
+        }
+        assert!(modal.session.borrow().is_whisper_installing());
+        assert_eq!(*modal.outcome.borrow(), None);
+        let cancel = modal.session.borrow().layout().whisper_prompt.unwrap().dismiss_rect;
+        send_click(hwnd.0, cancel);
+        assert!(modal.session.borrow().state().whisper_prompt.is_none());
+
+        // Reopening the prompt still allows keeping transcription off without installing.
+        let transcript = modal.session.borrow().layout().option_buttons.iter()
+            .find(|button| button.control == crate::setup_ui::OptionControl::SaveTranscript)
+            .unwrap().rect;
+        send_click(hwnd.0, transcript);
+        let keep_off = modal.session.borrow().layout().whisper_prompt.unwrap().dismiss_rect;
         send_click(hwnd.0, keep_off);
         assert_eq!(modal.session.borrow().state().whisper_prompt, None);
         assert!(!modal.session.borrow().state().checks.save_transcript);

@@ -63,6 +63,7 @@ use crate::setup_ui::{
 };
 use crate::sources::{AudioOnlyMode, ScreenRect, Source, SourceKind};
 use crate::theme;
+use crate::whisper_install::WhisperModel;
 
 use super::preview::{CardPreview, PreviewPool, PreviewStatus, Thumbnail, fit};
 
@@ -1120,7 +1121,7 @@ impl Renderer {
             let (title, body, install_label) = match prompt {
                 WhisperPrompt::Missing => (
                     "Whisper is not installed",
-                    "Transcription requires local Whisper. Install it now, or keep transcription off.",
+                    "Transcription requires local Whisper. Choose a model to install, or keep transcription off.",
                     Some("Install Whisper"),
                 ),
                 WhisperPrompt::Installing { status } => (
@@ -1138,20 +1139,51 @@ impl Renderer {
             self.draw_text(title, &self.fonts.title, layout.title_rect, TEXT_PRIMARY);
             self.draw_text(body, &self.fonts.prompt_body, layout.body_rect, TEXT_SECONDARY);
 
-            let keep_hover = state.hover == Some(HitTarget::WhisperKeepOff);
-            let keep_pressed = keep_hover && state.pressed == Some(HitTarget::WhisperKeepOff);
-            let keep_bg = if keep_pressed {
+            if let Some(models) = layout.models {
+                for (model, rect) in models {
+                    let label = match model {
+                        WhisperModel::Tiny => "Tiny",
+                        WhisperModel::Small => "Small",
+                        WhisperModel::Turbo => "Turbo (recommended)",
+                    };
+                    let target = HitTarget::WhisperModel(model);
+                    let selected = state.whisper_model == model;
+                    let fill = if state.hover == Some(target) && state.pressed == Some(target) {
+                        BG_WELL
+                    } else if selected {
+                        BG_SELECTED
+                    } else if state.hover == Some(target) {
+                        BG_HOVER
+                    } else {
+                        BG_PILL
+                    };
+                    self.fill_round(rect, 8.0, fill);
+                    self.stroke_round(rect, 8.0, 1.0, if selected { ACCENT } else { BORDER });
+                    self.draw_text(label, &self.fonts.button, rect, TEXT_PRIMARY);
+                    if state.focus == FocusTarget::WhisperModel(model) {
+                        self.draw_focus_ring(rect, 2.0, 9.5);
+                    }
+                }
+            }
+
+            let (dismiss_label, dismiss_hit, dismiss_focus) = if install_label.is_some() {
+                ("Keep transcription off", HitTarget::WhisperKeepOff, FocusTarget::WhisperKeepOff)
+            } else {
+                ("Cancel download", HitTarget::WhisperCancelDownload, FocusTarget::WhisperCancelDownload)
+            };
+            let dismiss_hover = state.hover == Some(dismiss_hit);
+            let dismiss_bg = if dismiss_hover && state.pressed == Some(dismiss_hit) {
                 BG_WELL
-            } else if keep_hover {
+            } else if dismiss_hover {
                 BG_HOVER
             } else {
                 BG_PILL
             };
-            self.fill_round(layout.keep_off_rect, 8.0, keep_bg);
-            self.stroke_round(layout.keep_off_rect, 8.0, 1.0, BORDER);
-            self.draw_text("Keep transcription off", &self.fonts.button, layout.keep_off_rect, TEXT_PRIMARY);
-            if state.focus == FocusTarget::WhisperKeepOff {
-                self.draw_focus_ring(layout.keep_off_rect, 2.0, 9.5);
+            self.fill_round(layout.dismiss_rect, 8.0, dismiss_bg);
+            self.stroke_round(layout.dismiss_rect, 8.0, 1.0, BORDER);
+            self.draw_text(dismiss_label, &self.fonts.button, layout.dismiss_rect, TEXT_PRIMARY);
+            if state.focus == dismiss_focus {
+                self.draw_focus_ring(layout.dismiss_rect, 2.0, 9.5);
             }
 
             if let (Some(install_rect), Some(label)) = (layout.install_rect, install_label) {

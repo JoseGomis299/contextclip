@@ -9,6 +9,27 @@ use std::time::Duration;
 
 pub const EMBEDDED_INSTALL_SCRIPT: &str = include_str!("../../../scripts/install-whisper.ps1");
 
+// Model names match the install script's -Model ValidateSet.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WhisperModel {
+    Tiny,
+    Small,
+    #[default]
+    Turbo,
+}
+
+impl WhisperModel {
+    pub const ALL: [Self; 3] = [Self::Tiny, Self::Small, Self::Turbo];
+
+    const fn argument(self) -> &'static str {
+        match self {
+            Self::Tiny => "tiny",
+            Self::Small => "small",
+            Self::Turbo => "turbo",
+        }
+    }
+}
+
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const MAX_ERROR_CHARS: usize = 220;
@@ -136,13 +157,20 @@ impl Drop for TempScriptGuard {
     }
 }
 
+fn install_command(script_path: &Path, model: WhisperModel) -> Command {
+    let mut command = Command::new(powershell_executable());
+    command.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"]);
+    command.arg(script_path).args(["-Model", model.argument()]);
+    command
+}
+
 pub struct WhisperInstaller {
     rx: mpsc::Receiver<InstallUpdate>,
     cancel: Arc<AtomicBool>,
 }
 
 impl WhisperInstaller {
-    pub fn start() -> Self {
+    pub fn start(model: WhisperModel) -> Self {
         let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf));
         let local_appdata = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
         let (script_path, temp_script) =
@@ -164,10 +192,7 @@ impl WhisperInstaller {
                 }
             };
 
-        let mut command = Command::new(powershell_executable());
-        command.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"]);
-        command.arg(&script_path);
-        Self::start_with(command, temp_script, check_whisper_installed)
+        Self::start_with(install_command(&script_path, model), temp_script, check_whisper_installed)
     }
 
     pub(crate) fn start_with<F>(mut command: Command, temp_script: Option<PathBuf>, verify: F) -> Self
@@ -185,8 +210,13 @@ impl WhisperInstaller {
             command.creation_flags(CREATE_NO_WINDOW);
         }
 
-        let _ = std::thread::Builder::new().name("whisper-install".into()).spawn(move || {
-            let _guard = TempScriptGuard(temp_script);
+        let guard = TempScriptGuard(temp_script);
+        let spawn_error_tx = tx.clone();
+        let worker = std::thread::Builder::new().name("whisper-install".into()).spawn(move || {
+            let _guard = guard;
+            if cancel_worker.load(Ordering::Relaxed) {
+                return;
+            }
             let mut child = match command.spawn() {
                 Ok(child) => child,
                 Err(error) => {
@@ -263,6 +293,11 @@ impl WhisperInstaller {
                 }
             }
         });
+        if let Err(error) = worker {
+            let _ = spawn_error_tx.send(InstallUpdate::Finished(Err(format!(
+                "Cannot start Whisper installer: {error}"
+            ))));
+        }
 
         Self { rx, cancel }
     }
@@ -381,6 +416,19 @@ mod tests {
             extract_error_summary("", "", Some(42)),
             "Whisper installer exited with code Some(42)"
         );
+    }
+
+    #[test]
+    fn whisper_install_command_passes_each_supported_model_after_the_script_path() {
+        let script = Path::new("path with spaces/install-whisper.ps1");
+        assert!(EMBEDDED_INSTALL_SCRIPT.contains("[ValidateSet('tiny', 'small', 'turbo')]"));
+        for (model, expected) in WhisperModel::ALL.into_iter().zip(["tiny", "small", "turbo"]) {
+            let command = install_command(script, model);
+            let args = command.get_args().collect::<Vec<_>>();
+            assert_eq!(args[4], "-File");
+            assert_eq!(args[5], script.as_os_str());
+            assert_eq!(args[6..], ["-Model", expected]);
+        }
     }
 
     #[cfg(windows)]
