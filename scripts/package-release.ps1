@@ -1,10 +1,12 @@
 <#
 .SYNOPSIS
-    Packages a release build into the asset that scripts/install.ps1 downloads.
+    Packages the native Rust installer and the Windows release it downloads.
 
 .DESCRIPTION
     Builds with the documented `cargo build --workspace --release` (skip with -NoBuild), then writes:
 
+      <OutputDir>\video-prompting-installer.exe
+      <OutputDir>\video-prompting-installer.exe.sha256
       <OutputDir>\video-prompting-windows-x64.zip
       <OutputDir>\video-prompting-windows-x64.zip.sha256   ("<sha256>  video-prompting-windows-x64.zip")
       <OutputDir>\install.ps1                              (copy of scripts\install.ps1)
@@ -113,6 +115,11 @@ finally {
 
 $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $zipPath).Hash.ToLowerInvariant()
 [System.IO.File]::WriteAllText($sumPath, "$hash  $assetName`n", (New-Object System.Text.UTF8Encoding($false)))
+$nativeName = 'video-prompting-installer.exe'
+$nativeOut = Join-Path $OutputDir $nativeName
+Copy-Item -LiteralPath (Join-Path $repoRoot "target\release\$nativeName") -Destination $nativeOut -Force
+$nativeHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $nativeOut).Hash.ToLowerInvariant()
+[System.IO.File]::WriteAllText("$nativeOut.sha256", "$nativeHash  $nativeName`n", (New-Object System.Text.UTF8Encoding($false)))
 $installerOut = Join-Path $OutputDir 'install.ps1'
 Copy-Item -LiteralPath (Join-Path $repoRoot 'scripts\install.ps1') -Destination $installerOut -Force
 
@@ -121,4 +128,6 @@ Write-Host "  $zipPath"
 Write-Host "  $sumPath"
 Write-Host "  $installerOut"
 Write-Host "  SHA-256 $hash"
-Write-Host 'Upload all three files to a GitHub release when you decide to publish (not done by this script).'
+Write-Host "  $nativeOut"
+Write-Host "  $nativeOut.sha256"
+Write-Host 'Upload all five files to a GitHub release when you decide to publish (not done by this script).'

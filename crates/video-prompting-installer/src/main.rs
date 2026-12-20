@@ -1,0 +1,140 @@
+use std::{env, fs, io::{self, IsTerminal}, path::{Path, PathBuf}, process::ExitCode};
+use video_prompting_installer::{Plan, archive, clients, hardware, payload, ui, whisper};
+
+const HELP: &str = "Video Prompting | Windows setup
+
+Run without arguments for the interactive wizard. For automation choose one action:
+  --install | --update | --check | --uninstall
+  --clients auto|all|none|pi,opencode,codex,antigravity,claude
+  --plugins none|pi       Independent of MCP (default: none in automation)
+  --model tiny|small|turbo|skip   Skip keeps an existing model
+  --backend auto|cpu|cuda
+  --root PATH             Install directory (default: %LOCALAPPDATA%\\video-prompting)
+  --release-dir PATH      Offline release ZIP and .sha256 directory
+  --dry-run               Show plan without changes
+
+Unattended capture consent can only be changed in the interactive wizard.
+Restart clients after installation. Close Video Prompting before updating.";
+const ASSET: &str = "video-prompting-windows-x64.zip";
+const BASE: &str = "https://github.com/JoseGomis299/video-prompting/releases/latest/download";
+
+fn selection(value: &str, allowed: &[&str]) -> Result<Vec<String>, String> {
+    if value == "none" { return Ok(Vec::new()); }
+    let mut list = Vec::new();
+    for id in value.split(',') {
+        if !allowed.contains(&id) { return Err(format!("Unsupported selection: {id}")); }
+        if !list.iter().any(|s| s == id) { list.push(id.to_owned()); }
+    }
+    Ok(list)
+}
+
+fn release(dir: Option<&Path>, temp: &Path) -> Result<PathBuf,String> {
+    let base = dir.unwrap_or(temp);
+    let file = base.join(ASSET);
+    let sum = base.join(format!("{ASSET}.sha256"));
+    if dir.is_none() {
+        archive::download(&format!("{BASE}/{ASSET}.sha256"), &sum)?;
+        archive::download(&format!("{BASE}/{ASSET}"), &file)?;
+    }
+    let text = fs::read_to_string(sum).map_err(|e| format!("Release checksum: {e}"))?;
+    archive::verify(&file, text.split_whitespace().next().ok_or("Missing checksum")?)?;
+    let out = temp.join("package");
+    archive::extract(&file, &out)?;
+    Ok(out)
+}
+
+fn version(root: &Path) -> Result<String,String> {
+    let bytes = fs::read(root.join("release.json")).map_err(|e| e.to_string())?;
+    let meta: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    let v = meta["version"].as_str().ok_or("Missing version")?;
+    if meta["name"] != "video-prompting" || v.is_empty() || !v.chars().all(|c| c.is_ascii_alphanumeric() || ".-+".contains(c)) {
+        return Err("Invalid release metadata".into());
+    }
+    Ok(v.to_owned())
+}
+
+fn execute(plan: Plan, offline: Option<&Path>, dry: bool) -> Result<(),String> {
+    let root = &plan.root;
+    payload::validate_destination(root)?;
+    if dry {
+        println!("{}: {}\nMCP: {}\nPlugins: {}\nWhisper: {} ({})\nUnattended capture: unchanged", plan.action, root.display(), plan.clients.join(","), plan.plugins.join(","), plan.model.as_deref().unwrap_or("skip"), plan.backend);
+        return Ok(());
+    }
+    let remove = plan.action == "uninstall";
+    if !remove {
+        let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let package = release(offline, tmp.path())?;
+        let latest = version(&package)?;
+        if plan.action == "check" {
+            let current = if root.join("release.json").exists() { version(root)? } else { "unknown".into() };
+            println!("Installed: {current}\nAvailable: {latest}");
+            return Ok(());
+        }
+        println!("Installing Video Prompting {latest}...");
+        payload::install(&package, root, !plan.plugins.is_empty())?;
+    }
+    for line in clients::apply(root, &plan.clients, &plan.plugins, plan.capture, remove)? { println!("{line}"); }
+    if remove {
+        payload::uninstall(root)?;
+    } else if let Some(model) = plan.model {
+        let backend = match plan.backend.as_str() {
+            "auto" if hardware::detect().cuda() => "cuda",
+            "auto" => "cpu",
+            value => value,
+        };
+        println!("Installing Whisper {model} ({backend})...");
+        whisper::install(&root.join("whisper"), &model, backend)?;
+    }
+    println!("Done. Restart Video Prompting and your AI clients to apply changes.");
+    Ok(())
+}
+
+fn run() -> Result<(),String> {
+    let mut args = env::args().skip(1);
+    let action = args.next();
+    if matches!(action.as_deref(), Some("--help" | "-h")) { println!("{HELP}"); return Ok(()); }
+    let mut plan = Plan {
+        root: PathBuf::from(env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA missing")?).join("video-prompting"),
+        backend: "auto".into(), action: "install".into(), ..Plan::default()
+    };
+    let plugins = clients::plugins();
+    let Some(action) = action else {
+        if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+            return Err("Interactive terminal required. See --help for unattended options.".into());
+        }
+        plan.clients = clients::detected();
+        let choice = ui::wizard(plan, clients::CLIENTS, &plugins, clients::preference()?, &hardware::detect())?;
+        return match choice { Some(plan) => execute(plan, None, false), None => Ok(()) };
+    };
+    if !matches!(action.as_str(), "--install"|"--update"|"--check"|"--uninstall") { return Err("Choose an action. See --help.".into()); }
+    plan.action = action[2..].to_string();
+    let mut offline = None;
+    let mut dry = false;
+    let mut selected = None;
+    while let Some(flag) = args.next() {
+        if flag == "--dry-run" { dry = true; continue; }
+        let value = args.next().ok_or_else(|| format!("Missing value for {flag}"))?;
+        match flag.as_str() {
+            "--clients" => selected = Some(value),
+            "--plugins" => plan.plugins = selection(&value, &plugins.iter().map(String::as_str).collect::<Vec<_>>())?,
+            "--root" => plan.root = PathBuf::from(value),
+            "--release-dir" => offline = Some(PathBuf::from(value)),
+            "--backend" if matches!(value.as_str(), "cpu"|"cuda"|"auto") => plan.backend = value,
+            "--model" if matches!(value.as_str(), "tiny"|"small"|"turbo"|"skip") => plan.model = (value != "skip").then_some(value),
+            _ => return Err(format!("Invalid option or value: {flag}")),
+        }
+    }
+    plan.clients = match selected.as_deref().unwrap_or("auto") {
+        "auto" => clients::detected(),
+        "all" => clients::CLIENTS.iter().map(|s| s.to_string()).collect(),
+        value => selection(value, clients::CLIENTS)?,
+    };
+    execute(plan, offline.as_deref(), dry)
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => { eprintln!("Error: {e}"); ExitCode::FAILURE }
+    }
+}

@@ -1,0 +1,207 @@
+use super::*;
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+
+fn install(clients: Vec<String>) -> Plan {
+    Plan {
+        action: "install".into(),
+        clients,
+        backend: "auto".into(),
+        root: "fixture/Video Prompting".into(),
+        ..Plan::default()
+    }
+}
+
+fn session<'a>(plan: Plan, available: &'a [&'a str], plugins: &'a [String], capture: bool) -> Session<'a> {
+    Session::new(
+        plan,
+        available,
+        plugins,
+        capture,
+        &Hardware { ram_gib: Some(16), threads: 8, vram_mib: Some(4096) },
+    )
+}
+
+fn play(session: Session<'_>, keys: &[KeyCode]) -> (Option<Plan>, Vec<Vec<String>>) {
+    play_events(session, keys.iter().map(|&code| Event::Key(KeyEvent::new(code, KeyModifiers::NONE))))
+}
+
+fn play_events(session: Session<'_>, events: impl IntoIterator<Item = Event>) -> (Option<Plan>, Vec<Vec<String>>) {
+    let mut events = events.into_iter();
+    let mut screens = Vec::new();
+    let result = run(
+        session,
+        || events.next().ok_or_else(|| io::Error::other("fixture ran out of keys")),
+        |session| {
+            let frame = session.frame(80, 24);
+            screens.push(frame.text().map(str::to_owned).collect());
+            Ok(frame.view)
+        },
+    ).unwrap();
+    (result, screens)
+}
+
+use KeyCode::{Backspace, Char, Down, Enter, Esc, Left};
+const SPACE: KeyCode = Char(' ');
+const CONFIRM: KeyCode = Char('y');
+
+#[test]
+fn gentle_shell_users_can_identify_their_client_and_plugin() {
+    let plugins = [String::from("pi")];
+    let (_, screens) = play(session(install(vec![]), &["pi"], &plugins, false), &[Enter, Enter, Esc]);
+    for screen in &screens[1..3] {
+        assert!(screen.iter().any(|line| line.contains("Pi / Gentle Shell")));
+    }
+}
+
+#[test]
+fn detected_registrations_and_plugins_can_be_changed_independently() {
+    let plugins = [String::from("pi"), String::from("opencode")];
+    let (plan, screens) = play(
+        session(install(vec!["pi".into()]), &["pi", "codex"], &plugins, true),
+        &[Enter, SPACE, Down, SPACE, Enter, SPACE, Down, SPACE, Enter, Enter, Enter, Enter, CONFIRM],
+    );
+    let plan = plan.expect("confirmation returns a plan");
+    assert_eq!(plan.clients, ["codex"]);
+    assert_eq!(plan.plugins, ["pi", "opencode"]);
+    assert_eq!(plan.capture, None);
+    assert_eq!(plan.model, None);
+    assert_eq!(plan.backend, "auto");
+    let summary = screens.last().unwrap().join("\n");
+    assert!(summary.contains("Keep enabled (no change)"));
+    assert!(summary.contains("codex"));
+    assert!(summary.contains("opencode"));
+    assert!(summary.contains("fixture/Video Prompting"));
+}
+
+#[test]
+fn back_edits_consent_and_the_review_discloses_the_change() {
+    let (plan, screens) = play(
+        session(install(vec![]), &[], &[], false),
+        &[Enter, Enter, Enter, Enter, Left, Down, Enter, Down, Down, Down, Enter, Down, Down, Enter, CONFIRM],
+    );
+    let plan = plan.unwrap();
+    assert_eq!(plan.capture, Some(true));
+    assert_eq!(plan.model.as_deref(), Some("turbo"));
+    assert_eq!(plan.backend, "cuda");
+    let frames = screens.iter().map(|lines| lines.join("\n")).collect::<Vec<_>>();
+    assert!(frames.iter().any(|frame| frame.contains("without someone at the PC")));
+    assert!(frames.iter().any(|frame| frame.contains("16 GiB RAM") && frame.contains("4096 MiB CUDA VRAM") && frame.contains("Recommended: turbo")));
+    assert!(frames.iter().any(|frame| frame.contains("does not guarantee")));
+    let review = frames.last().unwrap();
+    assert!(review.contains("Enable (currently disabled)"));
+    assert!(review.contains("Connected clients can request unattended screenshots"));
+}
+
+#[test]
+fn disable_is_explicit_and_the_default_preserves_disabled() {
+    let (plan, _) = play(
+        session(install(vec![]), &[], &[], true),
+        &[Enter, Enter, Enter, Down, Down, Enter, Enter, Enter, CONFIRM],
+    );
+    assert_eq!(plan.unwrap().capture, Some(false));
+    let (plan, _) = play(
+        session(install(vec![]), &[], &[], false),
+        &[Enter, Enter, Enter, Enter, Enter, Enter, CONFIRM],
+    );
+    assert_eq!(plan.unwrap().capture, None);
+}
+
+#[test]
+fn early_confirmation_repeated_confirmation_and_enter_on_review_do_not_apply() {
+    let presses = [CONFIRM, Enter, Enter, Enter, Enter, Enter, Enter, Enter];
+    let (plan, screens) = play_events(
+        session(install(vec![]), &[], &[], false),
+        presses.into_iter().map(|key| Event::Key(KeyEvent::new(key, KeyModifiers::NONE))).chain([
+            Event::Key(KeyEvent::new_with_kind(CONFIRM, KeyModifiers::NONE, KeyEventKind::Repeat)),
+            Event::Key(KeyEvent::new(Char('c'), KeyModifiers::CONTROL)),
+        ]),
+    );
+    assert!(plan.is_none());
+    assert!(screens.last().unwrap().join("\n").contains("Y confirm"));
+    assert!(play(session(install(vec![]), &[], &[], false), &[Backspace, Esc]).0.is_none());
+}
+
+#[test]
+fn maintenance_actions_do_not_offer_irrelevant_configuration_changes() {
+    for (action, keys) in [
+        ("check", &[Down, Down, Enter, CONFIRM][..]),
+        ("uninstall", &[Down, Down, Down, Enter, Enter, Enter, CONFIRM][..]),
+    ] {
+        let (plan, screens) = play(session(install(vec!["pi".into()]), &["pi"], &[], true), keys);
+        let plan = plan.unwrap();
+        assert_eq!(plan.action, action);
+        assert_eq!(plan.clients, ["pi"]);
+        assert_eq!(plan.capture, None);
+        assert_eq!(plan.model, None);
+        assert!(!screens.iter().any(|lines| lines.join("\n").contains("Recommended:")));
+        if action == "check" {
+            assert!(!screens.last().unwrap().join("\n").contains("MCP"));
+        }
+    }
+    let (plan, _) = play(session(install(vec![]), &[], &[], false), &[Down, Enter, Enter, Enter, Enter, Enter, Enter, CONFIRM]);
+    assert_eq!(plan.unwrap().action, "update");
+}
+
+#[test]
+fn viewport_stays_inside_terminal_and_scrolls_to_the_focused_item() {
+    let labels = (0..100).map(|i| format!("client-{i:03}")).collect::<Vec<_>>();
+    let borrowed = labels.iter().map(String::as_str).collect::<Vec<_>>();
+    let mut screens = Vec::new();
+    let mut keys = [Enter].into_iter().chain([Down; 99]).chain([Esc]);
+    let _ = run(
+        session(install(vec![]), &borrowed, &[], false),
+        || Ok(Event::Key(KeyEvent::new(keys.next().unwrap(), KeyModifiers::NONE))),
+        |session| {
+            for (width, height) in [(180, 50), (139, 40), (80, 24), (40, 12)] {
+                let frame = session.frame(width, height);
+                assert!(frame.text().count() <= usize::from(height));
+                assert!(frame.text().all(|line| line.len() < usize::from(width)));
+            }
+            let frame = session.frame(40, 12);
+            screens.push(frame.text().collect::<Vec<_>>().join("\n"));
+            Ok(frame.view)
+        },
+    ).unwrap();
+    assert!(screens.last().unwrap().contains("> [ ] client-099"));
+}
+
+#[test]
+fn a_too_small_terminal_cannot_confirm_until_review_is_visible_again() {
+    use std::cell::Cell;
+
+    let size = Cell::new((80, 24));
+    let mut keys = [Enter; 6].map(|key| Event::Key(KeyEvent::new(key, KeyModifiers::NONE)))
+        .into_iter()
+        .chain([
+            Event::Resize(20, 6),
+            Event::Key(KeyEvent::new(CONFIRM, KeyModifiers::NONE)),
+            Event::Resize(80, 24),
+            Event::Key(KeyEvent::new(Esc, KeyModifiers::NONE)),
+        ]);
+    let mut resized_review = false;
+    let mut saw_small = false;
+    let result = run(
+        session(install(vec![]), &[], &[], false),
+        || {
+            let event = keys.next().ok_or_else(|| io::Error::other("fixture ran out of keys"))?;
+            if let Event::Resize(width, height) = event {
+                size.set((width, height));
+            }
+            Ok(event)
+        },
+        |session| {
+            let (width, height) = size.get();
+            let frame = session.frame(width, height);
+            let lines = frame.text().collect::<Vec<_>>();
+            if width == 20 {
+                saw_small = true;
+                assert_eq!(lines, ["Resize or Esc"]);
+            } else if saw_small {
+                resized_review = lines.iter().any(|line| line.contains("Y confirm"));
+            }
+            Ok(frame.view)
+        },
+    ).unwrap();
+    assert!(result.is_none());
+    assert!(resized_review);
+}

@@ -1,5 +1,28 @@
 # Installing Video Prompting
 
+## Native Windows installer
+
+Run `video-prompting-installer.exe` from Windows Terminal. Use a release that includes the executable and its `.sha256` sidecar, or build it with `cargo build --locked --release -p video-prompting-installer` and run `target\release\video-prompting-installer.exe`. The Rust installer does not run the PowerShell installer. It downloads the latest Windows ZIP and checks its SHA-256 before extraction. A checksum detects corruption, not a compromised publisher.
+
+1. Choose Install, Update, Check, or Uninstall. Check downloads the package to compare versions without installing it. Close the recording app before updating.
+2. Select MCP clients. Detected clients start selected. Plugins are separate: only Pi / Gentle Shell currently has one. Skipping a component does not remove a previous installation.
+3. Keep the current unattended capture setting, explicitly enable it, or disable it. New installations require approval by default. Enabling this permits connected clients to start annotated screenshots and video without a local prompt. Reading media still requires separate approval. Restart the recorder for a changed setting to take effect.
+4. Skip Whisper or choose Tiny (~32 MB), Small (~190 MB), or Turbo (~574 MB), plus CPU, CUDA, or Auto. Sizes exclude the runtime. Turbo is recommended from 16 GiB RAM, 8 logical threads and 4 GiB CUDA VRAM; Small from 8 GiB and 4 threads; otherwise Tiny. These are conservative suggestions, not performance guarantees. Auto chooses CUDA when detected; CPU otherwise.
+5. Review the plan. Press **Y** to apply or **Esc** to cancel. Restart affected clients. Uninstall removes the selected integrations and managed application files, not recordings or Whisper models.
+
+For automation, run `video-prompting-installer.exe --help`. Examples:
+
+```powershell
+.\video-prompting-installer.exe --install --clients pi,codex --plugins pi --model turbo --dry-run
+.\video-prompting-installer.exe --install --clients auto --plugins pi --release-dir C:\Downloads\VideoPrompting
+.\video-prompting-installer.exe --check
+.\video-prompting-installer.exe --uninstall --clients pi,codex --plugins pi
+```
+
+`--release-dir` expects `video-prompting-windows-x64.zip` and its `.sha256` alongside it. Whisper downloads are separate. No capture permission changes are made by these commands. Automation defaults to detected clients, no plugin and no Whisper download.
+
+## Legacy PowerShell installer
+
 `scripts/install.ps1` installs Video Prompting for the current Windows user and registers it with the AI clients it finds. It runs on Windows PowerShell 5.1 and PowerShell 7+.
 
 ## One command (no clone)
@@ -108,13 +131,15 @@ Notes:
 ```text
 target\package\video-prompting-windows-x64.zip
 target\package\video-prompting-windows-x64.zip.sha256   # "<sha256>  video-prompting-windows-x64.zip"
-target\package\install.ps1                              # copy of scripts\install.ps1
+target\package\install.ps1                              # compatibility installer
+target\package\video-prompting-installer.exe
+target\package\video-prompting-installer.exe.sha256
 ```
 
-Zip layout: `bin\video-prompting.exe`, `bin\video-prompting-mcp.exe`, `extensions\pi-video-prompting\*` (no tests), `skills\interpret-recordings\*`, `scripts\install-whisper.ps1`, `release.json`. The script does not publish. To publish, upload all three files to a GitHub release yourself, for example:
+Zip layout: `bin\video-prompting.exe`, `bin\video-prompting-mcp.exe`, `extensions\pi-video-prompting\*` (no tests), `skills\interpret-recordings\*`, `scripts\install-whisper.ps1`, `release.json`. The script does not publish. To publish, upload all five files to a GitHub release yourself, for example:
 
 ```powershell
-gh release create v0.1.0 target\package\video-prompting-windows-x64.zip target\package\video-prompting-windows-x64.zip.sha256 target\package\install.ps1 --title "Video Prompting v0.1.0" --notes "Initial Windows release"
+gh release create v0.1.0 target\package\video-prompting-windows-x64.zip target\package\video-prompting-windows-x64.zip.sha256 target\package\install.ps1 target\package\video-prompting-installer.exe target\package\video-prompting-installer.exe.sha256 --title "Video Prompting v0.1.0" --notes "Initial Windows release"
 ```
 
 The installer's default `-Version latest` and the one-command URL both read from `releases/latest/download/`.

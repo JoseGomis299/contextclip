@@ -1,0 +1,185 @@
+use super::{install, uninstall, validate};
+use std::{fs, path::Path};
+
+const RECORDER: &str = "bin/video-prompting.exe";
+const MCP: &str = "bin/video-prompting-mcp.exe";
+const EXTENSION: &str = "extensions/pi-video-prompting/index.ts";
+const SKILL: &str = "skills/interpret-recordings/SKILL.md";
+const OLD: &str = "skills/interpret-recordings/nested/old.md";
+const USER: &str = "skills/interpret-recordings/personal.md";
+const META: &str = "release.json";
+const RELEASE: &[u8] = br#"{"name":"video-prompting","version":"1.0.0","asset":"video-prompting-windows-x64.zip"}"#;
+
+fn put(root: &Path, path: &str, data: &[u8]) {
+    let path = root.join(path);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, data).unwrap();
+}
+
+fn stage(root: &Path) {
+    for path in [RECORDER, MCP, EXTENSION, SKILL, OLD] {
+        put(root, path, path.as_bytes());
+    }
+    put(root, META, RELEASE);
+}
+
+#[test]
+fn validate_requires_release_metadata_and_each_entry_point() {
+    let temp = tempfile::tempdir().unwrap();
+    for missing in [RECORDER, MCP, EXTENSION, SKILL, META] {
+        stage(temp.path());
+        fs::remove_file(temp.path().join(missing)).unwrap();
+        let error = validate(temp.path()).unwrap_err();
+        assert!(error.contains(Path::new(missing).file_name().unwrap().to_str().unwrap()), "{error}");
+    }
+    stage(temp.path());
+    assert_eq!(validate(temp.path()), Ok(()));
+    put(temp.path(), META, b"not-json");
+    assert!(validate(temp.path()).unwrap_err().contains(META));
+}
+
+#[test]
+fn install_updates_only_managed_files_and_uninstall_is_idempotent() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("staged");
+    let root = temp.path().join("installed");
+    stage(&source);
+    put(&source, "extensions/pi-video-prompting/index.test.ts", b"test");
+    put(&root, USER, b"personal");
+    put(&root, "bin/other.exe", b"other binary");
+    put(&root, "keep.txt", b"keep");
+
+    install(&source, &root, true).unwrap();
+    for path in [RECORDER, MCP, EXTENSION, SKILL, OLD, META] {
+        assert_eq!(fs::read(root.join(path)).unwrap(), fs::read(source.join(path)).unwrap());
+    }
+    assert!(!root.join("extensions/pi-video-prompting/index.test.ts").exists());
+    let mcp_mtime = fs::metadata(root.join(MCP)).unwrap().modified().unwrap();
+    install(&source, &root, true).unwrap();
+    assert_eq!(fs::metadata(root.join(MCP)).unwrap().modified().unwrap(), mcp_mtime);
+    put(&source, RECORDER, b"updated");
+    fs::remove_file(source.join(OLD)).unwrap();
+
+    install(&source, &root, true).unwrap();
+    assert_eq!(fs::read(root.join(RECORDER)).unwrap(), b"updated");
+    assert!(!root.join(OLD).exists());
+    assert_eq!(fs::read(root.join(USER)).unwrap(), b"personal");
+
+    uninstall(&root).unwrap();
+    uninstall(&root).unwrap();
+    for path in [RECORDER, MCP, EXTENSION, SKILL, OLD, META] {
+        assert!(!root.join(path).exists(), "{path}");
+    }
+    for (path, expected) in [(USER, b"personal".as_slice()), ("bin/other.exe", b"other binary"), ("keep.txt", b"keep")] {
+        assert_eq!(fs::read(root.join(path)).unwrap(), expected);
+    }
+}
+
+#[test]
+fn plugin_can_be_omitted_without_touching_an_existing_installation() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("staged");
+    let root = temp.path().join("installed");
+    stage(&source);
+    install(&source, &root, false).unwrap();
+    assert!(root.join(SKILL).is_file());
+    assert!(!root.join("extensions").exists());
+    install(&source, &root, true).unwrap();
+    put(&source, EXTENSION, b"updated");
+    install(&source, &root, false).unwrap();
+    assert_eq!(fs::read(root.join(EXTENSION)).unwrap(), EXTENSION.as_bytes());
+}
+
+#[test]
+fn rejected_input_leaves_installation_and_source_untouched() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("staged");
+    let root = temp.path().join("installed");
+    stage(&source);
+    put(&root, RECORDER, b"existing");
+    fs::create_dir_all(root.join(SKILL)).unwrap();
+    let error = install(&source, &root, true).unwrap_err();
+    assert!(error.contains("SKILL.md"), "{error}");
+    assert_eq!(fs::read(root.join(RECORDER)).unwrap(), b"existing");
+    assert!(!root.join(MCP).exists());
+    assert!(root.join(SKILL).is_dir());
+
+    let error = install(&source, &source.join("child"), true).unwrap_err();
+    assert!(error.contains("overlap"), "{error}");
+    assert!(!source.join("child").exists());
+}
+
+#[test]
+fn rejects_protected_destinations_before_mutation() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("staged");
+    stage(&source);
+    let drive_root = temp.path().ancestors().last().unwrap();
+    let protected_temp = std::env::temp_dir();
+    for root in [drive_root, protected_temp.as_path(), Path::new("relative")] {
+        let error = install(&source, root, true).unwrap_err();
+        assert!(error.contains("unsafe install path"), "{error}");
+        let error = uninstall(root).unwrap_err();
+        assert!(error.contains("unsafe install path"), "{error}");
+    }
+}
+
+#[test]
+fn update_replaces_hardlink_without_modifying_other_names() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("staged");
+    let root = temp.path().join("installed");
+    stage(&source);
+    install(&source, &root, false).unwrap();
+    let sibling = temp.path().join("other-name");
+    fs::hard_link(root.join(RECORDER), &sibling).unwrap();
+    put(&source, RECORDER, b"updated");
+    install(&source, &root, false).unwrap();
+    assert_eq!(fs::read(&sibling).unwrap(), RECORDER.as_bytes());
+    assert_eq!(fs::read(root.join(RECORDER)).unwrap(), b"updated");
+}
+
+#[cfg(unix)]
+fn directory_link(target: &Path, link: &Path) {
+    std::os::unix::fs::symlink(target, link).unwrap();
+}
+
+// mklink /J is a cmd.exe built-in and needs no symlink privilege.
+#[cfg(windows)]
+fn directory_link(target: &Path, link: &Path) {
+    use std::{os::windows::process::CommandExt, process::Command};
+    let argument = format!("/d /v:off /c mklink /J \"{}\" \"{}\"", link.display(), target.display());
+    let output = Command::new("cmd.exe").raw_arg(argument).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+}
+
+#[test]
+fn refuses_linked_ancestors_and_managed_subdirectories() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("staged");
+    let root = temp.path().join("installed");
+    let outside = temp.path().join("outside");
+    let redirected = temp.path().join("redirected");
+    stage(&source);
+    put(&outside, "keep.txt", b"keep");
+    directory_link(&outside, &redirected);
+    let error = install(&source, &redirected.join("new"), true).unwrap_err();
+    assert!(error.contains("link or reparse point"), "{error}");
+    assert!(!outside.join("new").exists());
+
+    install(&source, &root, true).unwrap();
+    let nested = root.join("skills/interpret-recordings/nested");
+    fs::remove_dir_all(&nested).unwrap();
+    directory_link(&outside, &nested);
+    let error = uninstall(&root).unwrap_err();
+    assert!(error.contains("link or reparse point"), "{error}");
+    assert_eq!(fs::read(outside.join("keep.txt")).unwrap(), b"keep");
+    assert!(root.join(RECORDER).exists());
+    assert!(root.join(SKILL).exists());
+
+    let nested = source.join("skills/interpret-recordings/nested");
+    fs::remove_dir_all(&nested).unwrap();
+    directory_link(&outside, &nested);
+    let error = validate(&source).unwrap_err();
+    assert!(error.contains("link or reparse point"), "{error}");
+}
