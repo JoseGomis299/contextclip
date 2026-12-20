@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { spawn, type ChildProcessByStdio } from "node:child_process";
+import { EventEmitter, once } from "node:events";
+import { PassThrough, type Readable, type Writable } from "node:stream";
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
@@ -450,21 +453,28 @@ function mountRec(
 ) {
 	const root = makeTempRoot();
 	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-	let command!: (args: string, ctx: unknown) => Promise<void>;
+	const commands = new Map<string, (args: string, ctx: unknown) => Promise<void>>();
 	const shortcuts = new Map<string, (ctx: unknown) => Promise<void>>();
 	const events = new Map<string, (event: unknown, ctx: unknown) => unknown>();
 	const widgets = new Map<string, unknown>();
 	const notifications: Array<[string, string]> = [];
 	const previews: Array<[string, string]> = [];
-	let status: string | undefined;
+	const statuses = new Map<string, string | undefined>();
 	let editor = "draft";
+	let caret = editor.length;
+	let choose: (options: string[]) => Promise<string | undefined> = async () => undefined;
+	function setEditor(text: string, at = text.length) {
+		editor = text;
+		caret = at;
+	}
 	const ctx = {
 		mode: "tui", hasUI: true,
 		ui: {
 			getEditorText: () => editor,
-			pasteToEditor: (text: string) => { editor += text; },
+			setEditorText: setEditor,
+			pasteToEditor: (text: string) => setEditor(editor.slice(0, caret) + text + editor.slice(caret), caret + text.length),
 			notify: (message: string, kind: string) => notifications.push([message, kind]),
-			setStatus: (_key: string, value: string | undefined) => { status = value; },
+			setStatus: (key: string, value: string | undefined) => { statuses.set(key, value); },
 			setWidget: (key: string, content: unknown) => {
 				if (!supportsComponents && typeof content === "function") throw new Error("Component widgets unavailable");
 				if (content === undefined) widgets.delete(key);
@@ -474,13 +484,13 @@ function mountRec(
 				previews.push([title, content]);
 				return "Ignored edits";
 			},
-			select: async () => undefined,
+			select: (_title: string, options: string[]) => choose(options),
 		},
 	};
 	createContextClipExtension({ libraryRoot: () => root, ...deps })({
-		registerCommand(name: string, def: { handler: typeof command }) {
-			assert.equal(name, "rec");
-			command = def.handler;
+		registerCommand(name: string, def: { handler: (args: string, ctx: unknown) => Promise<void> }) {
+			assert.equal(commands.has(name), false);
+			commands.set(name, def.handler);
 		},
 		registerShortcut(key: string, def: { handler: (ctx: unknown) => Promise<void> }) {
 			assert.equal(shortcuts.has(key), false);
@@ -493,8 +503,14 @@ function mountRec(
 		sendUserMessage() { assert.fail("Recording must not auto-send"); },
 	} as never);
 	return {
-		root, widgets, notifications, previews, status: () => status,
-		run: (args: string) => command(args, ctx),
+		root, widgets, notifications, previews, ctx, setEditor,
+		status: (key = "contextclip") => statuses.get(key),
+		setConsent: (fn: typeof choose) => { choose = fn; },
+		run: (args: string, name = "rec") => {
+			const command = commands.get(name);
+			assert.ok(command, `Missing command: ${name}`);
+			return command(args, ctx);
+		},
 		shortcut: (key = "alt+r") => {
 			const action = shortcuts.get(key);
 			assert.ok(action, `Missing shortcut: ${key}`);
@@ -503,8 +519,245 @@ function mountRec(
 		emit: (event: string, data = {}) => events.get(event)?.(data, ctx),
 		editor: () => editor,
 		input: () => events.get("input")?.({ text: editor }, ctx),
+		submit: () => {
+			const text = editor.trim();
+			setEditor("");
+			return text ? events.get("input")?.({ text, source: "interactive" }, ctx) : undefined;
+		},
 	};
 }
+
+// A protocol peer with real stream semantics, but no executable, file or audio access.
+function narrateFixture(t: TestContext) {
+	let kills = 0;
+	const exit = () => peer.emit("close");
+	const peer = Object.assign(new EventEmitter(), {
+		stdin: new PassThrough(), stdout: new PassThrough(), kill: () => { kills++; return exit(); },
+	});
+	const actions: string[] = [];
+	peer.stdin.on("data", (chunk: Buffer) => actions.push(chunk.toString("utf8")));
+	const app = mountRec(t, { spawnNarration: () => peer as unknown as ChildProcessByStdio<Writable, Readable, null> });
+	const status = () => app.status("contextclip-narrate");
+	const record = (type: string, extra = {}) => peer.stdout.write(JSON.stringify({ type, ...extra }) + "\n");
+	t.after(exit);
+	return { ...app, actions, status, record, peer, exit, kills: () => kills, start: async () => {
+		app.setConsent(async (options) => options[1]);
+		await app.run("", "narrate");
+	} };
+}
+
+const HANDLED = { action: "handled" };
+const CONTINUE = { action: "continue" };
+const START = '{"action":"start"}\n';
+const PAUSE = '{"action":"pause"}\n';
+const CLOSE = '{"action":"close"}\n';
+
+test("/narrate only launches after explicit TUI consent and cannot launch after shutdown", async (t) => {
+	let launches = 0;
+	const app = mountRec(t, { spawnNarration: () => { launches++; throw new Error("must not launch"); } });
+	app.setConsent(async () => assert.fail("Not a TUI invocation"));
+	app.ctx.mode = "rpc";
+	await app.run("", "narrate");
+	app.ctx.mode = "tui";
+	await app.run("extra", "narrate");
+	app.setConsent(async (options) => options[0]);
+	await app.run("", "narrate");
+	let decide!: (choice: string) => void;
+	let approve!: string;
+	app.setConsent((options) => new Promise((resolve) => { decide = resolve; approve = options[1]; }));
+	const pending = app.run("", "narrate");
+	await app.emit("session_shutdown");
+	decide(approve);
+	await pending;
+	assert.equal(launches, 0);
+	assert.equal(app.editor(), "draft");
+	assert.equal(app.status("contextclip-narrate"), undefined);
+});
+
+test("Enter pauses once and keeps the staged attachment and late delta for the next Enter", async (t) => {
+	const app = narrateFixture(t);
+	const id = "0123456789abcdef0123456789abcdef";
+	writeRecording(app.root, id, { state: "finalized" });
+	await app.run(`attach ${id}`);
+	await app.start();
+	assert.match(app.status()!, /Starting.*Alt\+N.*Alt\+J/);
+	assert.deepEqual(app.actions, []);
+	app.record("ready");
+	app.record("listening");
+	assert.match(app.status()!, /Listening/);
+	app.setEditor("  draft  ");
+	assert.deepEqual(app.submit(), HANDLED);
+	assert.equal(app.editor(), "draft"); // public Pi input is already normalized
+	assert.match(app.status()!, /Finishing/);
+	assert.deepEqual(app.actions, [START, PAUSE]);
+	assert.deepEqual(app.submit(), HANDLED);
+	assert.equal(app.editor(), "draft");
+	app.setEditor("draft edited suffix", "draft edited".length);
+	app.record("text", { text: "última" });
+	assert.equal(app.editor(), "draft edited última suffix");
+	app.record("paused");
+	assert.match(app.status()!, /Paused.*Enter/);
+	assert.deepEqual(app.actions, [START, PAUSE]);
+	const sent = app.submit() as { action: string; text: string };
+	assert.equal(sent.action, "transform");
+	assert.match(sent.text, /draft edited última suffix/);
+	assert.match(sent.text, /<contextclip-recording id="0123456789abcdef0123456789abcdef"/);
+	assert.deepEqual(app.actions, [START, PAUSE, CLOSE]);
+	assert.equal(app.status(), undefined);
+	app.record("text", { text: "late" });
+	assert.equal(app.editor(), "");
+	assert.deepEqual(app.submit(), undefined);
+});
+
+test("/narrate consumes only ordinary interactive submissions, including before listening", async (t) => {
+	const app = narrateFixture(t);
+	await app.start();
+	app.record("ready");
+	for (const data of [
+		{ source: "interactive", text: "/skill:example" },
+		{ source: "rpc", text: "remote" },
+		{ source: "extension", text: "injected" },
+		{ source: "interactive", text: "queued", streamingBehavior: "followUp" },
+	]) assert.deepEqual(app.emit("input", data), CONTINUE);
+	app.ctx.mode = "rpc";
+	assert.deepEqual(app.emit("input", { source: "interactive", text: "remote" }), CONTINUE);
+	app.ctx.mode = "tui";
+	assert.deepEqual(app.actions, [START]);
+	// Pi may have an edit already present when another extension delays input dispatch.
+	app.setEditor("new edit");
+	assert.deepEqual(app.emit("input", { source: "interactive", text: "old draft" }), HANDLED);
+	assert.equal(app.editor(), "new edit");
+	assert.deepEqual(app.actions, [START, PAUSE]);
+	app.record("listening");
+	app.record("text", { text: "settled" });
+	app.record("paused");
+	assert.equal(app.editor(), "new edit settled");
+	assert.deepEqual(app.submit(), CONTINUE);
+	assert.deepEqual(app.actions, [START, PAUSE, CLOSE]);
+});
+
+test("Alt+N pauses even with no input hook, resumes in place, and Alt+J closes without late writes", async (t) => {
+	const app = narrateFixture(t);
+	app.setEditor("");
+	await app.start();
+	assert.equal(app.submit(), undefined);
+	await app.shortcut("alt+n"); // pause before ready must not turn on the mic
+	app.record("ready");
+	assert.deepEqual(app.actions, []);
+	assert.match(app.status()!, /Paused/);
+	await app.shortcut("alt+n");
+	app.record("listening");
+	app.peer.stdout.write(Buffer.from('{"type":"text","text":"caf'));
+	app.peer.stdout.write(Buffer.from([0xc3]));
+	app.peer.stdout.write(Buffer.concat([Buffer.from([0xa9]), Buffer.from('"}\n')]));
+	assert.equal(app.editor(), "café");
+	await app.shortcut("alt+n");
+	await app.shortcut("alt+n"); // still draining: never queue a resume
+	app.record("text", { text: "first" });
+	app.record("paused");
+	await app.shortcut("alt+n");
+	app.record("listening");
+	app.record("text", { text: "second" });
+	await app.shortcut("alt+j");
+	app.record("text", { text: "late" });
+	assert.equal(app.editor(), "café first second");
+	assert.equal(app.status(), undefined);
+	assert.deepEqual(app.actions, [START, PAUSE, START, CLOSE]);
+});
+
+test("dictation rejects invalid or out-of-order records and closes on errors or shutdown", async (t) => {
+	for (const record of ['["ready"]', '{"type":"text","text":"early"}', '{"type":"text","text":4}',
+		'{"type":"text","text":"unsafe\\u001b[201~"}', '{"type":"partial","text":"guess"}']) {
+		const app = narrateFixture(t);
+		await app.start();
+		app.record("ready");
+		if (!record.includes("early")) app.record("listening");
+		app.peer.stdout.write(record + "\n");
+		assert.deepEqual(app.notifications.at(-1), ["Invalid response from ContextClip dictation.", "warning"]);
+		assert.deepEqual(app.actions, [START, CLOSE]);
+		assert.equal(app.status(), undefined);
+		assert.equal(app.editor(), "draft");
+	}
+	const app = narrateFixture(t);
+	await app.start();
+	app.record("ready");
+	app.record("error", { message: "Local Whisper is unavailable." });
+	assert.deepEqual(app.notifications.at(-1), ["Dictation stopped: Local Whisper is unavailable.", "warning"]);
+	assert.equal(app.status(), undefined);
+	assert.deepEqual(app.actions, [START, CLOSE]);
+	const quitting = narrateFixture(t);
+	await quitting.start();
+	quitting.record("ready");
+	quitting.record("listening");
+	const shutdown = quitting.emit("session_shutdown");
+	quitting.record("text", { text: "discarded" });
+	quitting.exit();
+	await shutdown;
+	assert.deepEqual(quitting.actions, [START, CLOSE]);
+	assert.equal(quitting.status(), undefined);
+	assert.equal(quitting.editor(), "draft");
+});
+
+test("EOF disconnects dictation; an old or silent executable never receives start", async (t) => {
+	const app = narrateFixture(t);
+	await app.start();
+	app.record("ready");
+	app.record("listening");
+	const eof = once(app.peer.stdout, "end");
+	app.peer.stdout.end();
+	await eof;
+	assert.deepEqual(app.notifications.at(-1), ["ContextClip dictation disconnected.", "warning"]);
+	assert.deepEqual(app.actions, [START, CLOSE]);
+	assert.equal(app.status(), undefined);
+	app.exit();
+
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const old = narrateFixture(t);
+	await old.start();
+	t.mock.timers.tick(5000);
+	assert.deepEqual(old.notifications.at(-1), ["Dictation did not start. Check that ContextClip is up to date.", "warning"]);
+	assert.deepEqual(old.actions, []);
+	assert.equal(old.status(), undefined);
+	t.mock.timers.tick(1000);
+	assert.equal(old.kills(), 1);
+	assert.equal(old.editor(), "draft");
+});
+
+test("shutdown sends close and EOF and waits for a real offline child to exit", { timeout: 5000 }, async (t) => {
+	let started!: Promise<void>;
+	let result: [number | null, string | null] | undefined;
+	const app = mountRec(t, { spawnNarration: () => {
+		const child = spawn(process.execPath, ["-e", `
+			let requests = '';
+			process.stdin.on('data', chunk => {
+				requests += chunk;
+				if (requests === ${JSON.stringify(START)}) process.stdout.write('{"type":"listening"}\\n');
+			});
+			process.stdin.on('end', () => {
+				process.exitCode = requests === ${JSON.stringify(START + CLOSE)} ? 0 : 1;
+			});
+			process.stdout.write('{"type":"ready"}\\n');
+		`], { stdio: ["pipe", "pipe", "ignore"] });
+		t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill(); });
+		started = new Promise((resolve) => {
+			let stdout = "";
+			child.stdout.on("data", (chunk: Buffer) => {
+				stdout += chunk.toString("utf8");
+				if (stdout.endsWith('{"type":"listening"}\n')) resolve();
+			});
+		});
+		child.once("close", (code, signal) => { result = [code, signal]; });
+		return child;
+	} });
+	app.setConsent(async (options) => options[1]);
+	await app.run("", "narrate");
+	await started;
+	await app.emit("session_shutdown");
+	assert.deepEqual(result, [0, null]);
+	assert.deepEqual(app.notifications, []);
+	assert.equal(app.status("contextclip-narrate"), undefined);
+	assert.equal(app.editor(), "draft");
+});
 
 test("/rec prune requests one local confirmation and never attaches while it is pending", async (t) => {
 	let requests = 0;

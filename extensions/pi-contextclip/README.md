@@ -14,6 +14,18 @@ Records audio or screen video with `contextclip.exe` and stages the finished res
 - **Detach the attachment:** **`/rec clear`** (alias **`/rec cancel`**) stops staging or detaches a staged recording. **Alt+X** detaches a staged recording too. Detaching does not close desktop setup, stop an active recording, or undo microphone dictation already pasted into the draft.
 - **Fullscreen Pi:** click **View** or **✕** on the attachment widget. In regular mode, use the commands or shortcuts; the terminal handles mouse input itself.
 
+### Draft dictation: `/narrate`
+
+In the Pi / Gentle Shell terminal UI, enter **`/narrate`** and choose **Start microphone dictation**. A current ContextClip executable and local Whisper setup are required. The dictation status shows whether it's starting, listening, finishing the last phrase, or paused.
+
+- **Alt+N** pauses or resumes without clearing your draft. Pause stops capture and lets the last accepted speech finish transcribing. Once paused, resume adds to the same draft.
+- **Enter** on a nonempty ordinary draft pauses dictation without sending. While speech is finishing, Enter still won't send. Once the status reads **Paused**, press Enter again to send and close dictation. Any staged `/rec` attachment remains available for that send.
+- **Alt+J** closes dictation without sending or discarding text already inserted. It cancels pending speech rather than waiting for its text. Ending the Pi session also closes dictation.
+
+Only settled text is pasted at the editor insertion point. Dictation never auto-sends or creates a recording attachment, recording package, or saved transcript. It uses a private child process, not the tray's recording connection; native Whisper may use temporary inference files. If the executable doesn't answer the dictation handshake, no start request is sent. Update ContextClip before retrying; older executables may briefly try to start their normal tray path instead.
+
+Enter handling only applies when Pi delivers an ordinary interactive `input` event. Use **Alt+N** to pause even with an empty editor or when Pi bypasses that hook. Slash commands, API input, and explicit follow-up events aren't dictation submissions. After Enter clears the editor, Pi exposes the normalized submitted text, not its original whitespace, paste markers, caret, or undo history.
+
 ### Optional retention: `/rec prune`
 
 Set a positive `[library]` `retention_days` in the
