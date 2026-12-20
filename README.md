@@ -46,38 +46,16 @@ video-prompting
 
 After the wizard installs or updates the app, `video-prompting` is also added to your user `PATH` for new terminals, so npm is no longer required. See the [npm package](packages/npm/README.md) for arguments, cache location and platform requirements.
 
-### Legacy PowerShell install or update (no clone)
-
-Requires Windows 11 and Windows PowerShell 5.1 or PowerShell 7+. This runs the latest release installer for the current user:
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -Command "& ([scriptblock]::Create((irm https://github.com/JoseGomis299/video-prompting/releases/latest/download/install.ps1)))"
-```
-
-- **In a terminal with no options**, choose a guided install/update or a read-only update check. Review the selected clients, optional Pi / Gentle Shell extension, and optional Whisper model before confirming. Enter cancels.
-- Options, console redirection, stream redirection on the installer call, or a `-NonInteractive` PowerShell host preserve unattended operation. Add installer options after the closing parentheses; for example `-Whisper` also installs local transcription with `whisper.cpp`.
-- Release installs verify the ZIP's SHA-256 and replace only files and client registrations that changed.
-- Inside a clone, run `powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -Update` to update from the latest release without running `cargo build`.
-- `-Uninstall` removes the binaries, skills and client registrations added by the installer, and keeps your recordings and Whisper files.
-
-What the installer sets up:
-
-- `video-prompting.exe` and `video-prompting-mcp.exe` in `%LOCALAPPDATA%\video-prompting\bin`.
-- The `interpret-recordings` skill and, by default, the Pi / Gentle Shell extension, plus the `release.json` version marker for release installs.
-- The MCP server registered with every detected client: Pi / Gentle Shell, OpenCode, Codex, Antigravity and Claude Code. Each edited config gets a timestamped backup; unrelated settings stay untouched.
-- Optional Whisper binaries, a model and the Silero VAD model under `%LOCALAPPDATA%\video-prompting\whisper`.
-
-See [docs/install.md](docs/install.md) for every option, per-client file and command, and the full safety notes.
-
 ### From a clone
 
 Requires the Rust MSVC toolchain, Visual Studio C++ Build Tools and Windows 11 SDK `10.0.26100.0` or newer.
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts\install.ps1
+cargo build --release --locked -p video-prompting-installer
+target\release\video-prompting-installer.exe
 ```
 
-For a default install from a clone, the installer runs `cargo build --workspace --release` and installs from `target\release`. Use `-NoBuild` to reuse an existing build, `-Clients claude,codex` to limit registration, `-WhatIf` to print the plan without changes, or `-Whisper` to set up local transcription.
+To install an unreleased build offline, package it with `powershell -ExecutionPolicy Bypass -File scripts\package-release.ps1` and pass `--release-dir target\package` to the installer. See [docs/install.md](docs/install.md#native-windows-installer) for unattended options, client and plugin selection, Whisper and uninstall.
 
 ## How it works
 
