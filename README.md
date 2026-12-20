@@ -29,6 +29,23 @@ try {
 
 To build the installer from source instead, run `cargo build --release --locked -p video-prompting-installer` and open `target\release\video-prompting-installer.exe`.
 
+### Run with npm
+
+On Windows 11 with Node.js 18 or newer, the npm launcher downloads the latest published installer, verifies its SHA-256 and opens the same wizard:
+
+```powershell
+npx video-prompting
+```
+
+Or install the command globally and run it from any directory:
+
+```powershell
+npm install -g video-prompting
+video-prompting
+```
+
+After the wizard installs or updates the app, `video-prompting` is also added to your user `PATH` for new terminals, so npm is no longer required. See the [npm package](packages/npm/README.md) for arguments, cache location and platform requirements.
+
 ### Legacy PowerShell install or update (no clone)
 
 Requires Windows 11 and Windows PowerShell 5.1 or PowerShell 7+. This runs the latest release installer for the current user:
