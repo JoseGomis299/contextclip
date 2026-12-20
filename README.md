@@ -6,7 +6,30 @@ You record with a tray app, annotate while paused or frozen, and stop when the m
 
 ## Quick start
 
-### Install or update with one command (no clone)
+### Install or update the native setup wizard
+
+Requires Windows 11, PowerShell 5.1 or 7+, and an interactive terminal. This downloads the latest native installer, verifies its published SHA-256, opens the [English setup wizard](docs/install.md#native-windows-installer), and removes the temporary download. After choosing Install or Update, open a new terminal and run `video-prompting` from any directory to reopen the wizard.
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$dir = Join-Path $env:TEMP "video-prompting-setup-$PID"
+try {
+  New-Item -ItemType Directory -Force $dir | Out-Null
+  $exe = Join-Path $dir 'video-prompting-installer.exe'
+  $base = 'https://github.com/JoseGomis299/video-prompting/releases/latest/download'
+  Invoke-WebRequest "$base/video-prompting-installer.exe" -OutFile $exe
+  $expected = ((Invoke-WebRequest "$base/video-prompting-installer.exe.sha256").Content -split '\s+')[0]
+  if ((Get-FileHash $exe -Algorithm SHA256).Hash -ne $expected) { throw 'Installer SHA-256 mismatch' }
+  & $exe
+  if ($LASTEXITCODE -ne 0) { throw "Video Prompting setup failed (exit $LASTEXITCODE)" }
+} finally {
+  Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
+}
+```
+
+To build the installer from source instead, run `cargo build --release --locked -p video-prompting-installer` and open `target\release\video-prompting-installer.exe`.
+
+### Legacy PowerShell install or update (no clone)
 
 Requires Windows 11 and Windows PowerShell 5.1 or PowerShell 7+. This runs the latest release installer for the current user:
 
