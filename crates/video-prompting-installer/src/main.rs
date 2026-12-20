@@ -1,5 +1,5 @@
 use std::{env, fs, io::{self, IsTerminal}, path::{Path, PathBuf}, process::ExitCode};
-use video_prompting_installer::{Plan, archive, clients, hardware, payload, ui, whisper};
+use video_prompting_installer::{Plan, archive, clients, command, hardware, payload, ui, whisper};
 
 const HELP: &str = "Video Prompting | Windows setup
 
@@ -14,7 +14,8 @@ Run without arguments for the interactive wizard. For automation choose one acti
   --dry-run               Show plan without changes
 
 Unattended capture consent can only be changed in the interactive wizard.
-Restart clients after installation. Close Video Prompting before updating.";
+The install and update actions expose `video-prompting` on your user PATH for opening this wizard.
+Restart clients after installation. Close the recorder before updating.";
 const ASSET: &str = "video-prompting-windows-x64.zip";
 const BASE: &str = "https://github.com/JoseGomis299/video-prompting/releases/latest/download";
 
@@ -76,7 +77,12 @@ fn execute(plan: Plan, offline: Option<&Path>, dry: bool) -> Result<(),String> {
     for line in clients::apply(root, &plan.clients, &plan.plugins, plan.capture, remove)? { println!("{line}"); }
     if remove {
         payload::uninstall(root)?;
-    } else if let Some(model) = plan.model {
+    } else {
+        if matches!(plan.action.as_str(), "install" | "update") {
+            let executable = std::env::current_exe().map_err(|error| error.to_string())?;
+            for line in command::activate(root, &executable)? { println!("{line}"); }
+        }
+        if let Some(model) = plan.model {
         let backend = match plan.backend.as_str() {
             "auto" if hardware::detect().cuda() => "cuda",
             "auto" => "cpu",
@@ -84,6 +90,7 @@ fn execute(plan: Plan, offline: Option<&Path>, dry: bool) -> Result<(),String> {
         };
         println!("Installing Whisper {model} ({backend})...");
         whisper::install(&root.join("whisper"), &model, backend)?;
+        }
     }
     println!("Done. Restart Video Prompting and your AI clients to apply changes.");
     Ok(())

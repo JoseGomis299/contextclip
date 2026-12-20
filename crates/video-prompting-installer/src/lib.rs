@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 pub mod archive;
 pub mod clients;
+pub mod command;
 pub mod hardware;
 pub mod payload;
 pub mod ui;

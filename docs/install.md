@@ -21,6 +21,10 @@ For automation, run `video-prompting-installer.exe --help`. Examples:
 
 `--release-dir` expects `video-prompting-windows-x64.zip` and its `.sha256` alongside it. Whisper downloads are separate. No capture permission changes are made by these commands. Automation defaults to detected clients, no plugin and no Whisper download.
 
+### Run the wizard with `video-prompting`
+
+After an install or update, open a new terminal and run `video-prompting` with no arguments to open the same wizard from any working directory. The installer manages its own copy under `%LOCALAPPDATA%\video-prompting\command\video-prompting.exe` and adds only that directory to the current user's `PATH`, preserving existing entries. This command directory is separate from the recorder executable in `bin`, so the names do not compete. The command opens the installer wizard; it does not start or control a recording. Uninstalling the application keeps the command available for reinstalling or updating; remove the `command` directory and its `PATH` entry manually if you no longer want it.
+
 ## Legacy PowerShell installer
 
 `scripts/install.ps1` installs Video Prompting for the current Windows user and registers it with the AI clients it finds. It runs on Windows PowerShell 5.1 and PowerShell 7+.
