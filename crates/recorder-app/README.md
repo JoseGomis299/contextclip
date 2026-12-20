@@ -8,7 +8,8 @@ Windows tray shell (`contextclip.exe`) wired to the real pipeline:
 
 - Tray menu → **Source**: monitors, then visible top-level windows (title and
   process). The primary monitor is selected at start-up; the source is fixed
-  while recording.
+  while recording. **Start recording now** immediately records the named
+  source. For capture setup instead, use `/rec` or `Alt+R` in Pi.
 - Shortcuts (configurable): Ctrl+Alt+R start/stop, Ctrl+Alt+P pause/resume,
   Ctrl+Alt+S region screenshot (disabled while paused), Ctrl+Alt+D freeze
   canvas, Ctrl+Alt+T cursor trail, Ctrl+Alt+K toggle click & keystroke overlay.
@@ -57,10 +58,12 @@ Windows tray shell (`contextclip.exe`) wired to the real pipeline:
   transcript.json, screenshots/}`; it becomes visible when stop finalizes it.
 - Whisper: `CONTEXTCLIP_WHISPER_CLI` / `CONTEXTCLIP_WHISPER_MODEL`
   (see `crates/recorder-transcribe`). After Stop, transcription runs in the
-  background once the recording is finalized. A desktop overlay shows the
-  current step and the outcome without taking focus or appearing in captures.
-  If Whisper is unavailable or fails, the recording is kept and a tray notice
-  says why.
+  background once the recording is finalized. A desktop overlay reports
+  whether the recording was saved and shows transcript and key-frame outcomes
+  separately. It never takes focus or appears in captures. After it closes,
+  **Last recording** in the tray menu still shows the most recent result for
+  this app session. If Whisper is unavailable or fails, the recording is kept
+  and a tray notice says why.
 - Visual artifacts (video only): after Stop, scene scanning runs in parallel
   with Whisper. The app selects the final key moments after the transcription
   attempt ends, using narration cues if a transcript was saved. If transcription
@@ -183,6 +186,20 @@ system_audio = false       # monitor targets: everything playing; default false
 A window target never records the system mix instead of its application
 audio: if process loopback is unsupported (Windows build < 20348) the
 recording continues without it and the tray says so.
+
+### Unattended annotated capture
+
+To let connected MCP agents start annotated captures without a dialog, add this
+to the Windows app's `config.toml` and restart the app:
+
+```toml
+[mcp]
+unattended_annotated_capture = true
+```
+
+This applies only to `start_annotated_capture`, uses the selected display or
+window, and gives no permission to read saved media. Omit the setting or set it
+to `false` and restart to require the dialog again. See the [MCP example](../recorder-mcp/README.md#unattended-annotated-capture).
 
 ### Retention
 

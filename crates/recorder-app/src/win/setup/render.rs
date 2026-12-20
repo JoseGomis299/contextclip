@@ -699,8 +699,6 @@ impl Renderer {
             });
 
             if bitmap.is_none() {
-                // Placeholder with the app/monitor icon; a pill only when the
-                // source cannot be previewed.
                 let cx = well.left + well.width() * 0.5;
                 let cy = well.top + well.height() * 0.44;
                 if let Some(app_icon) = icon {
@@ -1207,9 +1205,9 @@ impl Renderer {
     }
 }
 
-/// Card status worth showing: why a source cannot be previewed, never loading.
 fn preview_status_label(preview: Option<&CardPreview>) -> Option<&'static str> {
     match preview {
+        Some(CardPreview::Status(PreviewStatus::Pending)) => Some("Loading preview…"),
         Some(CardPreview::Status(PreviewStatus::Minimized)) => Some("Minimized"),
         Some(CardPreview::Status(PreviewStatus::Unavailable)) => Some("Preview unavailable"),
         _ => None,
@@ -1440,9 +1438,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn source_cards_label_only_states_that_matter_for_choosing() {
+    fn source_cards_explain_pending_and_unavailable_previews() {
         assert_eq!(preview_status_label(None), None);
-        assert_eq!(preview_status_label(Some(&CardPreview::Status(PreviewStatus::Pending))), None);
+        assert_eq!(
+            preview_status_label(Some(&CardPreview::Status(PreviewStatus::Pending))),
+            Some("Loading preview…"),
+        );
+        assert_eq!(preview_status_label(Some(&CardPreview::Status(PreviewStatus::AudioOnly))), None);
         assert_eq!(preview_status_label(Some(&CardPreview::Status(PreviewStatus::Minimized))), Some("Minimized"));
         assert_eq!(
             preview_status_label(Some(&CardPreview::Status(PreviewStatus::Unavailable))),

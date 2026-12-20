@@ -537,6 +537,7 @@ fn pause_freeze_and_overlay_calls_reach_the_session_and_stop_works_while_paused(
 #[test]
 fn annotated_video_is_silent_and_bound_to_its_own_recording() {
     let mut rig = rig(Script::default(), TranscriptOutcome::Unavailable("no whisper".into()));
+    let updates = rig.backend.subscribe_to_processing();
     let id = rig.backend.start_agent_video(window()).unwrap();
     assert!(rig.requests.borrow()[0].is_empty());
     assert!(!rig.backend.state().input_overlay);
@@ -550,6 +551,10 @@ fn annotated_video_is_silent_and_bound_to_its_own_recording() {
     assert_eq!(rig.overlay_ptrs.borrow().len(), 1);
     assert!(rig.overlay_ptrs.borrow()[0].is_some());
     assert_eq!(rig.backend.finish_agent_video(id), Ok(id));
+    assert_eq!(
+        updates.try_iter().map(|update| (update.id, update.stage)).collect::<Vec<_>>(),
+        [(id, ProcessingStage::Finalized), (id, ProcessingStage::SkippedNoAudio)],
+    );
     assert!(rig.library.get(id).unwrap().has_video);
     assert!(rig.backend.state().input_overlay);
     assert_eq!(rig.backend.finish_agent_video(id), Err(Refusal::NotRecording));
@@ -955,15 +960,30 @@ fn empty_narration_tries_loopback_and_an_empty_result_is_not_reported_as_speech(
 
 #[test]
 fn a_failed_stop_is_reported_and_never_finalized() {
-    let script = Script { fail_stop: true, ..recorded_mic() };
-    let mut rig = rig(script, TranscriptOutcome::Completed(transcript()));
-    rig.backend.handle(Request::ToggleRecording).unwrap();
-    // The session is gone either way, so the shell returns to idle.
-    rig.backend.handle(Request::ToggleRecording).unwrap();
-    assert!(rig.library.latest().unwrap().is_none());
-    assert_eq!(rig.backend.take_notices(), ["Recording could not be finalized: sink writer failed"]);
-    assert!(rig.transcriber.seen.lock().unwrap().is_empty());
-    assert_eq!(rig.backend.handle(Request::TogglePause).unwrap_err(), Refusal::NotRecording);
+    for agent_video in [false, true] {
+        let script = Script { fail_stop: true, ..recorded_mic() };
+        let mut rig = rig(script, TranscriptOutcome::Completed(transcript()));
+        let updates = rig.backend.subscribe_to_processing();
+        let id = if agent_video {
+            let id = rig.backend.start_agent_video(window()).unwrap();
+            assert_eq!(rig.backend.finish_agent_video(id), Err(Refusal::Failed("recording could not be finalized".into())));
+            id
+        } else {
+            rig.backend.handle(Request::ToggleRecording).unwrap();
+            let id = status(&rig.library)["recording_id"].as_str().unwrap().parse().unwrap();
+            assert!(matches!(rig.backend.handle(Request::ToggleRecording), Ok(Outcome::Stopped)));
+            id
+        };
+        assert!(rig.library.latest().unwrap().is_none());
+        assert_eq!(status(&rig.library), expected_status(Some(&id.to_string()), "failed", Some("finalize_failed")));
+        assert_eq!(rig.backend.take_notices(), ["Recording could not be finalized: sink writer failed"]);
+        assert_eq!(
+            updates.try_iter().map(|update| (update.id, update.stage)).collect::<Vec<_>>(),
+            [(id, ProcessingStage::FinalizeFailed)],
+        );
+        assert!(rig.transcriber.seen.lock().unwrap().is_empty());
+        assert_eq!(rig.backend.handle(Request::TogglePause).unwrap_err(), Refusal::NotRecording);
+    }
 }
 
 #[test]

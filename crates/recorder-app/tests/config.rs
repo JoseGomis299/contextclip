@@ -51,6 +51,20 @@ fn config_overrides_some_shortcuts_and_keeps_other_defaults() {
 }
 
 #[test]
+fn unattended_annotated_capture_is_an_explicit_local_switch() {
+    assert_ne!(Config::parse("[mcp]\nunattended_annotated_capture = true\n").unwrap(), Config::default());
+    assert_eq!(Config::parse("[mcp]\nunattended_annotated_capture = false\n").unwrap(), Config::default());
+    assert_eq!(
+        Config::parse("[mcp]\nunattended_annotated_capture = 1\n").unwrap_err().to_string(),
+        "config line 2: unattended_annotated_capture expects true or false"
+    );
+    assert_eq!(
+        Config::parse("[mcp]\nunattended_annotated_capture = false\nunattended_annotated_capture = true\n").unwrap_err().to_string(),
+        "config line 3: unattended_annotated_capture is set twice"
+    );
+}
+
+#[test]
 fn config_errors_name_the_line_and_problem() {
     let error = Config::parse("[shortcuts]\nzoom = \"Ctrl+Alt+Z\"\n").unwrap_err();
     assert_eq!(error, ConfigError::UnknownAction { line: 2, name: "zoom".into() });
@@ -64,11 +78,11 @@ fn config_errors_name_the_line_and_problem() {
 
     assert_eq!(
         Config::parse("start_stop = \"Ctrl+Alt+R\"\n").unwrap_err().to_string(),
-        "config line 1: settings must be inside a [shortcuts], [audio], [video] or [library] section"
+        "config line 1: settings must be inside a [shortcuts], [audio], [video], [library] or [mcp] section"
     );
     assert_eq!(
         Config::parse("[colours]\n").unwrap_err().to_string(),
-        "config line 1: unknown section [colours] (expected [shortcuts], [audio], [video] or [library])"
+        "config line 1: unknown section [colours] (expected [shortcuts], [audio], [video], [library] or [mcp])"
     );
     assert_eq!(
         Config::parse("[shortcuts]\nstart_stop = Ctrl+Alt+R\n").unwrap_err().to_string(),

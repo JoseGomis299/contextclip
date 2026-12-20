@@ -234,7 +234,6 @@ impl PreviewPool {
                     if next_targets.len() < MAX_VISIBLE_STREAMS {
                         next_targets.push((index, Target::Display(source.handle)));
                     }
-                    self.cards.entry(index).or_insert(CardPreview::Status(PreviewStatus::Pending));
                 }
                 SourceKind::Monitor { .. } => {
                     // Never feed an unexcluded picker back into its own display preview.
@@ -244,7 +243,6 @@ impl PreviewPool {
                     if next_targets.len() < MAX_VISIBLE_STREAMS {
                         next_targets.push((index, Target::Window(source.handle, *process_id)));
                     }
-                    self.cards.entry(index).or_insert(CardPreview::Status(PreviewStatus::Pending));
                 }
                 SourceKind::AudioOnly { .. } => {
                     self.cards.insert(index, CardPreview::Status(PreviewStatus::AudioOnly));
@@ -255,7 +253,14 @@ impl PreviewPool {
             return;
         }
         let visible_set: HashSet<usize> = visible_indices.iter().copied().collect();
-        self.cards.retain(|idx, _| visible_set.contains(idx));
+        self.cards.retain(|idx, preview| {
+            visible_set.contains(idx)
+                && (!matches!(preview, CardPreview::Status(PreviewStatus::Pending))
+                    || next_targets.iter().any(|(target_idx, _)| target_idx == idx))
+        });
+        for (index, _) in &next_targets {
+            self.cards.entry(*index).or_insert(CardPreview::Status(PreviewStatus::Pending));
+        }
         self.active_signature = next_targets.clone();
         self.revision += 1;
         self.admission.revision.store(self.revision, Ordering::SeqCst);
@@ -1041,6 +1046,21 @@ mod tests {
         fn wait_for_exit(&self) {
             assert_eq!(self.alive.recv_timeout(WAIT), Err(RecvTimeoutError::Disconnected));
         }
+    }
+
+    #[test]
+    fn only_admitted_cards_report_a_pending_preview() {
+        let mut h = Harness::new(None, far());
+        let sources: Vec<_> = (1..=MAX_VISIBLE_STREAMS as isize + 1).map(window_source).collect();
+        let mut visible: Vec<_> = (0..=MAX_VISIBLE_STREAMS).collect();
+        h.pool.set_visible(&sources, &visible, false);
+        assert!(matches!(h.pool.card(0), Some(CardPreview::Status(PreviewStatus::Pending))));
+        assert!(h.pool.card(MAX_VISIBLE_STREAMS).is_none());
+
+        visible.rotate_left(1);
+        h.pool.set_visible(&sources, &visible, false);
+        assert!(h.pool.card(0).is_none());
+        assert!(matches!(h.pool.card(MAX_VISIBLE_STREAMS), Some(CardPreview::Status(PreviewStatus::Pending))));
     }
 
     #[test]

@@ -30,7 +30,7 @@ use crate::control::{Decision, PruneResult};
 use crate::keyframes::FrameBackend;
 use crate::pixels::{blend_stack, crop_bgra};
 use crate::sources::{AudioSettings, Source, audio_plan};
-use crate::status::{STEP_FINALIZE_FAILED, STEP_FINALIZING, StatusState, StatusWriter};
+use crate::status::{STEP_FINALIZING, StatusState, StatusWriter};
 use crate::transcription::TranscriptionCoordinator;
 
 /// Upper bound on structured input events stored per recording in `events.json`.
@@ -300,6 +300,8 @@ pub trait Transcriber: Send + Sync + 'static {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProcessingStage {
     Finalized,
+    /// No recording was finalized, so optional processing does not run.
+    FinalizeFailed,
     Transcribing { source: AudioSource, step: TranscriptionStep },
     SavingTranscript,
     Completed { has_segments: bool },
@@ -806,7 +808,7 @@ impl<M: Media> RecordingSession<M> {
             }
             Err(error) => {
                 self.notify(format!("Recording could not be finalized: {error}"));
-                self.report_status_failure(self.status.step(package.id(), StatusState::Failed, STEP_FINALIZE_FAILED));
+                self.coordinator.stage_reporter(id)(ProcessingStage::FinalizeFailed);
                 None
             }
         };

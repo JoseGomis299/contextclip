@@ -59,6 +59,7 @@ pub fn stage_status(stage: &ProcessingStage) -> (StatusState, &'static str) {
     use StatusState::{Done, Failed, Processing};
     match stage {
         ProcessingStage::Finalized => (Processing, "recording_saved"),
+        ProcessingStage::FinalizeFailed => (Failed, STEP_FINALIZE_FAILED),
         ProcessingStage::Transcribing { step, .. } => (Processing, match step {
             TranscriptionStep::CheckingInstallation => "checking_whisper",
             TranscriptionStep::NormalizingAudio => "preparing_audio",

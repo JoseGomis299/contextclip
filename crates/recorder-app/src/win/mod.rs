@@ -33,7 +33,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CS_DBLCLKS, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
     GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics, HWND_TOPMOST, IDC_ARROW, IDC_CROSS, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS,
-    IDC_SIZENWSE, IDC_SIZEWE, KillTimer, LoadCursorW, MA_NOACTIVATE, MENU_ITEM_FLAGS, MF_CHECKED, MF_GRAYED,
+    IDC_SIZENWSE, IDC_SIZEWE, KillTimer, LoadCursorW, MA_NOACTIVATE, MENU_ITEM_FLAGS, MF_CHECKED, MF_DISABLED, MF_GRAYED,
     MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, PostQuitMessage, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SetCursor,
     SetForegroundWindow, SetTimer, SetWindowPos, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, TPM_RETURNCMD, TrackPopupMenu, TranslateMessage, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED,
     WM_CONTEXTMENU, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
@@ -397,6 +397,33 @@ fn capture_choices_preserve_tray_source_order() {
     let choices = selectable_sources(desktop.to_vec());
     assert_eq!(choices[..desktop.len()], desktop);
     assert_eq!(choices[desktop.len()..], AudioOnlyMode::ALL.map(Source::audio_only));
+}
+
+fn start_stop_menu_text(active: bool, source: Option<&Source>) -> String {
+    if active {
+        "Stop recording".into()
+    } else if let Some(source) = source {
+        // Win32 treats tabs as shortcut columns and ampersands as mnemonics.
+        let source = source.label().replace(['\t', '\r', '\n'], " ").replace('&', "&&");
+        format!("Start recording now: {source}")
+    } else {
+        "Start recording now".into()
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn tray_start_names_the_selected_source_and_starts_now() {
+    let source = Source {
+        handle: 2,
+        name: "Notes & drafts".into(),
+        kind: crate::sources::SourceKind::Window { process_id: 3, process_name: None },
+        bounds: ScreenRect { x: 0, y: 0, width: 1920, height: 1080 },
+    };
+    assert_eq!(start_stop_menu_text(false, Some(&source)), "Start recording now: Notes && drafts");
+    assert_eq!(start_stop_menu_text(false, Some(&Source::audio_only(AudioOnlyMode::System))), "Start recording now: Audio only (system)");
+    assert_eq!(start_stop_menu_text(false, None), "Start recording now");
+    assert_eq!(start_stop_menu_text(true, Some(&source)), "Stop recording");
 }
 
 /// See [`App::mapping`]; a free function so hot paths can borrow app fields disjointly.
@@ -797,7 +824,7 @@ impl App {
         let active = state.phase != Phase::Idle;
         let label = |text: &str, action| format!("{text}\t{}", self.config.shortcut(action));
         let items = [
-            (1, label(if active { "Stop recording" } else { "Start recording" }, Action::StartStop), true, false),
+            (1, label(&start_stop_menu_text(active, self.session.selected_source()), Action::StartStop), true, false),
             (7, label("Record audio only…", Action::AudioOnly), !active, false),
             (2, label(if state.phase == Phase::Paused { "Resume" } else { "Pause" }, Action::PauseResume), active, false),
             (3, label("Screenshot", Action::Screenshot), state.phase == Phase::Recording && !state.audio_only, false),
@@ -833,6 +860,10 @@ impl App {
                 let _ = AppendMenuW(menu, flags, *id, PCWSTR(text.as_ptr()));
             }
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+            if let Some(result) = self.processing_overlay.last_result() {
+                let text = wide(&format!("Last recording: {result}"));
+                let _ = AppendMenuW(menu, MF_STRING | MF_DISABLED, 0, PCWSTR(text.as_ptr()));
+            }
             if self.pending_agent_screenshot() {
                 let _ = AppendMenuW(menu, MF_STRING, 10, w!("Discard pending AI screenshot"));
             }

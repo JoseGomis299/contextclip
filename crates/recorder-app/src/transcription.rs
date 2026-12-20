@@ -246,7 +246,7 @@ impl TranscriptionCoordinator {
         }
     }
 
-    fn stage_reporter(&self, id: RecordingId) -> impl Fn(ProcessingStage) + Clone + Send + 'static {
+    pub(crate) fn stage_reporter(&self, id: RecordingId) -> impl Fn(ProcessingStage) + Clone + Send + 'static {
         let sender = self.processing.clone();
         let status = Arc::clone(&self.status);
         let notices = Arc::clone(&self.notices);

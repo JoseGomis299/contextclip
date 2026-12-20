@@ -5,6 +5,7 @@ use recorder_interaction::{RgbaLayer, Size};
 use recorder_interaction::annotation::{Annotation, CaptureKind};
 use recorder_library::RecordingId;
 
+use crate::config::Config;
 use crate::control::{CaptureCommand, CaptureResult, Decision, shown};
 use crate::remote_setup::{same_target, time_left};
 use crate::session::{Frame, Phase};
@@ -53,19 +54,17 @@ impl App {
         }
         let selected = self.session.selected_source().filter(|source| !source.is_audio_only())
             .ok_or_else(|| Decision::Failed("choose a display or window in the app's Source menu".into()))?;
-        let action = match kind {
-            CaptureKind::Screenshot => "take one screenshot",
-            CaptureKind::Video => "record a video without audio",
-        };
-        let prompt = format!(
-            "{} asks to {action} of {}.\n\nPurpose: {}\n\nAllow this assistant to add drawings and text and save this capture? Sharing the saved capture requires a separate approval.",
-            shown(client, false), shown(&selected.label(), false), shown(description, false),
-        );
-        match control::ask("ContextClip: allow annotated capture?", &prompt, Some(["&Allow", "&Deny"]), remaining) {
-            Answer::Yes => {},
-            Answer::No => return Err(Decision::Declined),
-            Answer::TimedOut => return Err(Decision::TimedOut),
-        }
+        authorize_start(&self.config, || {
+            let action = match kind {
+                CaptureKind::Screenshot => "take one screenshot",
+                CaptureKind::Video => "record a video without audio",
+            };
+            let prompt = format!(
+                "{} asks to {action} of {}.\n\nPurpose: {}\n\nAllow this assistant to add drawings and text and save this capture? Sharing the saved capture requires a separate approval.",
+                shown(client, false), shown(&selected.label(), false), shown(description, false),
+            );
+            control::ask("ContextClip: allow annotated capture?", &prompt, Some(["&Allow", "&Deny"]), remaining)
+        })?;
         let source = desktop_sources().into_iter().find(|source| same_target(selected, source))
             .ok_or_else(|| Decision::Failed("the selected display or window is no longer available".into()))?;
         let token = RecordingId::generate().map_err(|error| failed("cannot create an annotated capture session", error))?;
@@ -152,6 +151,17 @@ impl App {
     }
 }
 
+fn authorize_start(config: &Config, confirm: impl FnOnce() -> Answer) -> Result<(), Decision> {
+    if config.unattended_annotated_capture() {
+        return Ok(());
+    }
+    match confirm() {
+        Answer::Yes => Ok(()),
+        Answer::No => Err(Decision::Declined),
+        Answer::TimedOut => Err(Decision::TimedOut),
+    }
+}
+
 fn no_session() -> Decision {
     Decision::Failed("no active annotated capture matches that session".into())
 }
@@ -159,4 +169,24 @@ fn no_session() -> Decision {
 fn failed(message: &str, error: impl std::fmt::Display) -> Decision {
     log(&format!("{message}: {error}"));
     Decision::Failed(message.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unattended_capture_does_not_open_confirmation() {
+        let config = Config::parse("[mcp]\nunattended_annotated_capture = true\n").unwrap();
+        assert_eq!(authorize_start(&config, || panic!("must not open confirmation")), Ok(()));
+    }
+
+    #[test]
+    fn absent_or_disabled_switch_still_requires_confirmation() {
+        for config in [Config::default(), Config::parse("[mcp]\nunattended_annotated_capture = false\n").unwrap()] {
+            assert_eq!(authorize_start(&config, || Answer::Yes), Ok(()));
+            assert_eq!(authorize_start(&config, || Answer::No), Err(Decision::Declined));
+            assert_eq!(authorize_start(&config, || Answer::TimedOut), Err(Decision::TimedOut));
+        }
+    }
 }

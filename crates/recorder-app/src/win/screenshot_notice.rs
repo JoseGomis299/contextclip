@@ -144,9 +144,9 @@ fn pixel_offset(width: u32, x: u32, y: u32) -> usize {
 
 fn attachment_label(number: u32) -> String {
     if number <= MAX_ATTACHED_SCREENSHOTS {
-        format!("{number}/{MAX_ATTACHED_SCREENSHOTS} for /rec")
+        format!("Eligible for /rec: {number} of {MAX_ATTACHED_SCREENSHOTS}")
     } else {
-        "Not attached by /rec".into()
+        "/rec limit reached".into()
     }
 }
 
@@ -159,7 +159,8 @@ fn draw_header(dib: &mut Dib, close_x: i32, number: u32) -> Result<()> {
     unsafe {
         let _ = SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT));
         let _ = SetBkMode(dc, TRANSPARENT);
-        for (row, (line, color)) in [("Screenshot saved", theme::TEXT), (label.as_str(), theme::MUTED)].into_iter().enumerate() {
+        let lines = [("Screenshot saved locally", theme::TEXT), (label.as_str(), theme::MUTED)];
+        for (row, (line, color)) in lines.into_iter().enumerate() {
             let top = row as i32 * line_height;
             let mut rect = RECT { left: PADDING as i32, top, right: close_x - 4, bottom: top + line_height };
             let mut text: Vec<u16> = line.encode_utf16().collect();
@@ -183,9 +184,9 @@ mod tests {
 
     #[test]
     fn screenshot_notice_reports_the_rec_attachment_limit_without_blocking_saves() {
-        assert_eq!(attachment_label(1), "1/6 for /rec");
-        assert_eq!(attachment_label(6), "6/6 for /rec");
-        assert_eq!(attachment_label(7), "Not attached by /rec");
+        assert_eq!(attachment_label(1), "Eligible for /rec: 1 of 6");
+        assert_eq!(attachment_label(6), "Eligible for /rec: 6 of 6");
+        assert_eq!(attachment_label(7), "/rec limit reached");
         let pi_staging = include_str!("../../../../extensions/pi-contextclip/staging.ts");
         assert!(pi_staging.lines().any(|line| line == format!("const MAX_ATTACHED_SCREENSHOTS = {MAX_ATTACHED_SCREENSHOTS};")));
 

@@ -74,6 +74,7 @@ fn invalid_annotated_commands_do_not_reach_the_app() {
     let fake = Fake::new(Decision::Approved);
     for input in [
         r#"{"id":7,"type":"request_annotated_capture","kind":"video","client":"pi","description":"review","approved":true}"#.to_owned(),
+        r#"{"id":7,"type":"request_annotated_capture","kind":"video","client":"pi","description":"review","unattended_annotated_capture":true}"#.to_owned(),
         r#"{"id":7,"type":"finish_annotated_capture","session_id":"not-an-id"}"#.to_owned(),
         format!(r#"{{"id":7,"type":"add_capture_annotation","session_id":"{ID}","annotation":{{"kind":"arrow","from":[0,0],"to":[1001,500]}}}}"#),
         format!(r#"{{"id":7,"type":"finish_annotated_capture","session_id":"{ID}","session_id":"{ID}"}}"#),
