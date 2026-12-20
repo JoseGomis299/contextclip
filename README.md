@@ -55,6 +55,40 @@ The wizard lets you choose:
 
 See [docs/install.md](docs/install.md) for automation flags and per-client details.
 
+### Agent-driven install
+
+An agent can install ContextClip without the wizard. Download `contextclip-installer.exe` and its `.sha256` sidecar from the latest release, verify the hash, then run the installer with explicit flags:
+
+```powershell
+# Preview the plan without changing anything.
+.\contextclip-installer.exe --install --clients auto --plugins pi --model turbo --dry-run
+
+# Install with MCP registration, the Pi / Gentle Shell extension and Whisper Turbo.
+.\contextclip-installer.exe --install --clients auto --plugins pi --model turbo
+```
+
+- `--clients auto` registers the MCP server for the clients detected on the PC. Use an explicit list such as `--clients pi,codex` or `--clients none` instead.
+- `--plugins pi` adds the Pi / Gentle Shell extension. Automation installs no plugin unless asked: pass it only when the user requests the extension, otherwise use `--plugins none` or omit it.
+- `--model turbo` installs Whisper Turbo (`ggml-large-v3-turbo-q5_0.bin`, ~574 MB) with its runtime under `%LOCALAPPDATA%\contextclip\whisper`. `--backend auto` selects CUDA when detected and CPU otherwise; `--model skip` keeps an existing model.
+- `--root PATH` installs under `PATH` instead. `--release-dir PATH` installs from a local `contextclip-windows-x64.zip` and its `.sha256`.
+
+Automation never changes the unattended annotated capture setting; it stays off unless the user enables it in the interactive wizard.
+
+Verify the result and report it:
+
+```powershell
+.\contextclip-installer.exe --check
+Get-Item "$env:LOCALAPPDATA\contextclip\bin\contextclip.exe", "$env:LOCALAPPDATA\contextclip\bin\contextclip-mcp.exe", "$env:LOCALAPPDATA\contextclip\whisper\ggml-large-v3-turbo-q5_0.bin"
+```
+
+Restart affected AI clients afterwards. If the user only needs the one-file PowerShell installer, it accepts the same choices: `-Whisper -WhisperModel turbo` installs Whisper Turbo, and the Pi / Gentle Shell extension is installed unless `-OmitExtensions` is passed.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -Command "& ([scriptblock]::Create((irm https://github.com/JoseGomis299/contextclip/releases/latest/download/install.ps1))) -Whisper -WhisperModel turbo"
+```
+
+See [docs/install.md](docs/install.md) for every flag and per-client registration detail.
+
 ### From source
 
 Requires the Rust MSVC toolchain, Visual Studio C++ Build Tools and Windows 11 SDK.
