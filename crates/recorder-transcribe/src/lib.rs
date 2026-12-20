@@ -174,8 +174,9 @@ impl WhisperConfig {
         (cli, model)
     }
 
-    /// Reads [`CLI_ENV`] and [`MODEL_ENV`], falling back for any unset variable
-    /// to `%LOCALAPPDATA%\contextclip\whisper\`. [`VAD_MODEL_ENV`], when
+    /// Reads [`CLI_ENV`] and [`MODEL_ENV`]. For unset paths, first looks in
+    /// the `whisper` directory beside the installed recorder's `bin` directory,
+    /// then in `%LOCALAPPDATA%\contextclip\whisper\`. [`VAD_MODEL_ENV`], when
     /// set, replaces the VAD model found next to the Whisper model.
     pub fn from_env() -> Result<Self, Unavailable> {
         let mut config = Self::from_env_paths()?;
@@ -189,9 +190,16 @@ impl WhisperConfig {
         let env_cli = std::env::var_os(CLI_ENV).map(PathBuf::from).filter(|p| !p.as_os_str().is_empty());
         let env_model = std::env::var_os(MODEL_ENV).map(PathBuf::from).filter(|p| !p.as_os_str().is_empty());
         let (auto_cli, auto_model) = if env_cli.is_none() || env_model.is_none() {
-            std::env::var_os("LOCALAPPDATA")
-                .map(|root| PathBuf::from(root).join("contextclip").join("whisper"))
+            installed_whisper_dir()
                 .map(|dir| Self::discover_in(&dir))
+                .filter(|(cli, model)| {
+                    (env_cli.is_some() || cli.is_some()) && (env_model.is_some() || model.is_some())
+                })
+                .or_else(|| {
+                    std::env::var_os("LOCALAPPDATA")
+                        .map(|root| PathBuf::from(root).join("contextclip").join("whisper"))
+                        .map(|dir| Self::discover_in(&dir))
+                })
                 .unwrap_or((None, None))
         } else {
             (None, None)
@@ -209,6 +217,18 @@ impl WhisperConfig {
         }
         Ok(())
     }
+}
+
+fn installed_whisper_dir() -> Option<PathBuf> {
+    // The native installer's --root places bin/contextclip.exe and whisper/ under one root.
+    let exe = std::env::current_exe().ok()?;
+    let bin = exe.parent()?;
+    if !exe.file_name()?.eq_ignore_ascii_case("contextclip.exe")
+        || !bin.file_name()?.eq_ignore_ascii_case("bin")
+    {
+        return None;
+    }
+    Some(bin.parent()?.join("whisper"))
 }
 
 fn ggml_bins(dir: &Path) -> Vec<PathBuf> {

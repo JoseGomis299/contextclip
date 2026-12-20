@@ -21,6 +21,8 @@ For automation, run `contextclip-installer.exe --help`. Examples:
 
 `--release-dir` expects `contextclip-windows-x64.zip` and its `.sha256` alongside it. Whisper downloads are separate. No capture permission changes are made by these commands. Automation defaults to detected clients, no plugin and no Whisper download.
 
+With `--root PATH`, the installer puts Whisper in `PATH\whisper` beside `PATH\bin\contextclip.exe`. The recorder looks there first, then in `%LOCALAPPDATA%\contextclip\whisper` if required files are missing. Nonempty `CONTEXTCLIP_WHISPER_CLI`, `CONTEXTCLIP_WHISPER_MODEL`, and `CONTEXTCLIP_WHISPER_VAD_MODEL` values still override discovery.
+
 ### Run the wizard with `contextclip`
 
 After an install or update, open a new terminal and run `contextclip` with no arguments to open the same wizard from any working directory. The installer manages its own copy under `%LOCALAPPDATA%\contextclip\command\contextclip.exe` and adds only that directory to the current user's `PATH`, preserving existing entries. This command directory is separate from the recorder executable in `bin`, so the names do not compete. The command opens the installer wizard; it does not start or control a recording. Uninstalling the application keeps the command available for reinstalling or updating; remove the `command` directory and its `PATH` entry manually if you no longer want it.

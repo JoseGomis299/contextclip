@@ -419,6 +419,86 @@ fn times_normalizing_ten_minutes_of_48k_stereo() {
 }
 
 #[test]
+fn detects_whisper_from_the_native_install_layout() {
+    use recorder_transcribe::{CLI_ENV, MODEL_ENV, VAD_MODEL_ENV};
+    use std::{env, fs, process::Command};
+
+    const EXPECTED_DIR: &str = "CONTEXTCLIP_TEST_EXPECTED_WHISPER_DIR";
+    const TURBO: &str = "ggml-large-v3-turbo-q5_0.bin";
+    const TINY: &str = "ggml-tiny-q5_1.bin";
+    const CLI: &str = "whisper-cli.exe";
+    const VAD: &str = "ggml-silero-v6.2.0.bin";
+    if let Some(dir) = env::var_os(EXPECTED_DIR).map(PathBuf::from) {
+        let cli = env::var_os(CLI_ENV).filter(|path| !path.is_empty())
+            .map_or_else(|| dir.join(CLI), PathBuf::from);
+        let model = if env::var_os(MODEL_ENV).is_some() {
+            dir.join(TINY)
+        } else {
+            dir.join(TURBO)
+        };
+        let expected = WhisperConfig::from_parts(Some(cli), Some(model)).map(|mut config| {
+            assert_eq!(config.vad_model_file(), Some(dir.join(VAD).as_path()));
+            if env::var_os(VAD_MODEL_ENV).is_some() {
+                config.vad_model = Some(dir.join("override-vad.bin"));
+                assert_eq!(config.vad_model_file(), config.vad_model.as_deref());
+            }
+            config
+        });
+        assert_eq!(WhisperConfig::from_env(), expected);
+        return;
+    }
+
+    // Run from the packaged executable location and isolate env overrides per child.
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path().join("custom install");
+    let local_appdata = scratch.path().join("local-appdata");
+    let default = local_appdata.join("contextclip").join("whisper");
+    let custom = root.join("whisper");
+    let exe = root.join("bin").join("contextclip.exe");
+    let test_exe = env::current_exe().unwrap();
+    fs::create_dir_all(exe.parent().unwrap()).unwrap();
+    fs::copy(&test_exe, &exe).unwrap();
+    let populate = |dir: &Path| {
+        fs::create_dir_all(dir).unwrap();
+        for name in [CLI, TURBO, VAD, "whisper-server.exe", "ggml.dll"] {
+            fs::write(dir.join(name), b"fixture").unwrap();
+        }
+    };
+    let child = |executable: &Path, expected: &Path| {
+        let mut command = Command::new(executable);
+        command.args(["--exact", "detects_whisper_from_the_native_install_layout"])
+            .env(EXPECTED_DIR, expected)
+            .env("LOCALAPPDATA", &local_appdata)
+            .env_remove(CLI_ENV).env_remove(MODEL_ENV).env_remove(VAD_MODEL_ENV);
+        command
+    };
+    let check = |command: &mut Command| {
+        let output = command.output().unwrap();
+        assert_eq!(output.status.code(), Some(0), "{}", String::from_utf8_lossy(&output.stdout));
+        assert!(output.stdout.windows(b"1 passed".len()).any(|part| part == b"1 passed"));
+        assert!(output.stderr.is_empty(), "{}", String::from_utf8_lossy(&output.stderr));
+    };
+
+    populate(&custom);
+    check(&mut child(&exe, &custom));
+    populate(&default);
+    check(&mut child(&test_exe, &default));
+    check(&mut child(&exe, &custom));
+
+    let overrides = scratch.path().join("overrides");
+    fs::create_dir(&overrides).unwrap();
+    let cli = overrides.join(CLI);
+    let model = custom.join(TINY);
+    let vad = custom.join("override-vad.bin");
+    for path in [&cli, &model, &vad] {
+        fs::write(path, b"override").unwrap();
+    }
+    check(child(&exe, &custom).env(CLI_ENV, "").env(MODEL_ENV, model).env(VAD_MODEL_ENV, vad));
+    check(child(&exe, &custom).env(CLI_ENV, cli).env(MODEL_ENV, custom.join(TINY)));
+    check(child(&exe, &custom).env(CLI_ENV, overrides.join("missing.exe")));
+}
+
+#[test]
 fn discovers_whisper_cli_and_ggml_model_inside_a_directory() {
     let dir = tempfile::tempdir().unwrap();
     let cli = dir.path().join("whisper-cli.exe");
