@@ -1077,20 +1077,21 @@ impl Renderer {
                 BG_START
             };
             self.fill_round(layout.start_rect, 8.0, start_bg);
-            self.set_color(if can_start { rgb(0xFF, 0x5C, 0x5C) } else { TEXT_DISABLED });
-            self.ctx.FillEllipse(
-                &D2D1_ELLIPSE {
-                    point: pt(
-                        layout.start_rect.left + 20.0,
-                        layout.start_rect.top + layout.start_rect.height() * 0.5,
-                    ),
-                    radiusX: 4.5,
-                    radiusY: 4.5,
-                },
-                &self.brush,
+            let ink = if can_start { rgb(0xFF, 0x5C, 0x5C) } else { TEXT_DISABLED };
+            let center = pt(
+                layout.start_rect.left + 18.0,
+                layout.start_rect.top + layout.start_rect.height() * 0.5,
             );
+            // Cut both rings out with the current button fill, including hover and press.
+            for (radius, color) in [(9.0, ink), (7.5, start_bg), (6.0, ink), (5.0, start_bg), (3.5, ink)] {
+                self.set_color(color);
+                self.ctx.FillEllipse(
+                    &D2D1_ELLIPSE { point: center, radiusX: radius, radiusY: radius },
+                    &self.brush,
+                );
+            }
             let start_label = RectF::new(
-                layout.start_rect.left + 24.0,
+                layout.start_rect.left + 30.0,
                 layout.start_rect.top,
                 layout.start_rect.right - 8.0,
                 layout.start_rect.bottom,
