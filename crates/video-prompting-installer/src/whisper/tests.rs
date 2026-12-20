@@ -35,6 +35,8 @@ impl Fixture {
 
     fn populate(&self) {
         fs::create_dir(&self.dest).unwrap();
+        let prior = serde_json::json!({"dllHashes": {"cudart64_12.dll": format!("{:x}", Sha256::digest(b"old CUDA DLL"))}});
+        fs::write(self.dest.join(INSTALL_RECORD), prior.to_string()).unwrap();
         for (name, contents) in [
             (OLD_MODEL, "old model"),
             (LEGACY_VAD, "old VAD"),
@@ -126,10 +128,10 @@ fn verified_staged_runtime_switches_only_managed_files() {
     for (name, bytes) in [(CLI, b"cli".as_slice()), (SERVER, b"server"), (NEW_MODEL, b"model"), (VAD, b"vad")] {
         assert_eq!(after[name], bytes);
     }
-    for name in [OLD_MODEL] {
+    for name in [OLD_MODEL, "cudart64_12.dll"] {
         assert!(!after.contains_key(name), "stale file {name}");
     }
-    for name in [LEGACY_VAD, "ggml-custom.bin", "custom.dll", "cudart64_12.dll"] {
+    for name in [LEGACY_VAD, "ggml-custom.bin", "custom.dll"] {
         assert_eq!(after[name], before[name]);
     }
     fixture.assert_no_staging();
@@ -220,12 +222,13 @@ fn a_locked_file_never_disappears_and_retry_finishes_atomically() {
     fixture.populate();
     let server = fixture.dest.join(SERVER);
     fs::write(&server, b"old server").unwrap();
+    let before = snapshot(&fixture.dest);
     let lock = fs::OpenOptions::new().read(true).share_mode(0).open(&server).unwrap();
     let error = fixture.install(download, |_| Ok(())).unwrap_err();
     drop(lock);
     assert!(error.contains(SERVER), "{error}");
     assert_eq!(fs::read(&server).unwrap(), b"old server");
-    assert!(fixture.dest.join(CLI).exists());
+    assert_eq!(snapshot(&fixture.dest), before);
     fixture.install(download, |_| Ok(())).unwrap();
     assert_eq!(snapshot(&fixture.dest)[SERVER], b"server");
     fixture.assert_no_staging();

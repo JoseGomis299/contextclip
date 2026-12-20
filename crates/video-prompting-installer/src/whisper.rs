@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use serde_json::json;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
@@ -92,13 +92,20 @@ fn install_with(
 
     smoke(&binaries)?;
     if existing.is_some() {
+        let previous: Value = fs::read(dest.join(INSTALL_RECORD)).ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or(Value::Null);
+        let replacing_runtime = changes.contains_key(INSTALL_RECORD);
         for entry in fs::read_dir(&dest).map_err(|error| path_error(&dest, error))? {
             let entry = entry.map_err(|error| path_error(&dest, error))?;
             let Ok(name) = entry.file_name().into_string() else { continue };
             let lower = name.to_ascii_lowercase();
-            // Runtime families listed here are managed by the legacy installer too.
+            // Retire a known runtime DLL only when a prior record names it and
+            // its content still matches that record; never delete unknown files.
+            let previous_hash = previous["dllHashes"][&name].as_str();
+            let owned_runtime = replacing_runtime && is_legacy_runtime_dll(&lower)
+                && previous_hash.is_some_and(|hash| archive::verify(&entry.path(), hash).is_ok());
             let stale_model = lower != selection.model.name && pins::is_managed_model(&lower);
-            if stale_model
+            if (owned_runtime || stale_model)
                 && !changes.keys().any(|key: &String| key.eq_ignore_ascii_case(&name))
             {
                 let path = entry.path();
@@ -189,18 +196,23 @@ fn write_record(
     files: &BTreeMap<String, PathBuf>,
     path: &Path,
 ) -> Result<(), String> {
-    for (_name, file) in files {
+    let mut exe_hashes = BTreeMap::new();
+    let mut dll_hashes = BTreeMap::new();
+    for (name, file) in files {
         let mut hash = Sha256::new();
         let mut stream = File::open(file).map_err(|error| path_error(file, error))?;
-        let size = io::copy(&mut stream, &mut hash).map_err(|error| path_error(file, error))?;
+        io::copy(&mut stream, &mut hash).map_err(|error| path_error(file, error))?;
         let digest = format!("{:x}", hash.finalize());
-        let _ = (digest, size);
+        if is_dll_name(name) { dll_hashes.insert(name, digest); }
+        else { exe_hashes.insert(name, digest); }
     }
     let record = json!({
         "version": pins::VERSION,
         "backend": selection.backend,
         "archiveName": selection.binary.name,
         "archiveSha256": selection.binary.sha256,
+        "exeHashes": exe_hashes,
+        "dllHashes": dll_hashes,
     });
     fs::write(path, record.to_string()).map_err(|error| path_error(path, error))
 }
@@ -258,24 +270,56 @@ fn promote(
 ) -> Result<(), String> {
     if changes.is_empty() { return Ok(()); }
     if !already_exists { fs::create_dir(dest).map_err(|error| path_error(dest, error))?; }
-    // Atomically replace live files without moving the originals away first.
-    // A failed rename never leaves an application entry point missing; rerun heals.
+    let backup = stage.path().join("backup");
+    fs::create_dir(&backup).map_err(|error| path_error(&backup, error))?;
     let mut retire = Vec::new();
     let mut pending: Vec<_> = changes.into_iter().collect();
     pending.sort_by_key(|(name, source)| (source.is_none(), name == INSTALL_RECORD));
-    for (name, source) in pending {
+    // Copy prior content without moving it out. Live paths remain present; an
+    // ordinary failed rename can restore the prior installation from these.
+    for (index, (name, source)) in pending.iter().enumerate() {
+        if source.is_none() { continue; }
         let target = dest.join(name);
-        let Some(source) = source else { retire.push(target); continue };
         if let Some(info) = metadata(&target)? {
             if !info.is_file() || is_link(&info) {
                 return Err(format!("Whisper target is not a regular file: {}", target.display()));
             }
+            fs::copy(&target, backup.join(index.to_string())).map_err(|error| path_error(&target, error))?;
         }
-        fs::rename(&source, &target).map_err(|error| format!(
-            "Whisper update interrupted; run again to finish: {}", path_error(&target, error)))?;
     }
-    for target in retire {
-        fs::remove_file(&target).map_err(|error| path_error(&target, error))?;
+    let mut applied: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
+    let mut failure = None;
+    for (index, (name, source)) in pending.into_iter().enumerate() {
+        let target = dest.join(name);
+        let Some(source) = source else { retire.push(target); continue };
+        let saved = backup.join(index.to_string());
+        let old = saved.exists().then_some(saved);
+        if let Err(error) = fs::rename(&source, &target) {
+            failure = Some(path_error(&target, error));
+            break;
+        }
+        applied.push((target, old));
+    }
+    if failure.is_none() {
+        for target in retire {
+            if let Err(error) = fs::remove_file(&target) { failure = Some(path_error(&target, error)); break; }
+        }
+    }
+    if let Some(error) = failure {
+        let mut restore_errors = Vec::new();
+        for (index, (target, old)) in applied.into_iter().rev().enumerate() {
+            let result = match old {
+                Some(saved) => {
+                    let next = dest.join(format!(".vp-restore-{index}"));
+                    fs::copy(saved, &next).and_then(|_| fs::rename(&next, &target))
+                }
+                None => fs::remove_file(&target),
+            };
+            if let Err(cause) = result { restore_errors.push(path_error(&target, cause)); }
+        }
+        if restore_errors.is_empty() { return Err(error); }
+        let kept = stage.keep();
+        return Err(format!("{error}; rollback incomplete: {}; recovery files: {}", restore_errors.join("; "), kept.display()));
     }
     drop(stage);
     Ok(())
