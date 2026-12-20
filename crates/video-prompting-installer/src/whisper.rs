@@ -2,7 +2,7 @@
 
 use std::{
     collections::BTreeMap,
-    fs::{self, File, Metadata},
+    fs::{self, File, Metadata, OpenOptions},
     io,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use serde_json::{Value, json};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
@@ -20,6 +20,7 @@ mod pins;
 
 const EXES: [&str; 2] = ["whisper-cli.exe", "whisper-server.exe"];
 const INSTALL_RECORD: &str = ".whisper-install.json";
+const LOCK: &str = ".whisper-install.lock";
 
 struct Artifact<'a> {
     name: &'static str,
@@ -52,6 +53,7 @@ fn install_with(
     mut smoke: impl FnMut(&Path) -> Result<(), String>,
 ) -> Result<(), String> {
     let dest = std::path::absolute(dest).map_err(|error| error.to_string())?;
+    let _lock = destination_lock(&dest)?;
     let parent = dest.parent().ok_or("Whisper destination must not be a root directory")?;
     let existing = metadata(&dest)?;
     if existing.as_ref().is_some_and(|info| !info.is_dir() || is_link(info)) {
@@ -65,10 +67,8 @@ fn install_with(
         .tempdir_in(parent)
         .map_err(|error| path_error(parent, error))?;
     let mut changes = BTreeMap::new();
-    let reuse = stage.path().join("reuse");
-    let binaries = if stage_installed_runtime(&dest, &reuse, selection).is_some() {
-        reuse
-    } else {
+    let binaries = {
+        // Always stage from the pinned archive. A local record is not a trust anchor.
         let zip = fetch(&selection.binary, stage.path(), &mut download)?;
         let extract = stage.path().join("extract");
         archive::extract(&zip, &extract)
@@ -92,15 +92,13 @@ fn install_with(
 
     smoke(&binaries)?;
     if existing.is_some() {
-        let replacing_runtime = changes.contains_key(INSTALL_RECORD);
         for entry in fs::read_dir(&dest).map_err(|error| path_error(&dest, error))? {
             let entry = entry.map_err(|error| path_error(&dest, error))?;
             let Ok(name) = entry.file_name().into_string() else { continue };
             let lower = name.to_ascii_lowercase();
             // Runtime families listed here are managed by the legacy installer too.
-            let stale_runtime = replacing_runtime && is_legacy_runtime_dll(&lower);
             let stale_model = lower != selection.model.name && pins::is_managed_model(&lower);
-            if (stale_runtime || stale_model)
+            if stale_model
                 && !changes.keys().any(|key: &String| key.eq_ignore_ascii_case(&name))
             {
                 let path = entry.path();
@@ -191,67 +189,30 @@ fn write_record(
     files: &BTreeMap<String, PathBuf>,
     path: &Path,
 ) -> Result<(), String> {
-    let mut exe_hashes = BTreeMap::new();
-    let mut dll_hashes = BTreeMap::new();
-    let mut dll_sizes = BTreeMap::new();
-    for (name, file) in files {
+    for (_name, file) in files {
         let mut hash = Sha256::new();
         let mut stream = File::open(file).map_err(|error| path_error(file, error))?;
         let size = io::copy(&mut stream, &mut hash).map_err(|error| path_error(file, error))?;
         let digest = format!("{:x}", hash.finalize());
-        if is_dll_name(name) {
-            dll_hashes.insert(name, digest);
-            dll_sizes.insert(name, size);
-        } else {
-            exe_hashes.insert(name, digest);
-        }
+        let _ = (digest, size);
     }
     let record = json!({
         "version": pins::VERSION,
         "backend": selection.backend,
         "archiveName": selection.binary.name,
         "archiveSha256": selection.binary.sha256,
-        "exeHashes": exe_hashes,
-        "dllHashes": dll_hashes,
-        "dllSizes": dll_sizes,
     });
     fs::write(path, record.to_string()).map_err(|error| path_error(path, error))
 }
 
-fn stage_installed_runtime(dest: &Path, reuse: &Path, selection: &Selection<'_>) -> Option<()> {
-    let record = dest.join(INSTALL_RECORD);
-    if !regular_file(&record).ok()? || fs::metadata(&record).ok()?.len() > 1024 * 1024 {
-        return None;
-    }
-    let record: Value = serde_json::from_slice(&fs::read(record).ok()?).ok()?;
-    if record["version"].as_str()? != pins::VERSION
-        || record["backend"].as_str()? != selection.backend
-        || record["archiveSha256"].as_str()? != selection.binary.sha256
-    {
-        return None;
-    }
-    // Do not execute legacy installations based on DLL sizes alone. Smoke-test
-    // only the recorded, hash-checked files in a private directory.
-    let dll_hashes = record["dllHashes"].as_object()?;
-    fs::create_dir(reuse).ok()?;
-    for (name, hash) in EXES.into_iter().map(|exe| (exe, &record["exeHashes"][exe]))
-        .chain(dll_hashes.iter().map(|(name, hash)| (name.as_str(), hash)))
-    {
-        if !EXES.contains(&name) && !is_dll_name(name) {
-            return None;
-        }
-        let source = dest.join(name);
-        if !regular_file(&source).ok()? {
-            return None;
-        }
-        let staged = reuse.join(name);
-        if staged.try_exists().ok()? {
-            return None;
-        }
-        fs::copy(source, &staged).ok()?;
-        archive::verify(&staged, hash.as_str()?).ok()?;
-    }
-    Some(())
+fn destination_lock(dest: &Path) -> Result<File, String> {
+    let parent = dest.parent().ok_or("Missing destination parent")?;
+    fs::create_dir_all(parent).map_err(|error| path_error(parent, error))?;
+    let path = parent.join(LOCK);
+    let file = OpenOptions::new().read(true).write(true).create(true).open(&path)
+        .map_err(|error| path_error(&path, error))?;
+    file.try_lock().map_err(|_| format!("Another Whisper installation holds the destination lock: {}", path.display()))?;
+    Ok(file)
 }
 
 fn smoke_test(dir: &Path) -> Result<(), String> {
@@ -295,65 +256,28 @@ fn promote(
     stage: TempDir,
     changes: BTreeMap<String, Option<PathBuf>>,
 ) -> Result<(), String> {
-    if changes.is_empty() {
-        return Ok(());
-    }
-    let backup_dir = stage.path().join("backup");
-    fs::create_dir(&backup_dir).map_err(|error| path_error(&backup_dir, error))?;
-    let mut pending = Vec::new();
-    for (index, (name, source)) in changes.into_iter().enumerate() {
+    if changes.is_empty() { return Ok(()); }
+    if !already_exists { fs::create_dir(dest).map_err(|error| path_error(dest, error))?; }
+    // Atomically replace live files without moving the originals away first.
+    // A failed rename never leaves an application entry point missing; rerun heals.
+    let mut retire = Vec::new();
+    let mut pending: Vec<_> = changes.into_iter().collect();
+    pending.sort_by_key(|(name, source)| (source.is_none(), name == INSTALL_RECORD));
+    for (name, source) in pending {
         let target = dest.join(name);
-        let backup = match metadata(&target)? {
-            Some(info) if info.is_file() && !is_link(&info) => Some(backup_dir.join(index.to_string())),
-            Some(_) => return Err(format!("Whisper target is not a regular file: {}", target.display())),
-            None => None,
-        };
-        pending.push((source, target, backup));
+        let Some(source) = source else { retire.push(target); continue };
+        if let Some(info) = metadata(&target)? {
+            if !info.is_file() || is_link(&info) {
+                return Err(format!("Whisper target is not a regular file: {}", target.display()));
+            }
+        }
+        fs::rename(&source, &target).map_err(|error| format!(
+            "Whisper update interrupted; run again to finish: {}", path_error(&target, error)))?;
     }
-    // Publish the record last; replace the selected model before retiring the old one.
-    pending.sort_by_key(|(source, target, _)| {
-        if target.file_name().is_some_and(|name| name == INSTALL_RECORD) {
-            2
-        } else {
-            u8::from(source.is_none())
-        }
-    });
-    if !already_exists {
-        fs::create_dir(dest).map_err(|error| path_error(dest, error))?;
+    for target in retire {
+        fs::remove_file(&target).map_err(|error| path_error(&target, error))?;
     }
-    let mut undo = Vec::new();
-    let result = (|| -> Result<(), String> {
-        for (source, target, backup) in pending {
-            if let Some(backup) = backup {
-                fs::rename(&target, &backup).map_err(|error| path_error(&target, error))?;
-                undo.push((backup, target.clone()));
-            }
-            if let Some(source) = source {
-                fs::rename(&source, &target).map_err(|error| path_error(&target, error))?;
-                undo.push((target, source));
-            }
-        }
-        Ok(())
-    })();
-    if let Err(error) = result {
-        let mut rollback_errors = Vec::new();
-        for (from, to) in undo.into_iter().rev() {
-            if let Err(cause) = fs::rename(&from, &to) {
-                rollback_errors.push(format!("{} -> {}: {cause}", from.display(), to.display()));
-            }
-        }
-        if !already_exists {
-            if let Err(cause) = fs::remove_dir(dest) {
-                rollback_errors.push(path_error(dest, cause));
-            }
-        }
-        return if rollback_errors.is_empty() {
-            Err(error)
-        } else {
-            Err(format!("{error}; rollback incomplete ({}). Recovery files: {}",
-                rollback_errors.join("; "), stage.keep().display()))
-        };
-    }
+    drop(stage);
     Ok(())
 }
 

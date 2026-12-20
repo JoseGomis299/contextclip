@@ -1,5 +1,6 @@
 use super::*;
 use sha2::{Digest, Sha256};
+use serde_json::{Value, json};
 use std::{fs, io::Write, path::PathBuf};
 
 const OLD_MODEL: &str = "ggml-tiny-q5_1.bin";
@@ -75,6 +76,7 @@ impl Fixture {
         let entries: Vec<_> = fs::read_dir(self.root.path())
             .unwrap()
             .map(|entry| entry.unwrap().path())
+            .filter(|path| path.file_name().is_none_or(|name| name != LOCK))
             .collect();
         assert_eq!(entries, if self.dest.exists() { vec![self.dest.clone()] } else { vec![] });
     }
@@ -124,10 +126,10 @@ fn verified_staged_runtime_switches_only_managed_files() {
     for (name, bytes) in [(CLI, b"cli".as_slice()), (SERVER, b"server"), (NEW_MODEL, b"model"), (VAD, b"vad")] {
         assert_eq!(after[name], bytes);
     }
-    for name in [OLD_MODEL, "cudart64_12.dll"] {
+    for name in [OLD_MODEL] {
         assert!(!after.contains_key(name), "stale file {name}");
     }
-    for name in [LEGACY_VAD, "ggml-custom.bin", "custom.dll"] {
+    for name in [LEGACY_VAD, "ggml-custom.bin", "custom.dll", "cudart64_12.dll"] {
         assert_eq!(after[name], before[name]);
     }
     fixture.assert_no_staging();
@@ -168,22 +170,28 @@ fn a_missing_server_is_rejected_before_destination_changes() {
 }
 
 #[test]
-fn verified_reinstall_avoids_download_and_tampered_runtime_is_refreshed() {
+fn reinstall_always_uses_the_pinned_archive_not_local_runtime() {
     let fixture = Fixture::new("nested/bin/", true);
     fixture.install(download, |_| Ok(())).unwrap();
     let installed = snapshot(&fixture.dest);
-    fixture.install(|url, _, _| panic!("unexpected download {url}"), |dir| {
-        assert_eq!(fs::read(dir.join(CLI)).unwrap(), b"cli");
-        Ok(())
-    }).unwrap();
-    assert_eq!(snapshot(&fixture.dest), installed);
-    fs::write(fixture.dest.join("ggml.dll"), b"corrupt").unwrap();
+    let forged = fixture.dest.join(CLI);
+    fs::write(&forged, b"replacement").unwrap();
+    let mut record: Value = serde_json::from_slice(&fs::read(fixture.dest.join(INSTALL_RECORD)).unwrap()).unwrap();
+    record["exeHashes"][CLI] = json!(format!("{:x}", Sha256::digest(b"replacement")));
+    fs::write(fixture.dest.join(INSTALL_RECORD), record.to_string()).unwrap();
     let mut downloads = Vec::new();
     fixture.install(|url, bytes, path| {
         downloads.push(url.to_owned());
+        if url == "zip" {
+            let error = fixture.install(download, |_| Ok(())).unwrap_err();
+            assert!(error.contains("lock"));
+        }
         download(url, bytes, path)
-    }, |_| Ok(())).unwrap();
-    assert_eq!(downloads, ["zip"]);
+    }, |dir| {
+        assert_eq!(fs::read(dir.join(CLI)).unwrap(), b"cli");
+        Ok(())
+    }).unwrap();
+    assert!(downloads.contains(&"zip".to_owned()));
     assert_eq!(snapshot(&fixture.dest), installed);
     fixture.assert_no_staging();
 }
@@ -206,18 +214,19 @@ fn non_file_occupant_is_not_replaced() {
 
 #[cfg(windows)]
 #[test]
-fn a_locked_runtime_file_rolls_back_files_already_promoted() {
+fn a_locked_file_never_disappears_and_retry_finishes_atomically() {
     use std::os::windows::fs::OpenOptionsExt;
-
     let fixture = Fixture::new("Release/", true);
     fixture.populate();
     let server = fixture.dest.join(SERVER);
     fs::write(&server, b"old server").unwrap();
-    let before = snapshot(&fixture.dest);
-    let lock = fs::OpenOptions::new().read(true).share_mode(0).open(server).unwrap();
+    let lock = fs::OpenOptions::new().read(true).share_mode(0).open(&server).unwrap();
     let error = fixture.install(download, |_| Ok(())).unwrap_err();
     drop(lock);
-    assert!(error.contains(SERVER) && !error.contains("rollback incomplete"), "{error}");
-    assert_eq!(snapshot(&fixture.dest), before);
+    assert!(error.contains(SERVER), "{error}");
+    assert_eq!(fs::read(&server).unwrap(), b"old server");
+    assert!(fixture.dest.join(CLI).exists());
+    fixture.install(download, |_| Ok(())).unwrap();
+    assert_eq!(snapshot(&fixture.dest)[SERVER], b"server");
     fixture.assert_no_staging();
 }
