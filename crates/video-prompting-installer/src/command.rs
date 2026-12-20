@@ -1,6 +1,6 @@
 //! Stable user-scoped command for launching the installer wizard from any terminal.
 
-use std::{fs, io, path::{Path, PathBuf}};
+use std::{fs, path::{Path, PathBuf}};
 
 pub const EXE: &str = "video-prompting.exe";
 pub const COMMAND_DIR: &str = "command";
@@ -123,13 +123,6 @@ pub fn activate(root: &Path, executable: &Path) -> Result<Vec<String>, String> {
     activate_with(root, executable, &mut Environment)
 }
 
-pub fn same_file(a: &Path, b: &Path) -> bool {
-    fs::canonicalize(a).ok().is_some_and(|a| fs::canonicalize(b).ok().is_some_and(|b| a == b))
-}
-
-#[allow(dead_code)]
-fn _io_error(error: io::Error) -> String { error.to_string() }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -172,10 +165,9 @@ mod tests {
     }
 
     #[test]
-    fn command_name_is_separate_from_recorder_app_and_mcp() {
-        let dir = command_dir(Path::new("root"));
-        assert!(!same_file(&dir.join(EXE), &dir.join("video-prompting.exe")));
+    fn command_directory_is_separate_from_recorder_bin() {
+        let root = Path::new("root");
         assert_eq!(EXE, "video-prompting.exe");
-        assert_ne!(&dir, &Path::new("root").join("bin"));
+        assert_ne!(command_dir(root), root.join("bin"));
     }
 }
