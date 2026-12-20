@@ -341,11 +341,11 @@ fn same_target_matches_monitors_windows_with_pid_and_audio_only() {
 }
 
 #[test]
-fn setup_store_from_appdata_uses_video_prompting_setup_json_and_handles_empty() {
+fn setup_store_from_appdata_uses_contextclip_setup_json_and_handles_empty() {
     let store = SetupStore::from_appdata(Some(OsString::from(r"C:\Users\demo\AppData\Local")));
     assert_eq!(
         store.path(),
-        Some(PathBuf::from(r"C:\Users\demo\AppData\Local").join("video-prompting").join("setup.json").as_path())
+        Some(PathBuf::from(r"C:\Users\demo\AppData\Local").join("contextclip").join("setup.json").as_path())
     );
 
     for empty in [None, Some(OsString::new())] {

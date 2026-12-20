@@ -1,4 +1,4 @@
-# Video Prompting
+# ContextClip
 
 A Windows desktop screen, application, and audio recorder with live local Whisper transcription, on-screen overlays, and an MCP server for AI assistants.
 

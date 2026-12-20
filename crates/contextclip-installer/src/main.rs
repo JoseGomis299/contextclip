@@ -1,7 +1,7 @@
 use std::{env, fs, io::{self, IsTerminal}, path::{Path, PathBuf}, process::ExitCode};
-use video_prompting_installer::{Plan, archive, clients, command, hardware, payload, ui, whisper};
+use contextclip_installer::{Plan, archive, clients, command, hardware, payload, ui, whisper};
 
-const HELP: &str = "Video Prompting | Windows setup
+const HELP: &str = "ContextClip | Windows setup
 
 Run without arguments for the interactive wizard. For automation choose one action:
   --install | --update | --check | --uninstall
@@ -9,17 +9,17 @@ Run without arguments for the interactive wizard. For automation choose one acti
   --plugins none|pi       Independent of MCP (default: none in automation)
   --model tiny|small|turbo|skip   Skip keeps an existing model
   --backend auto|cpu|cuda
-  --root PATH             Install directory (default: %LOCALAPPDATA%\\video-prompting)
+  --root PATH             Install directory (default: %LOCALAPPDATA%\\contextclip)
   --release-dir PATH      Offline release ZIP and .sha256 directory
   --dry-run               Show plan without changes
   --force                 Download and reapply the package even when already current
 
 Unattended capture consent can only be changed in the interactive wizard.
-The install and update actions expose `video-prompting` on your user PATH for opening this wizard.
+The install and update actions expose `contextclip` on your user PATH for opening this wizard.
 Restart clients after installation. Close the recorder before updating.";
-const ASSET: &str = "video-prompting-windows-x64.zip";
-const BASE: &str = "https://github.com/JoseGomis299/video-prompting/releases/latest/download";
-const LATEST_API: &str = "https://api.github.com/repos/JoseGomis299/video-prompting/releases/latest";
+const ASSET: &str = "contextclip-windows-x64.zip";
+const BASE: &str = "https://github.com/JoseGomis299/contextclip/releases/latest/download";
+const LATEST_API: &str = "https://api.github.com/repos/JoseGomis299/contextclip/releases/latest";
 
 fn selection(value: &str, allowed: &[&str]) -> Result<Vec<String>, String> {
     if value == "none" { return Ok(Vec::new()); }
@@ -74,7 +74,7 @@ fn version(root: &Path) -> Result<String,String> {
     let bytes = fs::read(root.join("release.json")).map_err(|e| e.to_string())?;
     let meta: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
     let v = meta["version"].as_str().ok_or("Missing version")?;
-    if meta["name"] != "video-prompting" || v.is_empty() || !v.chars().all(|c| c.is_ascii_alphanumeric() || ".-+".contains(c)) {
+    if meta["name"] != "contextclip" || v.is_empty() || !v.chars().all(|c| c.is_ascii_alphanumeric() || ".-+".contains(c)) {
         return Err("Invalid release metadata".into());
     }
     Ok(v.to_owned())
@@ -100,7 +100,7 @@ fn execute(plan: Plan, offline: Option<&Path>, dry: bool, force: bool) -> Result
             latest_version().ok().is_some_and(|latest| Some(latest.as_str()) == current.as_deref())
         } else { false };
         if already_current {
-            println!("Video Prompting {} is already installed; skipping package download and file copy.", current.as_deref().unwrap_or_default());
+            println!("ContextClip {} is already installed; skipping package download and file copy.", current.as_deref().unwrap_or_default());
         } else {
             let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
             let package = release(offline, tmp.path())?;
@@ -109,7 +109,7 @@ fn execute(plan: Plan, offline: Option<&Path>, dry: bool, force: bool) -> Result
                 println!("Installed: {}\nAvailable: {latest}", current.as_deref().unwrap_or("unknown"));
                 return Ok(());
             }
-            println!("Installing Video Prompting {latest}...");
+            println!("Installing ContextClip {latest}...");
             payload::install(&package, root, plugin)?;
         }
     }
@@ -136,7 +136,7 @@ fn execute(plan: Plan, offline: Option<&Path>, dry: bool, force: bool) -> Result
         }
         }
     }
-    println!("Done. Restart Video Prompting and your AI clients to apply changes.");
+    println!("Done. Restart ContextClip and your AI clients to apply changes.");
     Ok(())
 }
 
@@ -145,7 +145,7 @@ fn run() -> Result<(),String> {
     let action = args.next();
     if matches!(action.as_deref(), Some("--help" | "-h")) { println!("{HELP}"); return Ok(()); }
     let mut plan = Plan {
-        root: PathBuf::from(env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA missing")?).join("video-prompting"),
+        root: PathBuf::from(env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA missing")?).join("contextclip"),
         backend: "auto".into(), action: "install".into(), ..Plan::default()
     };
     let plugins = clients::plugins();

@@ -38,15 +38,15 @@ fn gui_child_uses_private_pipes_without_opening_library_or_mic() {
     for explicit_close in [true, false] {
         let root = tempfile::tempdir().unwrap();
         let library = root.path().join("library");
-        let mut child = Command::new(env!("CARGO_BIN_EXE_video-prompting"))
+        let mut child = Command::new(env!("CARGO_BIN_EXE_contextclip"))
             .arg("--narrate-stdio")
-            .env("VIDEO_PROMPTING_LIBRARY", &library)
+            .env("CONTEXTCLIP_LIBRARY", &library)
             .env("APPDATA", root.path())
             .env("LOCALAPPDATA", root.path())
             .env("USERPROFILE", root.path())
-            .env("VIDEO_PROMPTING_WHISPER_CLI", root.path().join("private-cli.exe"))
-            .env("VIDEO_PROMPTING_WHISPER_MODEL", root.path().join("private-model.bin"))
-            .env_remove("VIDEO_PROMPTING_WHISPER_VAD_MODEL")
+            .env("CONTEXTCLIP_WHISPER_CLI", root.path().join("private-cli.exe"))
+            .env("CONTEXTCLIP_WHISPER_MODEL", root.path().join("private-model.bin"))
+            .env_remove("CONTEXTCLIP_WHISPER_VAD_MODEL")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

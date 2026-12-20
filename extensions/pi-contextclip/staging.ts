@@ -93,7 +93,7 @@ export function widgetLinesFor(staged: StagedRecording): string[] {
 	if (eventCount > 0) parts.push(`${eventCount} events`);
 
 	return [
-		`📎 Video Prompting staged: "${rec.metadata.title}" (${parts.join(" · ")}) [id: ${rec.id.slice(0, 8)}…]`,
+		`📎 ContextClip staged: "${rec.metadata.title}" (${parts.join(" · ")}) [id: ${rec.id.slice(0, 8)}…]`,
 		"   Enter: send · /rec show: view · /rec clear: detach",
 	];
 }
@@ -106,7 +106,7 @@ function attachmentText(staged: StagedRecording): string {
 	const rec = staged.recording;
 	const lines: string[] = [];
 	lines.push(
-		`<video-prompting-recording id="${rec.id}" media="${rec.media}" title="${rec.metadata.title.replace(/"/g, "'")}" duration="${formatClock(rec.metadata.duration_ms)}">`,
+		`<contextclip-recording id="${rec.id}" media="${rec.media}" title="${rec.metadata.title.replace(/"/g, "'")}" duration="${formatClock(rec.metadata.duration_ms)}">`,
 	);
 	lines.push("Interpret this recording with the interpret-recordings skill.");
 	lines.push(`target: ${rec.metadata.source}`);
@@ -170,7 +170,7 @@ function attachmentText(staged: StagedRecording): string {
 		lines.push(`input_events:\n${shown.join("\n")}`);
 	}
 
-	lines.push("</video-prompting-recording>");
+	lines.push("</contextclip-recording>");
 	return lines.join("\n");
 }
 
@@ -193,7 +193,7 @@ export function transformInputWithStaged(
 	staged: StagedRecording,
 ): { text: string; images?: ImageAttachment[] } {
 	const trimmed = userText.trim();
-	const prefix = trimmed.length > 0 ? trimmed : "Review the attached Video Prompting recording.";
+	const prefix = trimmed.length > 0 ? trimmed : "Review the attached ContextClip recording.";
 	const combinedText = `${prefix}\n\n${attachmentText(staged)}`;
 	const mergedImages = [...(existingImages ?? []), ...staged.images];
 

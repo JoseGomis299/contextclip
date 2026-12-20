@@ -40,7 +40,7 @@ use recorder_interaction::Size;
 
 use super::{camera::CameraCapture, desktop, instance, tooltip::Tooltip};
 
-const SETUP_CLASS: PCWSTR = w!("VideoPromptingCaptureSetup");
+const SETUP_CLASS: PCWSTR = w!("ContextClipCaptureSetup");
 const TIMER: usize = 1;
 /// Win10 2004+ / Win11 dark titlebar attribute (`DWMWA_USE_IMMUTABLE_DARK_MODE`).
 const DWMWA_USE_IMMUTABLE_DARK_MODE: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(20);
@@ -382,7 +382,7 @@ fn ask_with_whisper(
         CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_APPWINDOW,
             SETUP_CLASS,
-            w!("Video Prompting — Capture setup"),
+            w!("ContextClip — Capture setup"),
             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN,
             win_x,
             win_y,
@@ -997,7 +997,7 @@ mod tests {
             unsafe {
                 let mut cls = [0u16; 64];
                 let len = GetClassNameW(hwnd, &mut cls) as usize;
-                if String::from_utf16_lossy(&cls[..len]) != "VideoPromptingCaptureSetup" {
+                if String::from_utf16_lossy(&cls[..len]) != "ContextClipCaptureSetup" {
                     return true.into();
                 }
                 let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Modal<'_>;

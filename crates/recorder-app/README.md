@@ -1,6 +1,6 @@
-# recorder-app: Video Prompting tray recorder
+# recorder-app: ContextClip tray recorder
 
-Windows tray shell (`video-prompting.exe`) wired to the real pipeline:
+Windows tray shell (`contextclip.exe`) wired to the real pipeline:
 `recorder-capture` (video), `recorder-audio` (WASAPI), `recorder-library`
 (packages) and `recorder-transcribe` (local Whisper).
 
@@ -51,11 +51,11 @@ Windows tray shell (`video-prompting.exe`) wired to the real pipeline:
   off anytime via the toolbar button or `Ctrl+Alt+K` (unhooks global input hooks
   immediately and clears the overlay, e.g. before typing passwords; raw keys are
   never written to disk or logs).
-- Library root: `VIDEO_PROMPTING_LIBRARY`, else
-  `%USERPROFILE%\Videos\VideoPrompting` (same as the MCP server). Each
+- Library root: `CONTEXTCLIP_LIBRARY`, else
+  `%USERPROFILE%\Videos\ContextClip` (same as the MCP server). Each
   recording is `<root>/<id>/{metadata.json, video.mp4, narration.wav,
   transcript.json, screenshots/}`; it becomes visible when stop finalizes it.
-- Whisper: `VIDEO_PROMPTING_WHISPER_CLI` / `VIDEO_PROMPTING_WHISPER_MODEL`
+- Whisper: `CONTEXTCLIP_WHISPER_CLI` / `CONTEXTCLIP_WHISPER_MODEL`
   (see `crates/recorder-transcribe`). After Stop, transcription runs in the
   background once the recording is finalized. A desktop overlay shows the
   current step and the outcome without taking focus or appearing in captures.
@@ -69,7 +69,7 @@ Windows tray shell (`video-prompting.exe`) wired to the real pipeline:
 
 ## Private dictation child (Windows)
 
-A local client can spawn `video-prompting.exe --narrate-stdio` with piped
+A local client can spawn `contextclip.exe --narrate-stdio` with piped
 stdin and stdout. It bypasses the tray and recording library: no hotkeys,
 recording packages, or saved transcripts. It uses the same local Whisper
 configuration as the tray. The existing Whisper engine uses private temporary
@@ -101,7 +101,7 @@ Pause drains frames already accepted from WASAPI, not unread device buffers.
 
 ## AI control channel (MCP)
 
-The app serves `\\.\pipe\video-prompting-control` for `video-prompting-mcp`
+The app serves `\\.\pipe\contextclip-control` for `contextclip-mcp`
 (wire format: `crates/recorder-mcp/README.md`, "App control channel"). The
 protocol lives in `src/control.rs` (platform-free, tested with a fake
 decider); the pipe and dialogs in `src/win/control.rs`.
@@ -168,7 +168,7 @@ Known limits: a client that connects and never sends a newline keeps one
 idle connection thread; named pipes are machine-global, so if another
 user's session already owns the name this app exits as "already running".
 
-## Config (`%APPDATA%\video-prompting\config.toml`)
+## Config (`%APPDATA%\contextclip\config.toml`)
 
 ```toml
 [shortcuts]

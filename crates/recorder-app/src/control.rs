@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 /// The pipe the MCP server opens (`recorder_mcp::control::PIPE_NAME`).
-pub const PIPE_NAME: &str = r"\\.\pipe\video-prompting-control";
+pub const PIPE_NAME: &str = r"\\.\pipe\contextclip-control";
 /// Longest request line accepted, excluding the newline.
 pub const MAX_REQUEST_BYTES: usize = 64 * 1024;
 /// A question left unanswered this long is declined.

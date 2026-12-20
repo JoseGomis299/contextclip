@@ -4,7 +4,7 @@ import net from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-export const PIPE_NAME = String.raw`\\.\pipe\video-prompting-control`;
+export const PIPE_NAME = String.raw`\\.\pipe\contextclip-control`;
 
 export type RecordingMode = "setup" | "selected" | "audio_mic" | "audio_mic_and_system" | "audio_system";
 
@@ -28,18 +28,18 @@ export function resolveAppExecutable(
 	env: NodeJS.ProcessEnv = process.env,
 	extDir: string = path.dirname(fileURLToPath(import.meta.url)),
 ): string | undefined {
-	const configured = env.VIDEO_PROMPTING_APP?.trim();
+	const configured = env.CONTEXTCLIP_APP?.trim();
 	if (configured && fs.existsSync(configured)) return configured;
-	// Repo fallback: extensions/pi-video-prompting/ -> ../../target/release/video-prompting.exe
+	// Repo fallback: extensions/pi-contextclip/ -> ../../target/release/contextclip.exe
 	const candidates = [
-		path.resolve(extDir, "..", "..", "target", "release", "video-prompting.exe"),
-		path.resolve(extDir, "..", "..", "target", "debug", "video-prompting.exe"),
+		path.resolve(extDir, "..", "..", "target", "release", "contextclip.exe"),
+		path.resolve(extDir, "..", "..", "target", "debug", "contextclip.exe"),
 	];
-	// Installed copy from scripts/install.ps1: <InstallDir>\bin next to <InstallDir>\extensions\pi-video-prompting
-	candidates.push(path.resolve(extDir, "..", "..", "bin", "video-prompting.exe"));
-	// Default install dir when the extension lives somewhere else: %LOCALAPPDATA%\video-prompting\bin\video-prompting.exe
+	// Installed copy from scripts/install.ps1: <InstallDir>\bin next to <InstallDir>\extensions\pi-contextclip
+	candidates.push(path.resolve(extDir, "..", "..", "bin", "contextclip.exe"));
+	// Default install dir when the extension lives somewhere else: %LOCALAPPDATA%\contextclip\bin\contextclip.exe
 	const localAppData = env.LOCALAPPDATA?.trim();
-	if (localAppData) candidates.push(path.join(localAppData, "video-prompting", "bin", "video-prompting.exe"));
+	if (localAppData) candidates.push(path.join(localAppData, "contextclip", "bin", "contextclip.exe"));
 	return candidates.find((p) => fs.existsSync(p));
 }
 
@@ -58,7 +58,7 @@ function sendLine(pipeName: string, payload: string, timeoutMs: number): Promise
 		};
 
 		const timer = setTimeout(() => {
-			finish(() => reject(new Error(`No response from Video Prompting within ${Math.round(timeoutMs / 1000)}s`)));
+			finish(() => reject(new Error(`No response from ContextClip within ${Math.round(timeoutMs / 1000)}s`)));
 		}, timeoutMs);
 
 		socket.on("connect", () => {
@@ -99,7 +99,7 @@ export async function requestPrune(
 	{ pipeName = PIPE_NAME, replyTimeoutMs = 155_000 }: { pipeName?: string; replyTimeoutMs?: number } = {},
 ): Promise<PruneReply> {
 	const id = `pi-prune-${process.pid}-${Date.now()}`;
-	const invalid = { id, approved: false, error: "Invalid prune reply. Check Video Prompting before retrying." };
+	const invalid = { id, approved: false, error: "Invalid prune reply. Check ContextClip before retrying." };
 	let raw: string;
 	try {
 		raw = await sendLine(pipeName, JSON.stringify({ id, type: "request_prune" }), replyTimeoutMs);
@@ -109,8 +109,8 @@ export async function requestPrune(
 			id,
 			approved: false,
 			error: code === "ENOENT"
-				? "Start Video Prompting and run /rec prune again."
-				: "No prune reply. Check Video Prompting before retrying.",
+				? "Start ContextClip and run /rec prune again."
+				: "No prune reply. Check ContextClip before retrying.",
 		};
 	}
 	let reply: PruneReply | null;
@@ -123,10 +123,10 @@ export async function requestPrune(
 	if (!reply.approved) {
 		if (reply.prune !== undefined || (reply.error !== undefined && typeof reply.error !== "string")) return invalid;
 		if (reply.error === "the app did not answer") {
-			return { id, approved: false, error: "No prune result. Check Video Prompting before retrying." };
+			return { id, approved: false, error: "No prune result. Check ContextClip before retrying." };
 		}
 		if (reply.error === "malformed request: unknown type") {
-			return { id, approved: false, error: "Update Video Prompting to a version that supports retention." };
+			return { id, approved: false, error: "Update ContextClip to a version that supports retention." };
 		}
 		return reply;
 	}
@@ -143,8 +143,8 @@ function sleep(ms: number): Promise<void> {
 }
 
 /**
- * Requests Video Prompting to start a recording over the local named pipe,
- * launching `video-prompting.exe` first if it is not yet running.
+ * Requests ContextClip to start a recording over the local named pipe,
+ * launching `contextclip.exe` first if it is not yet running.
  * The app still requires a local Start action in setup or confirmation in a direct mode.
  */
 export async function requestRecording(options: RequestRecordingOptions): Promise<ControlReply> {
@@ -167,7 +167,7 @@ export async function requestRecording(options: RequestRecordingOptions): Promis
 			const raw = await sendLine(pipeName, payload, replyTimeoutMs);
 			const parsed = JSON.parse(raw) as ControlReply;
 			if (parsed.id !== id || typeof parsed.approved !== "boolean") {
-				return { id, approved: false, error: "Invalid reply from Video Prompting control pipe" };
+				return { id, approved: false, error: "Invalid reply from ContextClip control pipe" };
 			}
 			return parsed;
 		} catch (err) {
@@ -179,7 +179,7 @@ export async function requestRecording(options: RequestRecordingOptions): Promis
 						return {
 							id,
 							approved: false,
-							error: "Video Prompting is not running and VIDEO_PROMPTING_APP could not be located",
+							error: "ContextClip is not running and CONTEXTCLIP_APP could not be located",
 						};
 					}
 					const child = spawn(exe, [], { detached: true, stdio: "ignore", windowsHide: false });

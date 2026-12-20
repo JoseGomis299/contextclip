@@ -6,12 +6,12 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 
-const DEFAULT_BASE = 'https://github.com/JoseGomis299/video-prompting/releases/latest/download';
+const DEFAULT_BASE = 'https://github.com/JoseGomis299/contextclip/releases/latest/download';
 const MAX_BYTES = 64 * 1024 * 1024;
 const DIGEST = /^[a-f0-9]{64}$/i;
 
 function releaseBase(env = process.env) {
-  const value = env.VIDEO_PROMPTING_RELEASE_BASE_URL || DEFAULT_BASE;
+  const value = env.CONTEXTCLIP_RELEASE_BASE_URL || DEFAULT_BASE;
   const url = new URL(value);
   if (url.protocol !== 'https:' && !(url.protocol === 'http:' && url.hostname === '127.0.0.1')) {
     throw new Error('Release base URL must use HTTPS');
@@ -20,9 +20,9 @@ function releaseBase(env = process.env) {
 }
 
 function cacheDirectory(env = process.env) {
-  return env.VIDEO_PROMPTING_CACHE_DIR || path.join(
+  return env.CONTEXTCLIP_CACHE_DIR || path.join(
     env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'),
-    'video-prompting', 'npm-cache',
+    'contextclip', 'npm-cache',
   );
 }
 
@@ -67,12 +67,12 @@ async function resolveInstaller(options = {}) {
   const fetchImpl = options.fetchImpl || fetch;
   const base = releaseBase(env);
   const directory = options.cacheDir || cacheDirectory(env);
-  const checksumUrl = `${base}/video-prompting-installer.exe.sha256`;
+  const checksumUrl = `${base}/contextclip-installer.exe.sha256`;
   const digest = parseChecksum(decode(await fetchBytes(checksumUrl, fetchImpl), 'Checksum file'));
-  const executable = path.join(directory, `video-prompting-installer-${digest}.exe`);
+  const executable = path.join(directory, `contextclip-installer-${digest}.exe`);
   if (matches(executable, digest)) return executable;
 
-  const bytes = await fetchBytes(`${base}/video-prompting-installer.exe`, fetchImpl);
+  const bytes = await fetchBytes(`${base}/contextclip-installer.exe`, fetchImpl);
   if (sha256(bytes) !== digest) throw new Error('Installer SHA-256 mismatch; it was not executed');
 
   fs.mkdirSync(directory, { recursive: true });
@@ -98,7 +98,7 @@ async function resolveInstaller(options = {}) {
 async function runCli(argv, options = {}) {
   const platform = options.platform || process.platform;
   if (platform !== 'win32') {
-    throw new Error('Video Prompting requires Windows 11');
+    throw new Error('ContextClip requires Windows 11');
   }
   const executable = await resolveInstaller(options);
   const spawn = options.spawn || spawnSync;

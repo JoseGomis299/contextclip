@@ -856,12 +856,12 @@ fn take_notice_and_backend_do_not_block_during_in_flight_inference() {
 }
 
 #[test]
-#[ignore = "needs real Whisper CLI/server, model, and VIDEO_PROMPTING_TEST_SPEECH_WAV"]
+#[ignore = "needs real Whisper CLI/server, model, and CONTEXTCLIP_TEST_SPEECH_WAV"]
 fn real_whisper_engine_reuses_persistent_server() {
     let (Ok(config), Some(wav)) =
-        (WhisperConfig::from_env(), std::env::var_os("VIDEO_PROMPTING_TEST_SPEECH_WAV"))
+        (WhisperConfig::from_env(), std::env::var_os("CONTEXTCLIP_TEST_SPEECH_WAV"))
     else {
-        eprintln!("skipping: whisper or VIDEO_PROMPTING_TEST_SPEECH_WAV unavailable");
+        eprintln!("skipping: whisper or CONTEXTCLIP_TEST_SPEECH_WAV unavailable");
         return;
     };
     let engine = WhisperEngine::new(config);

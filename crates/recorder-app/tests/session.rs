@@ -271,7 +271,7 @@ fn prune_requires_policy_and_a_timely_confirmation_of_the_unchanged_plan() {
     let not_asked = |_: &str, _: Duration| panic!("should not open a confirmation");
     assert_eq!(
         rig.backend.prune_recordings(None, deadline, not_asked),
-        Decision::Failed("Retention is off. Set [library] retention_days in config.toml and restart Video Prompting.".into())
+        Decision::Failed("Retention is off. Set [library] retention_days in config.toml and restart ContextClip.".into())
     );
     assert_eq!(rig.backend.prune_recordings(days, Instant::now(), not_asked), Decision::TimedOut);
     for refused in [Decision::Declined, Decision::TimedOut] {
@@ -340,7 +340,7 @@ fn prune_does_not_confirm_a_partial_display_or_an_empty_list() {
     let packages: Vec<_> = (2..11).map(|time| old_recording(&rig.library, time)).collect();
     assert_eq!(
         rig.backend.prune_recordings(days, deadline, not_asked),
-        Decision::Failed("Too many candidates to display safely. Increase retention_days, restart Video Prompting, and try again.".into())
+        Decision::Failed("Too many candidates to display safely. Increase retention_days, restart ContextClip, and try again.".into())
     );
     assert!(packages.iter().all(|package| std::fs::read(package.video()).unwrap() == b"fake bytes"));
     assert_eq!(rig.library.list().unwrap().recordings.len(), packages.len());
@@ -972,8 +972,8 @@ fn library_root_is_the_environment_override_else_the_users_videos_folder() {
     use std::path::PathBuf;
     let home = Some(OsString::from(r"C:\Users\ana"));
     assert_eq!(library_root(Some(OsString::from(r"D:\clips")), home.clone()), PathBuf::from(r"D:\clips"));
-    assert_eq!(library_root(None, home.clone()), PathBuf::from(r"C:\Users\ana\Videos\VideoPrompting"));
-    assert_eq!(library_root(Some(OsString::new()), home), PathBuf::from(r"C:\Users\ana\Videos\VideoPrompting"));
+    assert_eq!(library_root(None, home.clone()), PathBuf::from(r"C:\Users\ana\Videos\ContextClip"));
+    assert_eq!(library_root(Some(OsString::new()), home), PathBuf::from(r"C:\Users\ana\Videos\ContextClip"));
 }
 
 #[test]

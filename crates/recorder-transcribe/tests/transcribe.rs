@@ -337,7 +337,7 @@ fn hung_process_is_killed_after_timeout() {
 
 /// Runs the real whisper.cpp installation named by the environment variables.
 #[test]
-#[ignore = "needs VIDEO_PROMPTING_WHISPER_CLI and VIDEO_PROMPTING_WHISPER_MODEL"]
+#[ignore = "needs CONTEXTCLIP_WHISPER_CLI and CONTEXTCLIP_WHISPER_MODEL"]
 fn real_whisper_cli_transcribes_a_tone() {
     let config = match WhisperConfig::from_env() {
         Ok(config) => config,
@@ -370,10 +370,10 @@ fn real_whisper_cli_transcribes_a_tone() {
 
 /// Final (post-Stop) path on real speech; prints the wall time and text.
 #[test]
-#[ignore = "needs a real Whisper CLI, model, and VIDEO_PROMPTING_TEST_SPEECH_WAV"]
+#[ignore = "needs a real Whisper CLI, model, and CONTEXTCLIP_TEST_SPEECH_WAV"]
 fn real_whisper_cli_transcribes_speech() {
-    let (Ok(config), Some(wav)) = (WhisperConfig::from_env(), std::env::var_os("VIDEO_PROMPTING_TEST_SPEECH_WAV")) else {
-        eprintln!("skipping: whisper or VIDEO_PROMPTING_TEST_SPEECH_WAV unavailable");
+    let (Ok(config), Some(wav)) = (WhisperConfig::from_env(), std::env::var_os("CONTEXTCLIP_TEST_SPEECH_WAV")) else {
+        eprintln!("skipping: whisper or CONTEXTCLIP_TEST_SPEECH_WAV unavailable");
         return;
     };
     let request = TranscriptionRequest { wav: wav.into(), source: AudioSource::Microphone, media_origin: Duration::ZERO };

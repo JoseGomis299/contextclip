@@ -202,7 +202,7 @@ impl SetupStore {
     pub fn from_appdata(appdata: Option<OsString>) -> Self {
         let path = appdata
             .filter(|root| !root.is_empty())
-            .map(|root| PathBuf::from(root).join("video-prompting").join("setup.json"));
+            .map(|root| PathBuf::from(root).join("contextclip").join("setup.json"));
         Self { path }
     }
 

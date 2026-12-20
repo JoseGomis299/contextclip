@@ -1,6 +1,6 @@
 [workspace]
 members = [
-    "crates/video-prompting-installer",
+    "crates/contextclip-installer",
     "crates/recorder-app",
     "crates/recorder-audio",
     "crates/recorder-capture",

@@ -25,7 +25,7 @@ impl Decider for AutoDeny {
 }
 
 fn pipe_name(test: &str) -> String {
-    format!(r"\\.\pipe\video-prompting-control-test-{test}-{}", std::process::id())
+    format!(r"\\.\pipe\contextclip-control-test-{test}-{}", std::process::id())
 }
 
 fn open(pipe: &str) -> std::fs::File {

@@ -14,9 +14,9 @@ use files::{Config, Skill, checked};
 #[cfg(test)]
 mod tests;
 
-const SERVER: &str = "video-prompting";
+const SERVER: &str = "contextclip";
 const SKILL: &str = "interpret-recordings";
-const EXTENSION: &str = "pi-video-prompting";
+const EXTENSION: &str = "pi-contextclip";
 const CONSENT: &str = "unattended_annotated_capture";
 
 /// Supported MCP client IDs, in display order.
@@ -439,7 +439,7 @@ pub fn apply(root: &Path, clients: &[String], plugins: &[String], capture: Optio
     }
     let home = home()?;
     checked(&home)?;
-    let command = root.join("bin").join("video-prompting-mcp.exe");
+    let command = root.join("bin").join("contextclip-mcp.exe");
     if !clients.is_empty() { checked(&command)?; }
     let command = command.to_str().ok_or("MCP path is not valid Unicode")?;
     let pi_plugin = plugins.iter().any(|id| id == "pi");

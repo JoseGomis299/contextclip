@@ -4,7 +4,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
-import { createVideoPromptingExtension } from "./index.ts";
+import { createContextClipExtension } from "./index.ts";
 import { listFinalizedIds, loadRecording, waitForNewRecording, waitForTranscript } from "./library.ts";
 import { readAppStatus, waitForProcessing } from "./status.ts";
 import { requestPrune, requestRecording, resolveAppExecutable, type RequestRecordingOptions } from "./pipe.ts";
@@ -182,7 +182,7 @@ test("staging video keeps the transcript in the attachment with screenshots and 
 		assert.match(widget, /2 events/);
 
 		const transformed = transformInputWithStaged("Revisa el video", undefined, staged);
-		assert.match(transformed.text, /^Revisa el video\n\n<video-prompting-recording id="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"/);
+		assert.match(transformed.text, /^Revisa el video\n\n<contextclip-recording id="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"/);
 		assert.match(transformed.text, /\n\[00:00 microphone\] Mira el error al pulsar pagar\n/);
 		assert.match(transformed.text, /click\(left @ 300,200\)/);
 		assert.match(transformed.text, /key\(Ctrl\+S\)/);
@@ -235,7 +235,7 @@ test("bare /rec stages a desktop recording without sending, attaches on Enter, a
 			},
 		};
 
-		const ext = createVideoPromptingExtension({
+		const ext = createContextClipExtension({
 			libraryRoot: () => root,
 			transcriptWaitMs: 500,
 			requestRecording: async (opts) => {
@@ -280,7 +280,7 @@ test("bare /rec stages a desktop recording without sending, attaches on Enter, a
 		};
 		assert.equal(res.action, "transform");
 		assert.match(res.text, /^Crea los tests para el login/);
-		assert.match(res.text, /<video-prompting-recording id="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"/);
+		assert.match(res.text, /<contextclip-recording id="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"/);
 		assert.equal(res.images?.length, 1);
 		assert.equal(widgetLines, undefined);
 
@@ -388,7 +388,7 @@ test("prune sends only id and type to the running app and validates the reply", 
 		: path.join(root, "prune.sock");
 	const missing = await requestPrune({ pipeName, replyTimeoutMs: 1_000 });
 	assert.equal(missing.approved, false);
-	assert.equal(missing.error, "Start Video Prompting and run /rec prune again.");
+	assert.equal(missing.error, "Start ContextClip and run /rec prune again.");
 	const payloads: Array<Record<string, unknown>> = [];
 	const server = net.createServer((socket) => {
 		let buffer = "";
@@ -414,11 +414,11 @@ test("prune sends only id and type to the running app and validates the reply", 
 		assert.deepEqual(valid, { id: valid.id, approved: true, prune: { removed: 1, skipped: 0, failed: 0 } });
 		const mismatched = await requestPrune({ pipeName, replyTimeoutMs: 1_000 });
 		assert.deepEqual(mismatched, {
-			id: mismatched.id, approved: false, error: "Invalid prune reply. Check Video Prompting before retrying.",
+			id: mismatched.id, approved: false, error: "Invalid prune reply. Check ContextClip before retrying.",
 		});
 		const older = await requestPrune({ pipeName, replyTimeoutMs: 1_000 });
 		assert.deepEqual(older, {
-			id: older.id, approved: false, error: "Update Video Prompting to a version that supports retention.",
+			id: older.id, approved: false, error: "Update ContextClip to a version that supports retention.",
 		});
 		assert.deepEqual(payloads, [valid, mismatched, older].map(({ id }) => ({ id, type: "request_prune" })));
 	} finally {
@@ -428,7 +428,7 @@ test("prune sends only id and type to the running app and validates the reply", 
 
 function mountRec(
 	t: TestContext,
-	deps: NonNullable<Parameters<typeof createVideoPromptingExtension>[0]>,
+	deps: NonNullable<Parameters<typeof createContextClipExtension>[0]>,
 	supportsComponents = true,
 ) {
 	const root = makeTempRoot();
@@ -460,7 +460,7 @@ function mountRec(
 			select: async () => undefined,
 		},
 	};
-	createVideoPromptingExtension({ libraryRoot: () => root, ...deps })({
+	createContextClipExtension({ libraryRoot: () => root, ...deps })({
 		registerCommand(name: string, def: { handler: typeof command }) {
 			assert.equal(name, "rec");
 			command = def.handler;
@@ -507,7 +507,7 @@ test("/rec prune requests one local confirmation and never attaches while it is 
 
 	const pending = app.run("prune");
 	assert.equal(requests, 1);
-	assert.equal(app.status(), "⏳ Review permanent deletion in Video Prompting…");
+	assert.equal(app.status(), "⏳ Review permanent deletion in ContextClip…");
 	await app.run("attach");
 	await app.run("prune");
 	assert.equal(requests, 1);
@@ -516,7 +516,7 @@ test("/rec prune requests one local confirmation and never attaches while it is 
 	finish({ id: "p", approved: true, prune: { removed: 1, skipped: 2, failed: 1 } });
 	await pending;
 	assert.equal(app.status(), undefined);
-	assert.deepEqual(app.notifications.at(-1), ["Prune: 1 removed, 2 skipped, 1 failed (may be partially deleted). Check Video Prompting.", "warning"]);
+	assert.deepEqual(app.notifications.at(-1), ["Prune: 1 removed, 2 skipped, 1 failed (may be partially deleted). Check ContextClip.", "warning"]);
 });
 
 test("/rec prune refuses to run while Pi is watching or has staged an attachment", async (t) => {
@@ -547,7 +547,7 @@ test("Alt+R and /rec open desktop setup; Pi shows no Rec button", async (t) => {
 		},
 	});
 	rec.emit("session_start");
-	assert.equal(rec.widgets.has("video-prompting-rec"), false);
+	assert.equal(rec.widgets.has("contextclip-rec"), false);
 
 	await rec.shortcut();
 	await rec.run("  ");
@@ -602,12 +602,12 @@ test("ready skips the transcript wait and a live watch blocks another start", as
 	await new Promise<void>((resolve) => setImmediate(resolve));
 	assert.deepEqual(rec.notifications, [
 		["Recording started — stop it when ready and results will be staged into your chat box.", "info"],
-		["Already waiting for an active recording. Stop it in Video Prompting, or run /rec clear.", "warning"],
+		["Already waiting for an active recording. Stop it in ContextClip, or run /rec clear.", "warning"],
 		["Attaching recording immediately. Missing: transcript and overview grids.", "info"],
 		['Attached "No transcript yet" — press Enter to send or /rec clear to detach.', "info"],
 	]);
 	assert.equal(rec.status(), undefined);
-	assert.match((rec.input() as { text: string }).text, /<video-prompting-recording/);
+	assert.match((rec.input() as { text: string }).text, /<contextclip-recording/);
 });
 
 const recordingId = "dddddddddddddddddddddddddddddddd";
@@ -656,7 +656,7 @@ for (const detach of ["click", "alt+x", "clear"]) {
 		assert.equal(watchSignal.aborted, true);
 		assert.equal(rec.status(), undefined);
 		assert.equal(rec.widgets.size, 0);
-		assert.deepEqual(rec.notifications.at(-1), ["Detached staged Video Prompting recording.", "info"]);
+		assert.deepEqual(rec.notifications.at(-1), ["Detached staged ContextClip recording.", "info"]);
 		finishWatch();
 		await nextTurn();
 		assert.equal(rec.status(), undefined);
@@ -685,7 +685,7 @@ for (const view of ["click", "alt+w", "show"]) {
 
 		const dir = path.join(rec.root, recordingId);
 		const attachment = [
-			`<video-prompting-recording id="${recordingId}" media="video" title="Checkout bug" duration="00:15">`,
+			`<contextclip-recording id="${recordingId}" media="video" title="Checkout bug" duration="00:15">`,
 			"Interpret this recording with the interpret-recordings skill.",
 			'target: monitor "Monitor 1" (1920x1080)',
 			`video: ${path.join(dir, "video.mp4")}`,
@@ -697,10 +697,10 @@ for (const view of ["click", "alt+w", "show"]) {
 			"input_events:",
 			"[00:01] click(left @ 300,200)",
 			"[00:02] key(Ctrl+S)",
-			"</video-prompting-recording>",
+			"</contextclip-recording>",
 		].join("\n");
 		assert.deepEqual(rec.previews, [[
-			"Attached Video Prompting recording (preview only; edits are discarded)",
+			"Attached ContextClip recording (preview only; edits are discarded)",
 			`${attachment}\n\nAudio sources: microphone, system\nAttached screenshots: 1\n${path.join(dir, "screenshots", "1.png")}\nAttached overview grids: 0`,
 		]]);
 		assert.deepEqual(Array.from(rec.widgets.entries()), initialWidgets);
@@ -736,7 +736,7 @@ test("/rec stages up to three ordered JPEG grids with six screenshots, and View 
 	const ranges = "page 1: 00:00–00:29; page 2: 00:30–00:59; page 3: 01:00–01:29";
 	assert.ok(rec.previews[0]?.[1].includes(`\nAttached overview grids: 3 (${ranges})`));
 	assert.ok(rec.previews[0]?.[1].includes("\nAttached screenshots: 6\n"));
-	assert.match(String(rec.widgets.get("video-prompting")), /6 screenshots/);
+	assert.match(String(rec.widgets.get("contextclip")), /6 screenshots/);
 	const input = rec.input() as { action: string; text: string; images?: ImageAttachment[] };
 	assert.equal(input.action, "transform");
 	assert.deepEqual(input.images, [
@@ -793,7 +793,7 @@ for (const indexCase of ["invalid JSON", "invalid schema", "file traversal", "ou
 test("/rec show explains when there is no attachment and rejects extra arguments without changing it", async (t) => {
 	const rec = mountRec(t, {});
 	await rec.run("show");
-	assert.deepEqual(rec.notifications.pop(), ["No staged Video Prompting recording.", "info"]);
+	assert.deepEqual(rec.notifications.pop(), ["No staged ContextClip recording.", "info"]);
 	assert.equal(rec.widgets.size, 0);
 	assert.deepEqual(rec.input(), { action: "continue" });
 
@@ -823,16 +823,16 @@ for (const source of ["system", "application"]) {
 		writePackage("recording");
 		if (video) fs.writeFileSync(path.join(dir, "loopback.wav"), "RIFF....WAVE");
 		await rec.run(video ? "" : "system");
-		assert.equal(rec.status(), "● REC (stop in Video Prompting to attach to chat)");
+		assert.equal(rec.status(), "● REC (stop in ContextClip to attach to chat)");
 		assert.deepEqual(rec.input(), { action: "continue" });
-		assert.equal(rec.widgets.get("video-prompting"), undefined);
+		assert.equal(rec.widgets.get("contextclip"), undefined);
 
 		writePackage("finalized");
 		t.mock.timers.tick(300);
 		await nextTurn();
 		assert.equal(rec.status(), whisperStatus);
 		assert.deepEqual(rec.input(), { action: "continue" });
-		assert.equal(rec.widgets.get("video-prompting"), undefined);
+		assert.equal(rec.widgets.get("contextclip"), undefined);
 
 		fs.writeFileSync(path.join(dir, "transcript.json"), JSON.stringify({
 			segments: [{ start_ms: 2_000, end_ms: 3_000, source, text: "Recorded speech" }],
@@ -842,25 +842,25 @@ for (const source of ["system", "application"]) {
 		assert.equal(rec.status(), undefined);
 		assert.equal(rec.editor(), "draft");
 		assert.deepEqual(rec.notifications.at(-1), ['Attached "Demo" — press Enter to send or /rec clear to detach.', "info"]);
-		assert.deepEqual(rec.widgets.get("video-prompting"), [
-			`📎 Video Prompting staged: "Demo" (00:15 · ${media} · transcript) [id: dddddddd…]`,
+		assert.deepEqual(rec.widgets.get("contextclip"), [
+			`📎 ContextClip staged: "Demo" (00:15 · ${media} · transcript) [id: dddddddd…]`,
 			stagedHint,
 		]);
 		assert.deepEqual(rec.input(), {
 			action: "transform",
 			text: [
 				"draft\n",
-				`<video-prompting-recording id="${recordingId}" media="${media}" title="Demo" duration="00:15">`,
+				`<contextclip-recording id="${recordingId}" media="${media}" title="Demo" duration="00:15">`,
 				"Interpret this recording with the interpret-recordings skill.",
 				`target: ${target}`,
 				video ? `video: ${path.join(dir, "video.mp4")}` : `system_wav: ${path.join(dir, "system.wav")}`,
 				"transcript:",
 				`[00:02 ${source}] Recorded speech`,
-				"</video-prompting-recording>",
+				"</contextclip-recording>",
 			].join("\n"),
 			images: undefined,
 		});
-		assert.equal(rec.widgets.get("video-prompting"), undefined);
+		assert.equal(rec.widgets.get("contextclip"), undefined);
 		assert.deepEqual(rec.input(), { action: "continue" });
 	});
 }
@@ -880,15 +880,15 @@ test("/rec attach keeps all video transcript sources in the attachment without c
 	assert.equal(rec.editor(), "draft");
 	assert.equal(rec.status(), undefined);
 	assert.deepEqual(rec.notifications, [['Attached "Demo" — press Enter to send or /rec clear to detach.', "info"]]);
-	assert.deepEqual(rec.widgets.get("video-prompting"), [
-		'📎 Video Prompting staged: "Demo" (00:15 · video · transcript) [id: dddddddd…]',
+	assert.deepEqual(rec.widgets.get("contextclip"), [
+		'📎 ContextClip staged: "Demo" (00:15 · video · transcript) [id: dddddddd…]',
 		stagedHint,
 	]);
 	const input = rec.input() as { action: string; text: string };
 	assert.equal(input.action, "transform");
-	assert.match(input.text, /^draft\n\n<video-prompting-recording /);
-	assert.match(input.text, /\ntranscript:\n\[00:00 system\] System speech\n\[00:01 microphone\] My narration\n\[00:02 application\] Application speech\n<\/video-prompting-recording>$/);
-	assert.equal(rec.widgets.get("video-prompting"), undefined);
+	assert.match(input.text, /^draft\n\n<contextclip-recording /);
+	assert.match(input.text, /\ntranscript:\n\[00:00 system\] System speech\n\[00:01 microphone\] My narration\n\[00:02 application\] Application speech\n<\/contextclip-recording>$/);
+	assert.equal(rec.widgets.get("contextclip"), undefined);
 });
 
 for (const exit of ["ready", "timeout", "no audio file"]) {
@@ -907,7 +907,7 @@ for (const exit of ["ready", "timeout", "no audio file"]) {
 		if (exit !== "no audio file") {
 			assert.equal(rec.status(), whisperStatus);
 			assert.deepEqual(rec.input(), { action: "continue" });
-			assert.equal(rec.widgets.get("video-prompting"), undefined);
+			assert.equal(rec.widgets.get("contextclip"), undefined);
 			if (exit === "ready") {
 				await rec.run("ready");
 			} else {
@@ -924,15 +924,15 @@ for (const exit of ["ready", "timeout", "no audio file"]) {
 			...(exit === "ready" ? [["Attaching recording immediately. Missing: transcript and overview grids.", "info"]] : []),
 			['Attached "Demo" — press Enter to send or /rec clear to detach.', "info"],
 		]);
-		assert.deepEqual(rec.widgets.get("video-prompting"), [
-			'📎 Video Prompting staged: "Demo" (00:15 · video) [id: dddddddd…]',
+		assert.deepEqual(rec.widgets.get("contextclip"), [
+			'📎 ContextClip staged: "Demo" (00:15 · video) [id: dddddddd…]',
 			stagedHint,
 		]);
 		const input = rec.input() as { action: string; text: string };
 		assert.equal(input.action, "transform");
-		assert.match(input.text, /^draft\n\n<video-prompting-recording /);
+		assert.match(input.text, /^draft\n\n<contextclip-recording /);
 		assert.doesNotMatch(input.text, /transcript:|loopback\.wav/);
-		assert.equal(rec.widgets.get("video-prompting"), undefined);
+		assert.equal(rec.widgets.get("contextclip"), undefined);
 	});
 }
 
@@ -970,9 +970,9 @@ test("cancel detaches an in-flight request without letting its late approval res
 	assert.equal(rec.status(), undefined);
 	assert.deepEqual(rec.input(), { action: "continue" });
 	assert.deepEqual(rec.notifications, [
-		["A recording setup or request is already open in Video Prompting.", "warning"],
-		["Detached staged Video Prompting recording.", "info"],
-		["A recording setup or request is already open in Video Prompting.", "warning"],
+		["A recording setup or request is already open in ContextClip.", "warning"],
+		["Detached staged ContextClip recording.", "info"],
+		["A recording setup or request is already open in ContextClip.", "warning"],
 	]);
 });
 
@@ -996,7 +996,7 @@ test("a failed request clears the transient status and releases the next request
 	]);
 });
 
-const recStatus = "● REC (stop in Video Prompting to attach to chat)";
+const recStatus = "● REC (stop in ContextClip to attach to chat)";
 const oldId = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
 
 function statusFile(root: string): string {
@@ -1028,7 +1028,7 @@ for (const exit of ["ready", "failed", "skipped", undefined] as const) {
 		await rec.run("video");
 		writeRecording(rec.root, recordingId, { keyframes: "pending", transcriptText: "Narration already done" });
 		await advance(t, 750);
-		assert.equal(rec.status(), "⏳ Video Prompting: Waiting for overview grids (/rec ready to skip)…");
+		assert.equal(rec.status(), "⏳ ContextClip: Waiting for overview grids (/rec ready to skip)…");
 		assert.deepEqual(rec.input(), { action: "continue" });
 		assert.equal(rec.widgets.size, 0);
 
@@ -1092,7 +1092,7 @@ for (const missing of ["transcript and overview grids", "overview grids", "trans
 		});
 		writeStatus(rec.root, { state: "processing", step: "Extracting overview" });
 		await advance(t, 500);
-		assert.equal(rec.status(), "⏳ Video Prompting: Extracting overview (/rec ready to skip)…");
+		assert.equal(rec.status(), "⏳ ContextClip: Extracting overview (/rec ready to skip)…");
 		assert.deepEqual(rec.input(), { action: "continue" });
 		// A grid published just before the command must be picked up on its final refresh.
 		if (missing === "transcript") writeOverview(path.join(rec.root, recordingId), [1]);
@@ -1161,7 +1161,7 @@ test("no live text widget appears while recording, but the app processing step s
 	writeStatus(rec.root, { state: "processing", step: "Finishing recording", live_text: "Ignore me" });
 	await advance(t, 250);
 	assert.equal(rec.widgets.size, 0);
-	assert.equal(rec.status(), "⏳ Video Prompting: Finishing recording…");
+	assert.equal(rec.status(), "⏳ ContextClip: Finishing recording…");
 	assert.equal(rec.editor(), "draft");
 	assert.deepEqual(rec.input(), { action: "continue" });
 	await rec.run("clear");
@@ -1177,12 +1177,12 @@ for (const end of ["clear", "session_shutdown"]) {
 		await advance(t, 250);
 		writeStatus(rec.root, { state: "processing", step: "Before detach" });
 		await advance(t, 250);
-		assert.equal(rec.status(), "⏳ Video Prompting: Before detach…");
+		assert.equal(rec.status(), "⏳ ContextClip: Before detach…");
 
 		if (end === "clear") await rec.run("clear");
 		else rec.emit("session_shutdown");
 		const statusAfterEnd = rec.status();
-		assert.equal(statusAfterEnd, end === "clear" ? undefined : "⏳ Video Prompting: Before detach…");
+		assert.equal(statusAfterEnd, end === "clear" ? undefined : "⏳ ContextClip: Before detach…");
 
 		writeStatus(rec.root, { state: "processing", step: "Too late" });
 		await advance(t, 500);
@@ -1208,7 +1208,7 @@ for (const exit of ["done", "failed", "ready"]) {
 		writeRecording(rec.root, recordingId);
 		writeStatus(rec.root, { state: "processing", step: "Transcribing 10%" });
 		await advance(t, 500);
-		assert.equal(rec.status(), "⏳ Video Prompting: Transcribing 10% (/rec ready to skip)…");
+		assert.equal(rec.status(), "⏳ ContextClip: Transcribing 10% (/rec ready to skip)…");
 
 		// A transcript written mid-processing is not staged until the app reports done.
 		if (exit !== "failed") {
@@ -1221,8 +1221,8 @@ for (const exit of ["done", "failed", "ready"]) {
 		await advance(t, 500);
 		writeStatus(rec.root, { state: "processing", step: "Transcribing 80%" });
 		await advance(t, 250);
-		assert.equal(rec.status(), "⏳ Video Prompting: Transcribing 80% (/rec ready to skip)…");
-		assert.equal(rec.widgets.get("video-prompting"), undefined);
+		assert.equal(rec.status(), "⏳ ContextClip: Transcribing 80% (/rec ready to skip)…");
+		assert.equal(rec.widgets.get("contextclip"), undefined);
 		assert.equal(rec.editor(), "draft");
 		assert.deepEqual(rec.input(), { action: "continue" });
 
@@ -1240,13 +1240,13 @@ for (const exit of ["done", "failed", "ready"]) {
 			...(exit === "ready" ? [["Attaching recording immediately. Missing: overview grids.", "info"]] : []),
 			['Attached "Demo" — press Enter to send or /rec clear to detach.', "info"],
 		]);
-		assert.deepEqual(rec.widgets.get("video-prompting"), [
-			`📎 Video Prompting staged: "Demo" (00:15 · video${transcript ? " · transcript" : ""}) [id: dddddddd…]`,
+		assert.deepEqual(rec.widgets.get("contextclip"), [
+			`📎 ContextClip staged: "Demo" (00:15 · video${transcript ? " · transcript" : ""}) [id: dddddddd…]`,
 			stagedHint,
 		]);
 		const input = rec.input() as { action: string; text: string };
 		assert.equal(input.action, "transform");
-		assert.match(input.text, /^draft\n\n<video-prompting-recording /);
+		assert.match(input.text, /^draft\n\n<contextclip-recording /);
 		if (transcript) assert.match(input.text, /\n\[00:00 microphone\] Arregla el login\n/);
 	});
 }
@@ -1263,7 +1263,7 @@ test("without a status file for this recording, the transcript fallback keeps a 
 	assert.equal(rec.status(), whisperStatus);
 	await advance(t, 59_750);
 	assert.equal(rec.status(), whisperStatus);
-	assert.equal(rec.widgets.get("video-prompting"), undefined);
+	assert.equal(rec.widgets.get("contextclip"), undefined);
 	assert.deepEqual(rec.input(), { action: "continue" });
 	await advance(t, 250);
 	assert.equal(rec.status(), undefined);
@@ -1274,9 +1274,9 @@ test("without a status file for this recording, the transcript fallback keeps a 
 test("app lookup falls back to the installed %LOCALAPPDATA% copy after the env var and repo builds", (t) => {
 	const root = makeTempRoot();
 	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-	const extDir = path.join(root, "repo", "extensions", "pi-video-prompting");
+	const extDir = path.join(root, "repo", "extensions", "pi-contextclip");
 	const localAppData = path.join(root, "LocalAppData");
-	const installed = path.join(localAppData, "video-prompting", "bin", "video-prompting.exe");
+	const installed = path.join(localAppData, "contextclip", "bin", "contextclip.exe");
 	const touch = (file: string) => {
 		fs.mkdirSync(path.dirname(file), { recursive: true });
 		fs.writeFileSync(file, "");
@@ -1288,13 +1288,13 @@ test("app lookup falls back to the installed %LOCALAPPDATA% copy after the env v
 	assert.equal(resolveAppExecutable({ LOCALAPPDATA: localAppData }, extDir), installed);
 	assert.equal(resolveAppExecutable({}, extDir), undefined);
 
-	const repoDebug = path.join(root, "repo", "target", "debug", "video-prompting.exe");
+	const repoDebug = path.join(root, "repo", "target", "debug", "contextclip.exe");
 	touch(repoDebug);
 	assert.equal(resolveAppExecutable({ LOCALAPPDATA: localAppData }, extDir), repoDebug);
-	const configured = path.join(root, "custom", "video-prompting.exe");
+	const configured = path.join(root, "custom", "contextclip.exe");
 	touch(configured);
 	assert.equal(
-		resolveAppExecutable({ LOCALAPPDATA: localAppData, VIDEO_PROMPTING_APP: configured }, extDir),
+		resolveAppExecutable({ LOCALAPPDATA: localAppData, CONTEXTCLIP_APP: configured }, extDir),
 		configured,
 	);
 });
@@ -1303,10 +1303,10 @@ test("app lookup finds the binary next to an extension installed under a custom 
 	const root = makeTempRoot();
 	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
 	const installDir = path.join(root, "custom");
-	const extDir = path.join(installDir, "extensions", "pi-video-prompting");
-	const sibling = path.join(installDir, "bin", "video-prompting.exe");
+	const extDir = path.join(installDir, "extensions", "pi-contextclip");
+	const sibling = path.join(installDir, "bin", "contextclip.exe");
 	const localAppData = path.join(root, "LocalAppData");
-	const defaultInstall = path.join(localAppData, "video-prompting", "bin", "video-prompting.exe");
+	const defaultInstall = path.join(localAppData, "contextclip", "bin", "contextclip.exe");
 	const touch = (file: string) => {
 		fs.mkdirSync(path.dirname(file), { recursive: true });
 		fs.writeFileSync(file, "");
@@ -1316,7 +1316,7 @@ test("app lookup finds the binary next to an extension installed under a custom 
 	assert.equal(resolveAppExecutable({ LOCALAPPDATA: localAppData }, extDir), sibling);
 	touch(defaultInstall);
 	assert.equal(resolveAppExecutable({ LOCALAPPDATA: localAppData }, extDir), sibling);
-	const repoRelease = path.join(installDir, "target", "release", "video-prompting.exe");
+	const repoRelease = path.join(installDir, "target", "release", "contextclip.exe");
 	touch(repoRelease);
 	assert.equal(resolveAppExecutable({ LOCALAPPDATA: localAppData }, extDir), repoRelease);
 });

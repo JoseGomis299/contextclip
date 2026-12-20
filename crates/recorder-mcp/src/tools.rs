@@ -53,7 +53,7 @@ fn library_error(error: LibraryError) -> String {
         LibraryError::AlreadyFinalized(id) => format!("recording {id} is already finalized"),
         LibraryError::InvalidInput(reason) => format!("invalid input: {reason}"),
         other => {
-            eprintln!("video-prompting-mcp: library error: {other}");
+            eprintln!("contextclip-mcp: library error: {other}");
             "the recording library could not be read; details are in the server log".into()
         }
     }
@@ -183,7 +183,7 @@ fn tool_error(message: &str) -> Value {
 
 fn open<C>(cx: &Context<C>) -> Result<Library, String> {
     Library::open(cx.root).map_err(|e| {
-        eprintln!("video-prompting-mcp: cannot open the library at {}: {e}", cx.root.display());
+        eprintln!("contextclip-mcp: cannot open the library at {}: {e}", cx.root.display());
         "the recording library could not be opened; details are in the server log".to_string()
     })
 }
@@ -277,7 +277,7 @@ fn list_recordings<C>(cx: &Context<C>) -> Outcome {
         match describe(&library, recording.id) {
             Ok(described) => recordings.push(described),
             Err(error) => {
-                eprintln!("video-prompting-mcp: skipping {}: {error}", recording.id);
+                eprintln!("contextclip-mcp: skipping {}: {error}", recording.id);
                 skipped += 1;
             }
         }
@@ -347,7 +347,7 @@ fn authorize<C: AppControl>(cx: &Context<C>, details: &RecordingDetails, content
         Ok(true) => Ok(()),
         Ok(false) => Err(format!("The user declined to share the {detail}. Nothing was disclosed.")),
         Err(error) => {
-            eprintln!("video-prompting-mcp: approval request failed: {error}");
+            eprintln!("contextclip-mcp: approval request failed: {error}");
             Err(format!(
                 "Could not ask the user to approve sharing the {detail}: {APP_UNREACHABLE}. Nothing was disclosed."
             ))
@@ -356,7 +356,7 @@ fn authorize<C: AppControl>(cx: &Context<C>, details: &RecordingDetails, content
 }
 
 /// Control-channel failures can name local paths; they are logged instead.
-const APP_UNREACHABLE: &str = "the Video Prompting app could not be reached (details are in the server log)";
+const APP_UNREACHABLE: &str = "the ContextClip app could not be reached (details are in the server log)";
 
 fn details<C>(cx: &Context<C>, id: RecordingId) -> Result<(Library, RecordingDetails), String> {
     let library = open(cx)?;
@@ -575,7 +575,7 @@ fn get_screenshot<C: AppControl>(cx: &Context<C>, args: &Value) -> Outcome {
     let at = clock(shot.media_time_ms);
     authorize(cx, &details, ShareContent::Screenshot, format!("screenshot {number} (at {at}) of \"{}\"", details.metadata.title))?;
     let png = fs::read(&shot.image).map_err(|e| {
-        eprintln!("video-prompting-mcp: cannot read {}: {e}", shot.image.display());
+        eprintln!("contextclip-mcp: cannot read {}: {e}", shot.image.display());
         format!("screenshot {number} could not be read; details are in the server log")
     })?;
     let r = shot.region;
@@ -693,7 +693,7 @@ fn get_frames<C: AppControl>(cx: &Context<C>, args: &Value) -> Outcome {
     }
     if !persisted {
         (frames, dropped) = sample_frames(&details.video, &candidates, format).map_err(|e| {
-            eprintln!("video-prompting-mcp: {e}");
+            eprintln!("contextclip-mcp: {e}");
             "the frames could not be extracted; details are in the server log".to_string()
         })?;
     }
@@ -739,7 +739,7 @@ fn get_clip<C: AppControl>(cx: &Context<C>, args: &Value) -> Outcome {
     let duration = details.metadata.duration_ms.unwrap_or(0);
     check_range(from, Some(to), duration)?;
     let plan = ClipPlan::plan(&details.video, from, to).map_err(|error| {
-        eprintln!("video-prompting-mcp: cannot cut a clip of {id}: {error}");
+        eprintln!("contextclip-mcp: cannot cut a clip of {id}: {error}");
         "The video clip could not be extracted; details are in the server log.".to_string()
     })?;
     let title = &details.metadata.title;
@@ -755,17 +755,17 @@ fn get_clip<C: AppControl>(cx: &Context<C>, args: &Value) -> Outcome {
         ),
     )?;
     let mp4 = plan.build().map_err(|error| {
-        eprintln!("video-prompting-mcp: cannot build a clip of {id}: {error}");
+        eprintln!("contextclip-mcp: cannot build a clip of {id}: {error}");
         "The video clip could not be extracted; details are in the server log.".to_string()
     })?;
-    let dir = std::env::temp_dir().join("video-prompting-clips").join(std::process::id().to_string());
+    let dir = std::env::temp_dir().join("contextclip-clips").join(std::process::id().to_string());
     fs::create_dir_all(&dir).map_err(|error| {
-        eprintln!("video-prompting-mcp: cannot create {}: {error}", dir.display());
+        eprintln!("contextclip-mcp: cannot create {}: {error}", dir.display());
         "The video clip could not be saved; details are in the server log.".to_string()
     })?;
     let path = dir.join(format!("{id}-{from}-{to}.mp4"));
     fs::write(&path, &mp4).map_err(|error| {
-        eprintln!("video-prompting-mcp: cannot write {}: {error}", path.display());
+        eprintln!("contextclip-mcp: cannot write {}: {error}", path.display());
         "The video clip could not be saved; details are in the server log.".to_string()
     })?;
     let bytes = mp4.len();
@@ -915,11 +915,11 @@ fn inline_audio<C: AppControl>(
 ) -> Outcome {
     let track = WavTrack::open(path).map_err(|error| match error {
         TrackError::Unsupported(why) => {
-            eprintln!("video-prompting-mcp: cannot cut {why}");
+            eprintln!("contextclip-mcp: cannot cut {why}");
             format!("The {label} audio track is not a WAV this server can cut (16-bit PCM or 32-bit float).")
         }
         TrackError::Io(why) => {
-            eprintln!("video-prompting-mcp: cannot read {why}");
+            eprintln!("contextclip-mcp: cannot read {why}");
             format!("the {label} audio file could not be read; details are in the server log")
         }
     })?;
@@ -944,7 +944,7 @@ fn inline_audio<C: AppControl>(
         format!("{label} audio clip of \"{title}\" {range} (about {} KB, inline 16 kHz mono WAV)", bytes.div_ceil(1024)),
     )?;
     let wav = track.clip(from, to).map_err(|error| {
-        eprintln!("video-prompting-mcp: cannot read {error}");
+        eprintln!("contextclip-mcp: cannot read {error}");
         format!("the {label} audio file could not be read; details are in the server log")
     })?;
     let id = details.metadata.id;
@@ -972,7 +972,7 @@ fn start_recording<C: AppControl>(cx: &Context<C>, args: &Value) -> Outcome {
         }))),
         Ok(false) => Ok(structured(json!({"accepted": false, "message": "The user declined; no recording was started."}))),
         Err(error) => {
-            eprintln!("video-prompting-mcp: recording request failed: {error}");
+            eprintln!("contextclip-mcp: recording request failed: {error}");
             Err(format!("Could not ask the user to start a recording: {APP_UNREACHABLE}. No recording was started."))
         }
     }

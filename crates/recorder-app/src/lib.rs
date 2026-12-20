@@ -15,6 +15,7 @@ pub mod dictation;
 pub mod hotkey;
 pub mod input_hud;
 pub mod keyframes;
+pub mod legacy;
 pub mod mapping;
 #[cfg(windows)]
 pub mod media;

@@ -1,7 +1,7 @@
 # recorder-mcp
 
-`video-prompting-mcp` is a Model Context Protocol server over stdio for the local
-Video Prompting recording library. An AI client can list and search recordings, read
+`contextclip-mcp` is a Model Context Protocol server over stdio for the local
+ContextClip recording library. An AI client can list and search recordings, read
 their metadata, ask the user to share content or start a capture, add marks during
 an approved annotated capture, and save a review.
 
@@ -48,8 +48,8 @@ official Rust SDK (`rmcp`) needs Tokio for stdio. A loop over `serde_json` is ab
 
 | Variable | Default |
 | - | - |
-| `VIDEO_PROMPTING_LIBRARY` | `%USERPROFILE%\Videos\VideoPrompting` (same as the app) |
-| `VIDEO_PROMPTING_APP` | `video-prompting.exe` next to `video-prompting-mcp.exe` |
+| `CONTEXTCLIP_LIBRARY` | `%USERPROFILE%\Videos\ContextClip` (same as the app) |
+| `CONTEXTCLIP_APP` | `contextclip.exe` next to `contextclip-mcp.exe` |
 
 ## Tools
 
@@ -149,7 +149,7 @@ from the modern per-request `_meta` clientInfo.
 
 ## App control channel (for the desktop app)
 
-The app serves a named pipe `\\.\pipe\video-prompting-control` (byte or message
+The app serves a named pipe `\\.\pipe\contextclip-control` (byte or message
 mode). For each question the server:
 
 1. Opens the pipe. If the pipe does not exist, it launches the app once and retries
@@ -227,9 +227,9 @@ answer approvals:
 ```json
 {
   "mcpServers": {
-    "video-prompting": {
-      "command": "C:\\Program Files\\VideoPrompting\\video-prompting-mcp.exe",
-      "env": { "VIDEO_PROMPTING_LIBRARY": "${USERPROFILE}\\Videos\\VideoPrompting" },
+    "contextclip": {
+      "command": "C:\\Program Files\\ContextClip\\contextclip-mcp.exe",
+      "env": { "CONTEXTCLIP_LIBRARY": "${USERPROFILE}\\Videos\\ContextClip" },
       "timeout": 300,
       "description": "Local screen recordings: list, search, share with approval, start recording, save reviews"
     }
@@ -238,9 +238,9 @@ answer approvals:
 ```
 
 You can also add it from a shell:
-`pi mcp add video-prompting -- "C:\Program Files\VideoPrompting\video-prompting-mcp.exe"`.
+`pi mcp add contextclip -- "C:\Program Files\ContextClip\contextclip-mcp.exe"`.
 Then run `pi mcp list` to check the connection. Tools appear as
-`mcp__video_prompting__<tool>`. Pi truncates text results over 20 KB, which is why
+`mcp__contextclip__<tool>`. Pi truncates text results over 20 KB, which is why
 `get_transcript` pages.
 
 ## Tests
@@ -248,7 +248,7 @@ Then run `pi mcp list` to check the connection. Tools appear as
 ```sh
 cargo test --manifest-path crates/recorder-mcp/Cargo.toml
 # Real MP4 tests (Media Foundation frame extraction and clip remux/decode):
-VIDEO_PROMPTING_SAMPLE_MP4='C:\path\to\clip.mp4' \
+CONTEXTCLIP_SAMPLE_MP4='C:\path\to\clip.mp4' \
   cargo test --manifest-path crates/recorder-mcp/Cargo.toml -- --ignored
 # Synthetic 1080p30 frame-extraction benchmark (generate clip via recorder-capture):
 RECORDER_BENCH_CLIP='C:\path\to\bench.mp4' \

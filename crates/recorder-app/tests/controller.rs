@@ -345,14 +345,14 @@ fn single_active_layer_shares_exact_pixel_buffer_without_cloning() {
 #[test]
 fn tooltip_shows_the_recording_indicator() {
     let mut h = harness();
-    assert_eq!(h.session.tooltip(), "Video Prompting: idle");
+    assert_eq!(h.session.tooltip(), "ContextClip: idle");
     h.session.handle(Request::ToggleRecording).unwrap();
-    assert_eq!(h.session.tooltip(), "Video Prompting: ● REC");
+    assert_eq!(h.session.tooltip(), "ContextClip: ● REC");
     h.session.handle(Request::ToggleFreeze).unwrap();
     h.session.handle(Request::ToggleTrail).unwrap();
-    assert_eq!(h.session.tooltip(), "Video Prompting: ● REC, canvas frozen, cursor trail");
+    assert_eq!(h.session.tooltip(), "ContextClip: ● REC, canvas frozen, cursor trail");
     h.session.handle(Request::TogglePause).unwrap();
-    assert_eq!(h.session.tooltip(), "Video Prompting: ❚❚ paused, canvas frozen, cursor trail");
+    assert_eq!(h.session.tooltip(), "ContextClip: ❚❚ paused, canvas frozen, cursor trail");
 }
 
 #[test]
@@ -411,7 +411,7 @@ fn audio_only_mode_refuses_visual_actions_and_updates_tooltip() {
     assert!(h.session.state().trail);
     h.session.handle(Request::ToggleRecording).unwrap();
     assert!(h.session.state().audio_only);
-    assert_eq!(h.session.tooltip(), "Video Prompting: ● REC (audio)");
+    assert_eq!(h.session.tooltip(), "ContextClip: ● REC (audio)");
     assert!(matches!(h.session.handle(Request::Screenshot), Err(Refusal::AudioOnly)));
     assert!(matches!(h.session.handle(Request::ToggleFreeze), Err(Refusal::AudioOnly)));
     assert!(matches!(h.session.handle(Request::ToggleTrail), Err(Refusal::AudioOnly)));
@@ -420,7 +420,7 @@ fn audio_only_mode_refuses_visual_actions_and_updates_tooltip() {
     assert!(!h.session.state().camera);
     assert!(h.session.state().input_overlay);
     h.session.handle(Request::TogglePause).unwrap();
-    assert_eq!(h.session.tooltip(), "Video Prompting: ❚❚ paused (audio)");
+    assert_eq!(h.session.tooltip(), "ContextClip: ❚❚ paused (audio)");
     assert!(matches!(h.session.handle(Request::ToggleTrail), Err(Refusal::AudioOnly)));
     assert!(matches!(h.session.handle(Request::ToggleInputOverlay), Err(Refusal::AudioOnly)));
     assert!(matches!(h.session.handle(Request::ToggleCamera), Err(Refusal::AudioOnly)));

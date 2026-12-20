@@ -78,7 +78,7 @@ function Get-TreeSnapshot {
 function Get-Backups {
     param([string]$Dir)
     if (-not (Test-Path -LiteralPath $Dir)) { return @() }
-    return @(Get-ChildItem -LiteralPath $Dir -Force -File | Where-Object { $_.Name -like '*.video-prompting-backup-*' })
+    return @(Get-ChildItem -LiteralPath $Dir -Force -File | Where-Object { $_.Name -like '*.contextclip-backup-*' })
 }
 
 function Get-LogLines {
@@ -98,8 +98,8 @@ if ($tool -eq 'cargo') {
     if ($rest -contains 'build') {
         $dir = Join-Path (Get-Location).Path 'target\release'
         New-Item -ItemType Directory -Force -Path $dir | Out-Null
-        Set-Content -LiteralPath (Join-Path $dir 'video-prompting.exe') -Value 'fake app build'
-        Set-Content -LiteralPath (Join-Path $dir 'video-prompting-mcp.exe') -Value 'fake mcp build'
+        Set-Content -LiteralPath (Join-Path $dir 'contextclip.exe') -Value 'fake app build'
+        Set-Content -LiteralPath (Join-Path $dir 'contextclip-mcp.exe') -Value 'fake mcp build'
     }
     exit 0
 }
@@ -185,8 +185,8 @@ function New-World {
         Copy-Item -LiteralPath (Join-Path $RepoRoot 'extensions') -Destination (Join-Path $w.Repo 'extensions') -Recurse
         Copy-Item -LiteralPath (Join-Path $RepoRoot 'skills') -Destination (Join-Path $w.Repo 'skills') -Recurse
         if ($Built) {
-            Write-Text (Join-Path $w.Repo 'target\release\video-prompting.exe') 'prebuilt app'
-            Write-Text (Join-Path $w.Repo 'target\release\video-prompting-mcp.exe') 'prebuilt mcp'
+            Write-Text (Join-Path $w.Repo 'target\release\contextclip.exe') 'prebuilt app'
+            Write-Text (Join-Path $w.Repo 'target\release\contextclip-mcp.exe') 'prebuilt mcp'
         }
     }
     return $w
@@ -207,7 +207,7 @@ function Invoke-World {
     $psi.CreateNoWindow = $true
     $psi.WorkingDirectory = $World.Root
     $envs = $psi.EnvironmentVariables
-    foreach ($name in @('XDG_CONFIG_HOME', 'CODEX_HOME', 'PI_CODING_AGENT_DIR', 'VIDEO_PROMPTING_APP', 'VIDEO_PROMPTING_LIBRARY', 'HOMEDRIVE', 'HOMEPATH')) {
+    foreach ($name in @('XDG_CONFIG_HOME', 'CODEX_HOME', 'PI_CODING_AGENT_DIR', 'CONTEXTCLIP_APP', 'CONTEXTCLIP_LIBRARY', 'HOMEDRIVE', 'HOMEPATH')) {
         if ($envs.ContainsKey($name)) { $envs.Remove($name) }
     }
     $envs['USERPROFILE'] = $World.Home
@@ -259,15 +259,15 @@ $settings = Get-Content -Raw -LiteralPath (Join-Path $fixture 'options.json') | 
 function Invoke-RestMethod {
     param([string]$Uri, [hashtable]$Headers, [int]$TimeoutSec)
     Add-Content -LiteralPath (Join-Path $fixture 'requests.txt') $Uri
-    if ($Uri -cne 'https://api.github.com/repos/JoseGomis299/video-prompting/releases/latest') { throw "Unexpected metadata request: $Uri" }
+    if ($Uri -cne 'https://api.github.com/repos/JoseGomis299/contextclip/releases/latest') { throw "Unexpected metadata request: $Uri" }
     if ($settings.Latest -eq 'offline') { throw 'fixture is offline' }
     [pscustomobject]@{ tag_name = $settings.Latest }
 }
 function Invoke-WebRequest {
     param([string]$Uri, [string]$OutFile, [switch]$UseBasicParsing, [hashtable]$Headers)
     Add-Content -LiteralPath (Join-Path $fixture 'requests.txt') $Uri
-    $name = $Uri -replace '^https://github\.com/JoseGomis299/video-prompting/releases/latest/download/', ''
-    if ($name -notin @('video-prompting-windows-x64.zip', 'video-prompting-windows-x64.zip.sha256')) {
+    $name = $Uri -replace '^https://github\.com/JoseGomis299/contextclip/releases/latest/download/', ''
+    if ($name -notin @('contextclip-windows-x64.zip', 'contextclip-windows-x64.zip.sha256')) {
         throw "Unexpected asset request: $Uri"
     }
     Copy-Item -LiteralPath (Join-Path $env:FAKE_CLI_STATE $name) -Destination $OutFile
@@ -359,9 +359,9 @@ try {
     $main = New-World -Cli @('claude', 'codex', 'agy', 'opencode') -Repo
     Add-ClientSeeds $main
     $mainInstaller = Join-Path $main.Repo 'scripts\install.ps1'
-    $vpRoot = Join-Path $main.Local 'video-prompting'
-    $mcpExe = Join-Path $vpRoot 'bin\video-prompting-mcp.exe'
-    $extEntry = (Join-Path $vpRoot 'extensions\pi-video-prompting\index.ts').Replace('\', '/')
+    $vpRoot = Join-Path $main.Local 'contextclip'
+    $mcpExe = Join-Path $vpRoot 'bin\contextclip-mcp.exe'
+    $extEntry = (Join-Path $vpRoot 'extensions\pi-contextclip\index.ts').Replace('\', '/')
     $originalPiMcp = Read-Text (Join-Path $main.Home '.pi\agent\mcp.json')
     $originalPiSettings = Read-Text (Join-Path $main.Home '.pi\agent\settings.json')
     $originalOpenCode = Read-Text (Join-Path $main.Home '.config\opencode\opencode.json')
@@ -373,22 +373,22 @@ try {
         Assert-Equal $script:first.Stderr '' 'redirected no-options stderr'
         Assert-True ($script:first.Stdout -match 'Done\.' -and $script:first.Stdout -notmatch 'Check for updates') 'redirected no-options run bypasses wizard'
         Assert-True ((Get-LogLines $main 'cargo') -contains 'build --workspace --release') 'cargo build --workspace --release should run'
-        Assert-Equal (Read-Text (Join-Path $vpRoot 'bin\video-prompting.exe')).Trim() 'fake app build' 'app binary installed'
+        Assert-Equal (Read-Text (Join-Path $vpRoot 'bin\contextclip.exe')).Trim() 'fake app build' 'app binary installed'
         Assert-Equal (Read-Text $mcpExe).Trim() 'fake mcp build' 'MCP binary installed'
-        Assert-True (Test-Path -LiteralPath (Join-Path $vpRoot 'extensions\pi-video-prompting\index.ts')) 'Pi extension copied'
-        Assert-True (-not (Test-Path -LiteralPath (Join-Path $vpRoot 'extensions\pi-video-prompting\extension.test.ts'))) 'test file not copied'
+        Assert-True (Test-Path -LiteralPath (Join-Path $vpRoot 'extensions\pi-contextclip\index.ts')) 'Pi extension copied'
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $vpRoot 'extensions\pi-contextclip\extension.test.ts'))) 'test file not copied'
         Assert-True (Test-Path -LiteralPath (Join-Path $vpRoot 'skills\interpret-recordings\references\recording-format.md')) 'skill copied with references'
     }
 
     Invoke-TestCase 'Pi and Gentle Shell get the MCP server and extension; unrelated settings and secrets are preserved' {
         $mcp = Read-Json (Join-Path $main.Home '.pi\agent\mcp.json')
-        Assert-Equal $mcp.mcpServers.'video-prompting'.command $mcpExe 'pi MCP command'
+        Assert-Equal $mcp.mcpServers.'contextclip'.command $mcpExe 'pi MCP command'
         Assert-Equal $mcp.mcpServers.other.env.TOKEN 'sk-pi-SECRET-456' 'unrelated pi server kept'
         $settings = Read-Json (Join-Path $main.Home '.pi\agent\settings.json')
         Assert-Equal $settings.theme 'dark' 'unrelated pi setting kept'
         Assert-Equal (@($settings.extensions) -join '|') "C:/elsewhere/ext.ts|$extEntry" 'pi extensions list'
         $gs = Read-Json (Join-Path $main.Home '.gentle-shell\agent\mcp.json')
-        Assert-Equal $gs.mcpServers.'video-prompting'.command $mcpExe 'gentle-shell MCP command'
+        Assert-Equal $gs.mcpServers.'contextclip'.command $mcpExe 'gentle-shell MCP command'
         Assert-Equal (@((Read-Json (Join-Path $main.Home '.gentle-shell\agent\settings.json')).extensions) -join '|') $extEntry 'gentle-shell extension'
         Assert-True (-not ($script:first.Combined -match 'SECRET')) 'installer output must never contain config or CLI secrets'
     }
@@ -398,24 +398,24 @@ try {
                 @((Join-Path $main.Home '.pi\agent\mcp.json'), $originalPiMcp),
                 @((Join-Path $main.Home '.pi\agent\settings.json'), $originalPiSettings),
                 @((Join-Path $main.Home '.config\opencode\opencode.json'), $originalOpenCode))) {
-            $backups = @(Get-Backups (Split-Path -Parent $pair[0]) | Where-Object { $_.Name -like "$(Split-Path -Leaf $pair[0]).video-prompting-backup-*" })
+            $backups = @(Get-Backups (Split-Path -Parent $pair[0]) | Where-Object { $_.Name -like "$(Split-Path -Leaf $pair[0]).contextclip-backup-*" })
             Assert-Equal $backups.Count 1 "one backup of $($pair[0])"
             Assert-Equal (Read-Text $backups[0].FullName) $pair[1] "backup content of $($pair[0])"
-            Assert-True ($backups[0].Name -match '\.video-prompting-backup-\d{8}-\d{6}$') "timestamped backup name: $($backups[0].Name)"
+            Assert-True ($backups[0].Name -match '\.contextclip-backup-\d{8}-\d{6}$') "timestamped backup name: $($backups[0].Name)"
         }
         Assert-Equal @(Get-Backups (Join-Path $main.Home '.gentle-shell\agent')).Count 0 'new files need no backup'
     }
 
     Invoke-TestCase 'OpenCode (V1 layout), Codex, Antigravity and Claude Code are registered with their own CLI or config' {
         $oc = Read-Json (Join-Path $main.Home '.config\opencode\opencode.json')
-        Assert-Equal $oc.mcp.'video-prompting'.type 'local' 'opencode type'
-        Assert-Equal (@($oc.mcp.'video-prompting'.command) -join '|') $mcpExe 'opencode command array'
-        Assert-Equal $oc.mcp.'video-prompting'.enabled $true 'opencode V1 enabled'
+        Assert-Equal $oc.mcp.'contextclip'.type 'local' 'opencode type'
+        Assert-Equal (@($oc.mcp.'contextclip'.command) -join '|') $mcpExe 'opencode command array'
+        Assert-Equal $oc.mcp.'contextclip'.enabled $true 'opencode V1 enabled'
         Assert-Equal $oc.theme 'system' 'opencode unrelated setting kept'
         Assert-Equal (@($oc.mcp.other.command) -join '|') 'other.exe' 'opencode unrelated server kept'
-        Assert-True ((Get-LogLines $main 'claude') -contains "mcp add --scope user video-prompting -- $mcpExe") "claude mcp add: $((Get-LogLines $main 'claude') -join ' / ')"
-        Assert-True ((Get-LogLines $main 'codex') -contains "mcp add video-prompting -- $mcpExe") "codex mcp add: $((Get-LogLines $main 'codex') -join ' / ')"
-        Assert-True ((Get-LogLines $main 'agy') -contains "mcp add video-prompting $mcpExe") "agy mcp add: $((Get-LogLines $main 'agy') -join ' / ')"
+        Assert-True ((Get-LogLines $main 'claude') -contains "mcp add --scope user contextclip -- $mcpExe") "claude mcp add: $((Get-LogLines $main 'claude') -join ' / ')"
+        Assert-True ((Get-LogLines $main 'codex') -contains "mcp add contextclip -- $mcpExe") "codex mcp add: $((Get-LogLines $main 'codex') -join ' / ')"
+        Assert-True ((Get-LogLines $main 'agy') -contains "mcp add contextclip $mcpExe") "agy mcp add: $((Get-LogLines $main 'agy') -join ' / ')"
         Assert-Equal @(Get-LogLines $main 'opencode').Count 0 'opencode CLI is not invoked'
         $skill = Join-Path $RepoRoot 'skills\interpret-recordings\SKILL.md'
         Assert-Equal (Get-Sha (Join-Path $main.Home '.agents\skills\interpret-recordings\SKILL.md')) (Get-Sha $skill) 'shared Agent Skills copy'
@@ -431,7 +431,7 @@ try {
         Assert-Equal (Get-TreeSnapshot $main.Home) $before 'home tree must be byte-identical after rerun'
         foreach ($t in @('claude', 'codex')) {
             $new = @(Get-LogLines $main $t | Select-Object -Skip $logCounts[$t])
-            Assert-Equal ($new -join ' / ') ($(if ($t -eq 'claude') { 'mcp get video-prompting' } else { 'mcp get video-prompting --json' })) "$t rerun only checks"
+            Assert-Equal ($new -join ' / ') ($(if ($t -eq 'claude') { 'mcp get contextclip' } else { 'mcp get contextclip --json' })) "$t rerun only checks"
         }
         Assert-Equal @(Get-LogLines $main 'agy').Count $logCounts['agy'] 'agy not called when already registered'
         Assert-True ($second.Combined -match 'unchanged') 'summary reports unchanged'
@@ -441,37 +441,37 @@ try {
 
     Invoke-TestCase '-No still abbreviates -NoBuild with no Cargo invocation' {
         $w = New-World -Repo -Built
-        $root = Join-Path $w.Local 'video-prompting'
+        $root = Join-Path $w.Local 'contextclip'
         $r = Invoke-World $w (Join-Path $w.Repo 'scripts\install.ps1') @('-No', '-Clients', 'none')
         Assert-Exit0 $r 'legacy -No'
         Assert-Equal $r.Stderr '' 'legacy -No stderr'
         Assert-Equal @(Get-LogLines $w 'cargo').Count 0 'Cargo was not invoked'
         $row = '{0,-14} {1,-20} {2,-15} {3}'
         $expected = @(
-            'Video Prompting installer'
+            'ContextClip installer'
             "  Install dir : $root"
             '  Clients     : (none)'
             "  Source      : build ($($w.Repo))"
             ''
             'Summary'
             ($row -f 'Client', 'Item', 'Status', 'Detail')
-            ($row -f 'install', 'video-prompting.exe', 'added', (Join-Path $root 'bin\video-prompting.exe'))
-            ($row -f 'install', 'video-prompting-mcp.exe', 'added', (Join-Path $root 'bin\video-prompting-mcp.exe'))
-            ($row -f 'install', 'Pi extension', 'added', (Join-Path $root 'extensions\pi-video-prompting'))
+            ($row -f 'install', 'contextclip.exe', 'added', (Join-Path $root 'bin\contextclip.exe'))
+            ($row -f 'install', 'contextclip-mcp.exe', 'added', (Join-Path $root 'bin\contextclip-mcp.exe'))
+            ($row -f 'install', 'Pi extension', 'added', (Join-Path $root 'extensions\pi-contextclip'))
             ($row -f 'install', 'skill', 'added', (Join-Path $root 'skills\interpret-recordings'))
-            'Done. Restart your AI clients to load the video-prompting MCP server.'
+            'Done. Restart your AI clients to load the contextclip MCP server.'
             ''
         ) -join "`n"
         Assert-Equal ($r.Stdout -replace "`r`n", "`n") $expected 'legacy -No stdout'
-        Assert-Equal (Read-Text (Join-Path $root 'bin\video-prompting.exe')) 'prebuilt app' 'reused prebuilt binary'
+        Assert-Equal (Read-Text (Join-Path $root 'bin\contextclip.exe')) 'prebuilt app' 'reused prebuilt binary'
     }
 
     Invoke-TestCase '-OmitExtensions skips only the Pi extension, including in the WhatIf plan' {
         $w = New-World -Cli @('claude', 'codex') -Repo -Built
         Add-ClientSeeds $w
         $installer = Join-Path $w.Repo 'scripts\install.ps1'
-        $root = Join-Path $w.Local 'video-prompting'
-        $mcp = Join-Path $root 'bin\video-prompting-mcp.exe'
+        $root = Join-Path $w.Local 'contextclip'
+        $mcp = Join-Path $root 'bin\contextclip-mcp.exe'
         $pi = Join-Path $w.Home '.pi\agent'
         $gentle = Join-Path $w.Home '.gentle-shell\agent'
         $piSettings = Read-Text (Join-Path $pi 'settings.json')
@@ -489,18 +489,18 @@ try {
         $r = Invoke-World $w $installer $argsForInstall
         Assert-Exit0 $r 'install without extensions'
         Assert-Equal $r.Stderr '' 'install stderr'
-        Assert-True ($r.Combined -match '(?m)^Done\. Restart your AI clients to load the video-prompting MCP server\.\r?$') 'success message'
+        Assert-True ($r.Combined -match '(?m)^Done\. Restart your AI clients to load the contextclip MCP server\.\r?$') 'success message'
         Assert-True ($r.Combined -notmatch 'Pi extension|settings\.json') 'summary excludes extension operations'
         Assert-True (-not (Test-Path -LiteralPath (Join-Path $root 'extensions'))) 'no extension directory copied'
         Assert-Equal (Read-Text (Join-Path $pi 'settings.json')) $piSettings 'existing Pi settings untouched'
         Assert-Equal @(Get-Backups $pi | Where-Object { $_.Name -like 'settings.json.*' }).Count 0 'no settings backup'
         Assert-True (-not (Test-Path -LiteralPath (Join-Path $gentle 'settings.json'))) 'no Gentle Shell settings file created'
         foreach ($agent in @($pi, $gentle)) {
-            Assert-Equal (Read-Json (Join-Path $agent 'mcp.json')).mcpServers.'video-prompting'.command $mcp "$agent MCP registration"
+            Assert-Equal (Read-Json (Join-Path $agent 'mcp.json')).mcpServers.'contextclip'.command $mcp "$agent MCP registration"
         }
-        Assert-True ((Get-LogLines $w 'claude') -contains "mcp add --scope user video-prompting -- $mcp") 'Claude MCP registration'
+        Assert-True ((Get-LogLines $w 'claude') -contains "mcp add --scope user contextclip -- $mcp") 'Claude MCP registration'
         Assert-Equal @(Get-LogLines $w 'codex').Count 0 'unselected Codex not invoked'
-        Assert-Equal (Read-Text (Join-Path $root 'bin\video-prompting.exe')) 'prebuilt app' 'app binary copied'
+        Assert-Equal (Read-Text (Join-Path $root 'bin\contextclip.exe')) 'prebuilt app' 'app binary copied'
         Assert-Equal (Read-Text $mcp) 'prebuilt mcp' 'MCP binary copied'
         $skill = 'skills\interpret-recordings\SKILL.md'
         foreach ($base in @($root, (Join-Path $w.Home '.agents'), (Join-Path $w.Home '.claude'))) {
@@ -532,13 +532,13 @@ try {
         $installer = Join-Path $w.Repo 'scripts\install.ps1'
         $r = Invoke-World $w $installer @('-NoBuild')
         Assert-Exit0 $r 'fallback install'
-        $mcp = Join-Path $w.Local 'video-prompting\bin\video-prompting-mcp.exe'
+        $mcp = Join-Path $w.Local 'contextclip\bin\contextclip-mcp.exe'
         $newToml = Read-Text (Join-Path $w.Home '.codex\config.toml')
         Assert-True ($newToml.StartsWith($toml)) 'existing TOML kept verbatim'
-        Assert-True ($newToml.Contains("[mcp_servers.video-prompting]`ncommand = `"$($mcp.Replace('\', '\\'))`"")) "TOML table appended:`n$newToml"
+        Assert-True ($newToml.Contains("[mcp_servers.contextclip]`ncommand = `"$($mcp.Replace('\', '\\'))`"")) "TOML table appended:`n$newToml"
         Assert-Equal (Read-Text (Get-Backups (Join-Path $w.Home '.codex'))[0].FullName) $toml 'TOML backup'
         $agy = Read-Json (Join-Path $w.Home '.gemini\config\mcp_config.json')
-        Assert-Equal $agy.mcpServers.'video-prompting'.command $mcp 'antigravity command'
+        Assert-Equal $agy.mcpServers.'contextclip'.command $mcp 'antigravity command'
         Assert-Equal $agy.mcpServers.other.headers.Authorization 'Bearer sk-agy-SECRET' 'antigravity unrelated server kept'
         Assert-Equal $agy.keep 1 'antigravity unrelated key kept'
         Assert-True ($r.Combined -match 'claude\s+MCP server\s+manual') "claude manual step:`n$($r.Combined)"
@@ -549,7 +549,7 @@ try {
         Assert-Exit0 (Invoke-World $w $installer @('-NoBuild')) 'fallback rerun'
         Assert-Equal (Get-TreeSnapshot $w.Home) $snapshot 'fallback rerun leaves files unchanged'
 
-        $stale = $newToml.Replace($mcp.Replace('\', '\\'), 'C:\\old\\video-prompting-mcp.exe')
+        $stale = $newToml.Replace($mcp.Replace('\', '\\'), 'C:\\old\\contextclip-mcp.exe')
         Write-Text (Join-Path $w.Home '.codex\config.toml') $stale
         $r2 = Invoke-World $w $installer @('-NoBuild', '-Clients', 'codex')
         Assert-Exit0 $r2 'entry pointing elsewhere'
@@ -562,9 +562,9 @@ try {
         Write-Text (Join-Path $w.Home '.config\opencode\opencode.json') '{"mcp":{"servers":{"other":{"type":"local","command":["o.exe"]}}}}'
         Assert-Exit0 (Invoke-World $w (Join-Path $w.Repo 'scripts\install.ps1') @('-NoBuild', '-Clients', 'opencode')) 'opencode v2'
         $oc = Read-Json (Join-Path $w.Home '.config\opencode\opencode.json')
-        Assert-Equal (@($oc.mcp.servers.'video-prompting'.command) -join '|') (Join-Path $w.Local 'video-prompting\bin\video-prompting-mcp.exe') 'V2 entry under mcp.servers'
-        Assert-True ($null -eq $oc.mcp.servers.'video-prompting'.PSObject.Properties['enabled']) 'V2 entry has no V1 enabled flag'
-        Assert-True ($null -eq $oc.mcp.PSObject.Properties['video-prompting']) 'no V1 duplicate'
+        Assert-Equal (@($oc.mcp.servers.'contextclip'.command) -join '|') (Join-Path $w.Local 'contextclip\bin\contextclip-mcp.exe') 'V2 entry under mcp.servers'
+        Assert-True ($null -eq $oc.mcp.servers.'contextclip'.PSObject.Properties['enabled']) 'V2 entry has no V1 enabled flag'
+        Assert-True ($null -eq $oc.mcp.PSObject.Properties['contextclip']) 'no V1 duplicate'
 
         $w2 = New-World -Repo -Built
         $jsonc = "{`n  // my comment`n  `"theme`": `"x`",`n}`n"
@@ -581,7 +581,7 @@ try {
         Add-ClientSeeds $w
         $piBefore = Read-Text (Join-Path $w.Home '.pi\agent\mcp.json')
         Assert-Exit0 (Invoke-World $w (Join-Path $w.Repo 'scripts\install.ps1') @('-NoBuild', '-Clients', 'codex')) 'codex only'
-        Assert-True ((Get-LogLines $w 'codex') -contains "mcp add video-prompting -- $(Join-Path $w.Local 'video-prompting\bin\video-prompting-mcp.exe')") 'codex registered'
+        Assert-True ((Get-LogLines $w 'codex') -contains "mcp add contextclip -- $(Join-Path $w.Local 'contextclip\bin\contextclip-mcp.exe')") 'codex registered'
         Assert-Equal @(Get-LogLines $w 'claude').Count 0 'claude untouched'
         Assert-Equal @(Get-LogLines $w 'agy').Count 0 'agy untouched'
         Assert-Equal (Read-Text (Join-Path $w.Home '.pi\agent\mcp.json')) $piBefore 'pi untouched'
@@ -594,13 +594,13 @@ try {
         $out = Join-Path $w.Root 'dist'
         $p = Invoke-World $w (Join-Path $w.Repo 'scripts\package-release.ps1') @('-NoBuild', '-OutputDir', $out)
         Assert-Exit0 $p 'package'
-        $zip = Join-Path $out 'video-prompting-windows-x64.zip'
+        $zip = Join-Path $out 'contextclip-windows-x64.zip'
         $sum = Read-Text "$zip.sha256"
-        Assert-Equal $sum "$(Get-Sha $zip)  video-prompting-windows-x64.zip`n" 'sha256 file format'
+        Assert-Equal $sum "$(Get-Sha $zip)  contextclip-windows-x64.zip`n" 'sha256 file format'
         Assert-Equal (Get-Sha (Join-Path $out 'install.ps1')) (Get-Sha (Join-Path $w.Repo 'scripts\install.ps1')) 'install.ps1 copied next to the zip'
         $archive = [System.IO.Compression.ZipFile]::OpenRead($zip)
         try { $names = @($archive.Entries | ForEach-Object { $_.FullName }) } finally { $archive.Dispose() }
-        foreach ($n in @('bin/video-prompting.exe', 'bin/video-prompting-mcp.exe', 'extensions/pi-video-prompting/index.ts', 'skills/interpret-recordings/SKILL.md', 'skills/interpret-recordings/references/recording-format.md', 'scripts/install-whisper.ps1', 'release.json')) {
+        foreach ($n in @('bin/contextclip.exe', 'bin/contextclip-mcp.exe', 'extensions/pi-contextclip/index.ts', 'skills/interpret-recordings/SKILL.md', 'skills/interpret-recordings/references/recording-format.md', 'scripts/install-whisper.ps1', 'release.json')) {
             Assert-True ($names -contains $n) "zip contains $n"
         }
         Assert-True (-not ($names -match 'test\.ts$')) 'zip excludes tests'
@@ -611,13 +611,13 @@ try {
         $r = Invoke-World $w (Join-Path $standalone 'install.ps1') @('-ReleaseDir', $out, '-Clients', 'none')
         Assert-Exit0 $r 'release install'
         Assert-True ($r.Combined -match 'Verified SHA-256') 'hash verified'
-        Assert-Equal (Read-Text (Join-Path $w.Local 'video-prompting\bin\video-prompting-mcp.exe')) 'prebuilt mcp' 'release binary installed'
+        Assert-Equal (Read-Text (Join-Path $w.Local 'contextclip\bin\contextclip-mcp.exe')) 'prebuilt mcp' 'release binary installed'
 
         $w2 = New-World
         $bad = Join-Path $w2.Root 'bad'
         New-Item -ItemType Directory -Path $bad -Force | Out-Null
         Copy-Item -LiteralPath $zip -Destination $bad
-        Write-Text (Join-Path $bad 'video-prompting-windows-x64.zip.sha256') (('0' * 64) + '  video-prompting-windows-x64.zip')
+        Write-Text (Join-Path $bad 'contextclip-windows-x64.zip.sha256') (('0' * 64) + '  contextclip-windows-x64.zip')
         Copy-Item -LiteralPath $InstallerPath -Destination (Join-Path $w2.Root 'install.ps1')
         $before = Get-TreeSnapshot $w2.Home
         $r2 = Invoke-World $w2 (Join-Path $w2.Root 'install.ps1') @('-ReleaseDir', $bad, '-Clients', 'all')
@@ -637,15 +637,15 @@ try {
 
         $installer = Join-Path $w.Repo 'scripts\install.ps1'
         Assert-Exit0 (Invoke-World $w $installer @('-NoBuild', '-Clients', 'pi')) 'seed clone install with default extension'
-        $vpRoot = Join-Path $w.Local 'video-prompting'
-        Write-Text (Join-Path $vpRoot 'bin\video-prompting.exe') 'old exe'
-        Write-Text (Join-Path $vpRoot 'release.json') '{"name":"video-prompting","version":"0.0.1","asset":"video-prompting-windows-x64.zip"}'
+        $vpRoot = Join-Path $w.Local 'contextclip'
+        Write-Text (Join-Path $vpRoot 'bin\contextclip.exe') 'old exe'
+        Write-Text (Join-Path $vpRoot 'release.json') '{"name":"contextclip","version":"0.0.1","asset":"contextclip-windows-x64.zip"}'
         $cargoLog = @(Get-LogLines $w 'cargo')
 
         $r = Invoke-World $w $installer @('-Update', '-ReleaseDir', $out, '-Clients', 'none')
         Assert-Exit0 $r 'update from release'
         Assert-Equal (@(Get-LogLines $w 'cargo') -join '|') ($cargoLog -join '|') 'cargo is not run by -Update inside a clone'
-        Assert-Equal (Read-Text (Join-Path $vpRoot 'bin\video-prompting.exe')) 'prebuilt app' 'release binary replaced the old install'
+        Assert-Equal (Read-Text (Join-Path $vpRoot 'bin\contextclip.exe')) 'prebuilt app' 'release binary replaced the old install'
         $meta = Read-Json (Join-Path $vpRoot 'release.json')
         Assert-Equal ([string]$meta.version) '9.9.9' 'release.json installed in the install root'
         Assert-True ($r.Combined -match 'Updating installed release 0\.0\.1 -> 9\.9\.9') "version transition reported:`n$($r.Combined)"
@@ -660,16 +660,16 @@ try {
         $conflict = Invoke-World $w $installer @('-Update', '-Source', 'build', '-Clients', 'none')
         Assert-True ($conflict.ExitCode -ne 0 -and $conflict.Combined -match 'cannot be combined with -Source build') "-Update -Source build rejected:`n$($conflict.Combined)"
 
-        $extension = Join-Path $vpRoot 'extensions\pi-video-prompting\index.ts'
+        $extension = Join-Path $vpRoot 'extensions\pi-contextclip\index.ts'
         $settings = Join-Path $w.Home '.pi\agent\settings.json'
         $savedSettings = Read-Text $settings
         Write-Text $extension 'previously installed extension'
-        Write-Text (Join-Path $vpRoot 'bin\video-prompting.exe') 'previously installed app'
+        Write-Text (Join-Path $vpRoot 'bin\contextclip.exe') 'previously installed app'
         $r3 = Invoke-World $w $installer @('-Update', '-ReleaseDir', $out, '-Clients', 'pi', '-OmitExtensions')
         Assert-Exit0 $r3 'update with extension opt-out'
         Assert-Equal $r3.Stderr '' 'update stderr'
         Assert-True ($r3.Combined -notmatch 'Pi extension|settings\.json') 'update summary excludes extension operations'
-        Assert-Equal (Read-Text (Join-Path $vpRoot 'bin\video-prompting.exe')) 'prebuilt app' 'release app updated'
+        Assert-Equal (Read-Text (Join-Path $vpRoot 'bin\contextclip.exe')) 'prebuilt app' 'release app updated'
         Assert-Equal (Read-Text $extension) 'previously installed extension' 'existing extension file left intact'
         Assert-Equal (Read-Text $settings) $savedSettings 'existing extension registration left intact'
 
@@ -684,7 +684,7 @@ try {
         $w = New-World -Repo -Built
         $installer = Join-Path $w.Repo 'scripts\install.ps1'
         $before = Get-TreeSnapshot $w.Root
-        foreach ($bad in @('C:\', $w.Home, $w.Local, (Join-Path $w.Local 'vp&calc'), 'relative\dir', (Join-Path $env:SystemRoot 'video-prompting'))) {
+        foreach ($bad in @('C:\', $w.Home, $w.Local, (Join-Path $w.Local 'vp&calc'), 'relative\dir', (Join-Path $env:SystemRoot 'contextclip'))) {
             $r = Invoke-World $w $installer @('-NoBuild', '-Clients', 'none', '-InstallDir', $bad)
             Assert-True ($r.ExitCode -ne 0) "must refuse '$bad'"
             Assert-True ($r.Combined -match 'Refusing unsafe install path') "refusal message for '$bad':`n$($r.Combined)"
@@ -699,12 +699,12 @@ try {
         Write-Text (Join-Path $custom 'skills\other-skill\SKILL.md') 'other skill'
         $installer = Join-Path $w.Repo 'scripts\install.ps1'
         Assert-Exit0 (Invoke-World $w $installer @('-NoBuild', '-Clients', 'none', '-InstallDir', $custom)) 'custom install'
-        Assert-True (Test-Path -LiteralPath (Join-Path $custom 'bin\video-prompting-mcp.exe')) 'installed into the custom dir'
+        Assert-True (Test-Path -LiteralPath (Join-Path $custom 'bin\contextclip-mcp.exe')) 'installed into the custom dir'
         $r = Invoke-World $w $installer @('-Uninstall', '-Clients', 'none', '-InstallDir', $custom)
         Assert-Exit0 $r 'custom uninstall'
         Assert-Equal (Read-Text (Join-Path $custom 'bin\user-tool.exe')) 'user tool' 'user binary kept'
         Assert-Equal (Read-Text (Join-Path $custom 'skills\other-skill\SKILL.md')) 'other skill' 'user skill kept'
-        foreach ($gone in @('bin\video-prompting.exe', 'bin\video-prompting-mcp.exe', 'extensions\pi-video-prompting', 'skills\interpret-recordings')) {
+        foreach ($gone in @('bin\contextclip.exe', 'bin\contextclip-mcp.exe', 'extensions\pi-contextclip', 'skills\interpret-recordings')) {
             Assert-True (-not (Test-Path -LiteralPath (Join-Path $custom $gone))) "$gone removed"
         }
         Assert-True (-not (Test-Path -LiteralPath (Join-Path $custom 'extensions'))) 'extensions folder the installer created is removed once empty'
@@ -717,12 +717,12 @@ try {
         $evilName = 'vp-evil-' + [Guid]::NewGuid().ToString('N') + '.txt'
         $slip = Join-Path $w.Root 'slip'
         New-Item -ItemType Directory -Path $slip -Force | Out-Null
-        $zip = Join-Path $slip 'video-prompting-windows-x64.zip'
+        $zip = Join-Path $slip 'contextclip-windows-x64.zip'
         $fs = [System.IO.File]::Open($zip, [System.IO.FileMode]::CreateNew)
         try {
             $archive = New-Object System.IO.Compression.ZipArchive($fs, [System.IO.Compression.ZipArchiveMode]::Create, $false)
             try {
-                foreach ($n in @('bin/video-prompting.exe', 'bin/video-prompting-mcp.exe', 'extensions/pi-video-prompting/index.ts', 'skills/interpret-recordings/SKILL.md', "../../$evilName")) {
+                foreach ($n in @('bin/contextclip.exe', 'bin/contextclip-mcp.exe', 'extensions/pi-contextclip/index.ts', 'skills/interpret-recordings/SKILL.md', "../../$evilName")) {
                     $s = $archive.CreateEntry($n).Open()
                     try { $b = [System.Text.Encoding]::UTF8.GetBytes('x'); $s.Write($b, 0, $b.Length) } finally { $s.Dispose() }
                 }
@@ -730,7 +730,7 @@ try {
             finally { $archive.Dispose() }
         }
         finally { $fs.Dispose() }
-        Write-Text "$zip.sha256" "$(Get-Sha $zip)  video-prompting-windows-x64.zip`n"
+        Write-Text "$zip.sha256" "$(Get-Sha $zip)  contextclip-windows-x64.zip`n"
         $before = Get-TreeSnapshot $w.Home
         $r = Invoke-World $w (Join-Path $w.Root 'install.ps1') @('-ReleaseDir', $slip, '-Clients', 'all')
         Assert-True ($r.ExitCode -ne 0) 'Zip Slip archive must fail'
@@ -748,17 +748,17 @@ try {
         Assert-Equal (Get-TreeSnapshot $w.Home) $before 'nothing installed or registered without a checksum'
     }
 
-    Invoke-TestCase 'A user-owned video-prompting MCP entry with another command is kept on install and uninstall' {
+    Invoke-TestCase 'A user-owned contextclip MCP entry with another command is kept on install and uninstall' {
         $w = New-World -Cli @('claude') -Repo -Built
-        $foreign = 'C:\dev\vp\video-prompting-mcp.exe'
+        $foreign = 'C:\dev\vp\contextclip-mcp.exe'
         $foreignJson = $foreign.Replace('\', '\\')
         $piMcp = Join-Path $w.Home '.pi\agent\mcp.json'
         $ocPath = Join-Path $w.Home '.config\opencode\opencode.json'
         $tomlPath = Join-Path $w.Home '.codex\config.toml'
-        Write-Text $piMcp "{`"mcpServers`":{`"video-prompting`":{`"command`":`"$foreignJson`"}}}"
-        Write-Text $ocPath "{`"mcp`":{`"video-prompting`":{`"type`":`"local`",`"command`":[`"$foreignJson`"]}}}"
-        Write-Text $tomlPath "[mcp_servers.video-prompting]`ncommand = `"$foreignJson`"`n"
-        Write-Text (Join-Path $w.State 'claude.servers.json') "{`"mcpServers`":{`"video-prompting`":{`"command`":`"$foreignJson`"}}}"
+        Write-Text $piMcp "{`"mcpServers`":{`"contextclip`":{`"command`":`"$foreignJson`"}}}"
+        Write-Text $ocPath "{`"mcp`":{`"contextclip`":{`"type`":`"local`",`"command`":[`"$foreignJson`"]}}}"
+        Write-Text $tomlPath "[mcp_servers.contextclip]`ncommand = `"$foreignJson`"`n"
+        Write-Text (Join-Path $w.State 'claude.servers.json') "{`"mcpServers`":{`"contextclip`":{`"command`":`"$foreignJson`"}}}"
         $files = @($piMcp, $ocPath, $tomlPath, (Join-Path $w.State 'claude.servers.json'))
         $original = @($files | ForEach-Object { Read-Text $_ })
         $installer = Join-Path $w.Repo 'scripts\install.ps1'
@@ -783,7 +783,7 @@ try {
             Assert-Equal $r.ExitCode 0 "$redirect redirection exit: $($r.Stderr)"
             Assert-Equal $r.Stderr '' "$redirect redirection stderr"
             Assert-Equal $r.Requests '' 'no metadata or asset requests'
-            $expected = 'Done. Restart your AI clients to load the video-prompting MCP server.'
+            $expected = 'Done. Restart your AI clients to load the contextclip MCP server.'
             if ($redirect -eq 'Output') {
                 Assert-Equal $r.Redirected '' 'success stream log is empty (host output is not redirected)'
                 $output = $r.Stdout
@@ -795,7 +795,7 @@ try {
             Assert-True ($output -match ('(?m)^' + [regex]::Escape($expected) + '\r?$')) "missing completion for $redirect redirection; host output: $($r.Stdout)"
             Assert-True (($r.Stdout + $r.Redirected) -notmatch 'Check for updates|Cancelled\.') 'wizard never opens'
             Assert-Equal ((Get-LogLines $w 'cargo') -join '|') 'build --workspace --release' 'Cargo ran exactly once'
-            $app = Join-Path $w.Local 'video-prompting\bin\video-prompting.exe'
+            $app = Join-Path $w.Local 'contextclip\bin\contextclip.exe'
             Assert-Equal (Read-Text $app).Trim() 'fake app build' 'normal install output was written'
         }
     }
@@ -805,8 +805,8 @@ try {
         Add-ClientSeeds $w
         $package = Invoke-World $w (Join-Path $w.Repo 'scripts\package-release.ps1') @('-NoBuild', '-OutputDir', $w.State)
         Assert-Exit0 $package 'package update fixture'
-        $root = Join-Path $w.Local 'video-prompting'
-        $app = Join-Path $root 'bin\video-prompting.exe'
+        $root = Join-Path $w.Local 'contextclip'
+        $app = Join-Path $root 'bin\contextclip.exe'
         $meta = Join-Path $root 'release.json'
         $pi = Join-Path $w.Home '.pi\agent'
         $open = Join-Path $w.Home '.config\opencode\opencode.json'
@@ -826,7 +826,7 @@ try {
             Assert-Equal (Get-TreeSnapshot $w.Root) $before 'cancel preserves full fixture'
         }
 
-        $metadataUrl = 'https://api.github.com/repos/JoseGomis299/video-prompting/releases/latest'
+        $metadataUrl = 'https://api.github.com/repos/JoseGomis299/contextclip/releases/latest'
         $checkInput = "3" + [char]10
         foreach ($case in @(
             @{ Installed = ''; Latest = 'v9.9.9'; Expected = 'Not installed. Latest release: v9.9.9.' },
@@ -863,14 +863,14 @@ try {
             $r.Stdout -match 'Whisper     : skip' -and $r.Stdout -match 'Source      : local build') 'review shows effective choices'
         Assert-Equal $r.Requests '' 'guided build needs no network in fixture'
         Assert-Equal (Read-Text $app).Trim() 'fake app build' 'build is default in clone'
-        Assert-Equal (Read-Json (Join-Path $pi 'mcp.json')).mcpServers.'video-prompting'.command (Join-Path $root 'bin\video-prompting-mcp.exe') 'selected Pi MCP applied'
+        Assert-Equal (Read-Json (Join-Path $pi 'mcp.json')).mcpServers.'contextclip'.command (Join-Path $root 'bin\contextclip-mcp.exe') 'selected Pi MCP applied'
         Assert-Equal (Read-Text $open) $openOriginal 'unselected detected client untouched'
         Assert-Equal (Read-Text (Join-Path $pi 'settings.json')) $settings 'extension setting left unchanged'
         Assert-True (-not (Test-Path -LiteralPath (Join-Path $root 'extensions'))) 'extension files omitted'
         Assert-Equal (Read-Text $keptModel) 'previous model' 'skipping Whisper preserves existing model'
         Assert-Equal @(Get-LogLines $w 'whisper').Count 0 'skipping Whisper does not invoke setup'
 
-        $assetUrl = 'https://github.com/JoseGomis299/video-prompting/releases/latest/download/video-prompting-windows-x64.zip'
+        $assetUrl = 'https://github.com/JoseGomis299/contextclip/releases/latest/download/contextclip-windows-x64.zip'
         foreach ($model in @('tiny', 'small', 'turbo')) {
             $bootstrap = $model -eq 'turbo'
             $action = if ($bootstrap) { '1' } else { '2' }
@@ -884,9 +884,9 @@ try {
             Assert-Equal @(Get-LogLines $w 'cargo').Count 1 'updates bypass cargo'
             Assert-Equal @(Get-LogLines $w 'whisper')[-1] "-Model $model -Backend auto" 'selected Whisper arguments'
         }
-        $installedMcp = Join-Path $root 'bin\video-prompting-mcp.exe'
-        Assert-Equal (Read-Json $open).mcp.'video-prompting'.command[0] $installedMcp 'detected OpenCode MCP applied'
-        $extIndex = Join-Path $root 'extensions\pi-video-prompting\index.ts'
+        $installedMcp = Join-Path $root 'bin\contextclip-mcp.exe'
+        Assert-Equal (Read-Json $open).mcp.'contextclip'.command[0] $installedMcp 'detected OpenCode MCP applied'
+        $extIndex = Join-Path $root 'extensions\pi-contextclip\index.ts'
         Assert-True (Test-Path -LiteralPath $extIndex) 'extension installed when requested'
         Assert-True ((Read-Json (Join-Path $pi 'settings.json')).extensions -contains $extIndex.Replace('\', '/')) 'extension registered with Pi'
 
@@ -936,15 +936,15 @@ try {
         $r = Invoke-World $main $mainInstaller @('-Uninstall')
         Assert-Exit0 $r 'uninstall'
         $mcp = Read-Json (Join-Path $main.Home '.pi\agent\mcp.json')
-        Assert-True ($null -eq $mcp.mcpServers.PSObject.Properties['video-prompting']) 'pi MCP entry removed'
+        Assert-True ($null -eq $mcp.mcpServers.PSObject.Properties['contextclip']) 'pi MCP entry removed'
         Assert-Equal $mcp.mcpServers.other.env.TOKEN 'sk-pi-SECRET-456' 'pi unrelated server kept'
         Assert-Equal (@((Read-Json (Join-Path $main.Home '.pi\agent\settings.json')).extensions) -join '|') 'C:/elsewhere/ext.ts' 'pi extension entry removed'
         $oc = Read-Json (Join-Path $main.Home '.config\opencode\opencode.json')
-        Assert-True ($null -eq $oc.mcp.PSObject.Properties['video-prompting']) 'opencode entry removed'
+        Assert-True ($null -eq $oc.mcp.PSObject.Properties['contextclip']) 'opencode entry removed'
         Assert-True ($null -ne $oc.mcp.PSObject.Properties['other']) 'opencode unrelated server kept'
-        Assert-True ((Get-LogLines $main 'claude') -contains 'mcp remove video-prompting --scope user') 'claude remove'
-        Assert-True ((Get-LogLines $main 'codex') -contains 'mcp remove video-prompting') 'codex remove'
-        Assert-True ((Get-LogLines $main 'agy') -contains 'mcp remove video-prompting') 'agy remove'
+        Assert-True ((Get-LogLines $main 'claude') -contains 'mcp remove contextclip --scope user') 'claude remove'
+        Assert-True ((Get-LogLines $main 'codex') -contains 'mcp remove contextclip') 'codex remove'
+        Assert-True ((Get-LogLines $main 'agy') -contains 'mcp remove contextclip') 'agy remove'
         Assert-True (-not (Test-Path -LiteralPath (Join-Path $main.Home '.agents\skills\interpret-recordings'))) 'shared skill removed'
         Assert-True (-not (Test-Path -LiteralPath (Join-Path $main.Home '.claude\skills\interpret-recordings'))) 'claude skill removed'
         Assert-True (-not (Test-Path -LiteralPath (Join-Path $vpRoot 'bin'))) 'binaries removed'

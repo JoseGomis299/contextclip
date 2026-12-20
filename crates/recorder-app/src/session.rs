@@ -157,18 +157,18 @@ impl Default for StartPlan {
     }
 }
 
-/// The library folder: `library` (`VIDEO_PROMPTING_LIBRARY`) when set, else
-/// `<home>\Videos\VideoPrompting` (`%USERPROFILE%`), as the MCP server does.
+/// The library folder: `library` (`CONTEXTCLIP_LIBRARY`) when set, else
+/// `<home>\Videos\ContextClip` (`%USERPROFILE%`), as the MCP server does.
 pub fn library_root(library: Option<OsString>, home: Option<OsString>) -> PathBuf {
     match library.filter(|root| !root.is_empty()) {
         Some(root) => PathBuf::from(root),
-        None => PathBuf::from(home.unwrap_or_default()).join("Videos").join("VideoPrompting"),
+        None => PathBuf::from(home.unwrap_or_default()).join("Videos").join("ContextClip"),
     }
 }
 
 /// [`library_root`] from this process's environment.
 pub fn library_root_from_env() -> PathBuf {
-    library_root(std::env::var_os("VIDEO_PROMPTING_LIBRARY"), std::env::var_os("USERPROFILE"))
+    library_root(std::env::var_os("CONTEXTCLIP_LIBRARY"), std::env::var_os("USERPROFILE"))
 }
 
 /// What to start recording.
@@ -455,7 +455,7 @@ impl<M: Media> RecordingSession<M> {
     ) -> Decision {
         let Some(days) = days else {
             return Decision::Failed(
-                "Retention is off. Set [library] retention_days in config.toml and restart Video Prompting.".into()
+                "Retention is off. Set [library] retention_days in config.toml and restart ContextClip.".into()
             );
         };
         let busy = || self.active.is_some() || self.coordinator.has_in_flight();
@@ -481,7 +481,7 @@ impl<M: Media> RecordingSession<M> {
         }
         if ids.len() > MAX_DISPLAYED_CANDIDATES {
             return Decision::Failed(
-                "Too many candidates to display safely. Increase retention_days, restart Video Prompting, and try again.".into()
+                "Too many candidates to display safely. Increase retention_days, restart ContextClip, and try again.".into()
             );
         }
         let prompt = format!(
@@ -920,7 +920,7 @@ impl<M: Media> RecordingSession<M> {
 
     /// Tray tooltip, carrying the recording indicator.
     pub fn tooltip(&self) -> String {
-        let mut text = String::from("Video Prompting: ");
+        let mut text = String::from("ContextClip: ");
         text.push_str(match (self.state.phase, self.state.audio_only) {
             (Phase::Idle, _) => "idle",
             (Phase::Recording, true) => "● REC (audio)",

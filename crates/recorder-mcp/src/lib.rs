@@ -1,4 +1,4 @@
-//! MCP stdio server for the Video Prompting recording library.
+//! MCP stdio server for the ContextClip recording library.
 //!
 //! One JSON-RPC message per line on stdin/stdout; logs go to stderr only.
 //! Dual-era: answers the legacy `initialize` handshake (2025-11-25 and
@@ -22,7 +22,7 @@ use std::cell::RefCell;
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 
-pub const SERVER_NAME: &str = "video-prompting";
+pub const SERVER_NAME: &str = "contextclip";
 /// Modern revisions: version carried on every request in `_meta`.
 pub const MODERN_VERSIONS: &[&str] = &["2026-07-28"];
 /// Legacy revisions negotiated by `initialize`, newest first.
@@ -225,7 +225,7 @@ fn prompts_list() -> Value {
     json!([
         {
             "name": "review_recording",
-            "description": "Guided workflow to analyze a Video Prompting recording using metadata, transcript, click/keystroke events, screenshots, and targeted frames, then save one timestamped review.",
+            "description": "Guided workflow to analyze a ContextClip recording using metadata, transcript, click/keystroke events, screenshots, and targeted frames, then save one timestamped review.",
             "arguments": [
                 {
                     "name": "id",
@@ -272,7 +272,7 @@ fn prompts_get(params: &Value) -> Result<Value, RpcError> {
     let text = format!("Review {target} following these steps:\n\n{}", interpretation_guide());
     Ok(json!({
         "resultType": "complete",
-        "description": "Guided Video Prompting recording review",
+        "description": "Guided ContextClip recording review",
         "messages": [
             {
                 "role": "user",
@@ -283,7 +283,7 @@ fn prompts_get(params: &Value) -> Result<Value, RpcError> {
 }
 
 fn server_info() -> Value {
-    json!({"name": SERVER_NAME, "title": "Video Prompting", "version": env!("CARGO_PKG_VERSION")})
+    json!({"name": SERVER_NAME, "title": "ContextClip", "version": env!("CARGO_PKG_VERSION")})
 }
 
 fn supported_versions() -> Vec<&'static str> {

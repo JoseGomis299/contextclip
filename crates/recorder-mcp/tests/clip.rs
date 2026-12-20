@@ -161,7 +161,7 @@ fn recording(
 
 fn clip_path(id: &RecordingId, from: u64, to: u64) -> PathBuf {
     std::env::temp_dir()
-        .join("video-prompting-clips")
+        .join("contextclip-clips")
         .join(std::process::id().to_string())
         .join(format!("{id}-{from}-{to}.mp4"))
 }
@@ -526,7 +526,7 @@ fn declined_or_unreachable_clip_discloses_nothing() {
         assert_eq!(reply["content"].as_array().unwrap().len(), 1, "{reply}");
         assert_eq!(reply["content"][0]["type"], "text");
         assert!(!reply.to_string().contains("blob"), "{reply}");
-        assert!(!reply.to_string().contains("video-prompting-clips"), "{reply}");
+        assert!(!reply.to_string().contains("contextclip-clips"), "{reply}");
 
         let requests = app.requests.borrow();
         let ControlRequest::AuthorizeShare { content, detail, .. } = &requests[0] else {

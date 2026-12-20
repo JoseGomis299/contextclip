@@ -1,13 +1,13 @@
 ---
 name: interpret-recordings
-description: "Triggers: Video Prompting recording, screen or audio recording review, analyze my recording, /rec attachment, video-prompting MCP, último video. Interpret narration, events, screenshots, and video."
+description: "Triggers: ContextClip recording, screen or audio recording review, analyze my recording, /rec attachment, contextclip MCP, último video. Interpret narration, events, screenshots, and video."
 license: Apache-2.0
 metadata:
   author: "joseg"
-  version: "0.2.2"
+  version: "0.3.0"
 ---
 
-Interpret local screen and audio-only recordings made with Video Prompting. Apply the same rules to `/rec` attachments and MCP reviews.
+Interpret local screen and audio-only recordings made with ContextClip. Apply the same rules to `/rec` attachments and MCP reviews.
 
 ## Hard rules
 

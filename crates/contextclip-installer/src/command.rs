@@ -2,7 +2,7 @@
 
 use std::{fs, path::{Path, PathBuf}};
 
-pub const EXE: &str = "video-prompting.exe";
+pub const EXE: &str = "contextclip.exe";
 pub const COMMAND_DIR: &str = "command";
 
 pub trait PathStore {
@@ -38,7 +38,7 @@ pub fn activate_with(root: &Path, executable: &Path, store: &mut dyn PathStore) 
         if target.exists() { fs::remove_file(&target).map_err(|error| format!("{}: {error}", target.display()))?; }
         fs::rename(&staging, &target).map_err(|error| format!("{}: {error}", target.display()))?;
     }
-    let mut messages = vec![format!("command: video-prompting ({})", target.display())];
+    let mut messages = vec![format!("command: contextclip ({})", target.display())];
     let dir_text = dir.to_string_lossy();
     if let Some(updated) = append_path(store.read()?.as_deref(), &dir_text) {
         store.write(&updated)?;
@@ -135,7 +135,7 @@ mod tests {
 
     #[test]
     fn path_addition_preserves_existing_entries_and_is_idempotent() {
-        let dir = r"C:\Users\Demo\AppData\Local\video-prompting\command";
+        let dir = r"C:\Users\Demo\AppData\Local\contextclip\command";
         assert_eq!(append_path(None, dir).as_deref(), Some(dir));
         assert_eq!(append_path(Some("C:\\Tools;"), dir).as_deref(), Some(format!("C:\\Tools;{dir}").as_str()));
         assert_eq!(append_path(Some(&format!("\"{dir}\"")), dir), None);
@@ -146,7 +146,7 @@ mod tests {
     #[test]
     fn activation_copies_once_and_updates_path_once() {
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("video-prompting");
+        let root = tmp.path().join("contextclip");
         let exe = tmp.path().join("download").join("installer.exe");
         fs::create_dir_all(exe.parent().unwrap()).unwrap();
         fs::write(&exe, b"native executable").unwrap();
@@ -167,7 +167,7 @@ mod tests {
     #[test]
     fn command_directory_is_separate_from_recorder_bin() {
         let root = Path::new("root");
-        assert_eq!(EXE, "video-prompting.exe");
+        assert_eq!(EXE, "contextclip.exe");
         assert_ne!(command_dir(root), root.join("bin"));
     }
 }

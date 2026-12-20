@@ -1,6 +1,6 @@
-# Recording format (Video Prompting)
+# Recording format (ContextClip)
 
-Library root: `VIDEO_PROMPTING_LIBRARY`, default `%USERPROFILE%\Videos\VideoPrompting`. One folder per recording, named by its 32-hex id.
+Library root: `CONTEXTCLIP_LIBRARY`, default `%USERPROFILE%\Videos\ContextClip`. One folder per recording, named by its 32-hex id.
 
 | File | Content |
 |---|---|

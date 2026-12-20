@@ -5,15 +5,15 @@
 .DESCRIPTION
     Builds with the documented `cargo build --workspace --release` (skip with -NoBuild), then writes:
 
-      <OutputDir>\video-prompting-installer.exe
-      <OutputDir>\video-prompting-installer.exe.sha256
-      <OutputDir>\video-prompting-windows-x64.zip
-      <OutputDir>\video-prompting-windows-x64.zip.sha256   ("<sha256>  video-prompting-windows-x64.zip")
+      <OutputDir>\contextclip-installer.exe
+      <OutputDir>\contextclip-installer.exe.sha256
+      <OutputDir>\contextclip-windows-x64.zip
+      <OutputDir>\contextclip-windows-x64.zip.sha256   ("<sha256>  contextclip-windows-x64.zip")
       <OutputDir>\install.ps1                              (copy of scripts\install.ps1)
 
     Zip layout:
-      bin\video-prompting.exe, bin\video-prompting-mcp.exe
-      extensions\pi-video-prompting\*   (without *.test.ts)
+      bin\contextclip.exe, bin\contextclip-mcp.exe
+      extensions\pi-contextclip\*   (without *.test.ts)
       skills\interpret-recordings\*
       scripts\install-whisper.ps1
       release.json                      ({ "name", "version", "asset" })
@@ -40,10 +40,10 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-$assetName = 'video-prompting-windows-x64.zip'
+$assetName = 'contextclip-windows-x64.zip'
 $repoRoot = Split-Path -Parent $PSScriptRoot
 if (-not (Test-Path -LiteralPath (Join-Path $repoRoot 'crates\recorder-app\Cargo.toml') -PathType Leaf)) {
-    throw "Run this script from a Video Prompting clone (expected $repoRoot\crates\recorder-app\Cargo.toml)."
+    throw "Run this script from a ContextClip clone (expected $repoRoot\crates\recorder-app\Cargo.toml)."
 }
 if ([string]::IsNullOrWhiteSpace($OutputDir)) { $OutputDir = Join-Path $repoRoot 'target\package' }
 $OutputDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDir)
@@ -71,12 +71,12 @@ $version = if ($cargoToml -match '(?m)^\s*version\s*=\s*"([^"]+)"') { $Matches[1
 
 # Relative path inside the zip -> source file.
 $entries = [ordered]@{}
-foreach ($exe in @('video-prompting.exe', 'video-prompting-mcp.exe')) {
+foreach ($exe in @('contextclip.exe', 'contextclip-mcp.exe')) {
     $path = Join-Path $repoRoot "target\release\$exe"
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing $path; build the release first." }
     $entries["bin/$exe"] = $path
 }
-foreach ($dir in @('extensions\pi-video-prompting', 'skills\interpret-recordings')) {
+foreach ($dir in @('extensions\pi-contextclip', 'skills\interpret-recordings')) {
     $full = Join-Path $repoRoot $dir
     $root = [System.IO.Path]::GetFullPath($full).TrimEnd('\') + '\'
     foreach ($f in @(Get-ChildItem -LiteralPath $full -File -Recurse | Sort-Object FullName)) {
@@ -100,7 +100,7 @@ try {
         foreach ($name in $entries.Keys) {
             [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $entries[$name], $name, [System.IO.Compression.CompressionLevel]::Optimal)
         }
-        $meta = [ordered]@{ name = 'video-prompting'; version = $version; asset = $assetName } | ConvertTo-Json
+        $meta = [ordered]@{ name = 'contextclip'; version = $version; asset = $assetName } | ConvertTo-Json
         $entry = $zip.CreateEntry('release.json')
         $writer = New-Object System.IO.StreamWriter($entry.Open(), (New-Object System.Text.UTF8Encoding($false)))
         try { $writer.Write($meta) } finally { $writer.Dispose() }
@@ -115,7 +115,7 @@ finally {
 
 $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $zipPath).Hash.ToLowerInvariant()
 [System.IO.File]::WriteAllText($sumPath, "$hash  $assetName`n", (New-Object System.Text.UTF8Encoding($false)))
-$nativeName = 'video-prompting-installer.exe'
+$nativeName = 'contextclip-installer.exe'
 $nativeOut = Join-Path $OutputDir $nativeName
 Copy-Item -LiteralPath (Join-Path $repoRoot "target\release\$nativeName") -Destination $nativeOut -Force
 $nativeHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $nativeOut).Hash.ToLowerInvariant()
@@ -123,7 +123,7 @@ $nativeHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $nativeOut).Hash.ToLo
 $installerOut = Join-Path $OutputDir 'install.ps1'
 Copy-Item -LiteralPath (Join-Path $repoRoot 'scripts\install.ps1') -Destination $installerOut -Force
 
-Write-Host "Packaged video-prompting $version"
+Write-Host "Packaged contextclip $version"
 Write-Host "  $zipPath"
 Write-Host "  $sumPath"
 Write-Host "  $installerOut"

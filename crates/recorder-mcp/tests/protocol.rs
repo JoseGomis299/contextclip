@@ -135,7 +135,7 @@ fn initialize_echoes_a_supported_version_and_identifies_the_server() {
     assert_eq!(replies[0]["id"], 1);
     assert_eq!(result["protocolVersion"], "2025-11-25");
     assert_eq!(result["serverInfo"], json!({
-        "name": "video-prompting", "title": "Video Prompting", "version": env!("CARGO_PKG_VERSION")
+        "name": "contextclip", "title": "ContextClip", "version": env!("CARGO_PKG_VERSION")
     }));
     assert_eq!(result["capabilities"], json!({"tools": {}, "prompts": {}}));
     let (_, body) = skill_parts();
@@ -172,7 +172,7 @@ fn server_discover_lists_versions_and_rejects_unsupported_request_versions() {
     assert!(versions.contains(&json!("2026-07-28")) && versions.contains(&json!("2025-11-25")));
     assert_eq!(discovered["capabilities"], json!({"tools": {}, "prompts": {}}));
     assert_eq!(discovered["_meta"]["io.modelcontextprotocol/serverInfo"], json!({
-        "name": "video-prompting", "title": "Video Prompting", "version": env!("CARGO_PKG_VERSION")
+        "name": "contextclip", "title": "ContextClip", "version": env!("CARGO_PKG_VERSION")
     }));
     let (_, body) = skill_parts();
     let instructions = discovered["instructions"].as_str().unwrap().replace("\r\n", "\n");
@@ -807,7 +807,7 @@ fn annotated_capture_dispatches_exact_fields_and_returns_only_metadata() {
 #[test]
 fn annotated_capture_declines_unavailable_or_mismatched_results() {
     let root = TempRoot::new();
-    let unconfirmed = capture_error("The Video Prompting app did not confirm the annotated capture request (details are in the server log).");
+    let unconfirmed = capture_error("The ContextClip app did not confirm the annotated capture request (details are in the server log).");
     let legacy = FakeApp::answering(Ok(true));
     let start = json!({"kind": "screenshot", "description": "checkout"});
     assert_eq!(call(root.path(), &legacy, START, start.clone()), unconfirmed);
@@ -915,13 +915,13 @@ fn frame_requests_are_bounded_and_spread_over_the_range() {
 #[test]
 fn an_unreachable_app_fails_closed() {
     let control = recorder_mcp::PipeControl::new(
-        format!(r"\\.\pipe\video-prompting-test-absent-{}", std::process::id()),
-        Some(std::env::temp_dir().join("no-such-video-prompting-app.exe")),
+        format!(r"\\.\pipe\contextclip-test-absent-{}", std::process::id()),
+        Some(std::env::temp_dir().join("no-such-contextclip-app.exe")),
     )
     .with_launch_wait(Duration::from_millis(300));
     let answer = control.request(&ControlRequest::RequestRecording { client: "pi".into(), description: "x".into() });
     let error = answer.unwrap_err();
-    assert!(error.contains("no-such-video-prompting-app.exe"), "{error}");
+    assert!(error.contains("no-such-contextclip-app.exe"), "{error}");
 }
 
 #[test]
@@ -929,8 +929,8 @@ fn the_binary_speaks_only_json_rpc_on_stdout() {
     use std::io::Write;
     use std::process::{Command, Stdio};
     let root = TempRoot::new();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_video-prompting-mcp"));
-    Command::env(&mut command, "VIDEO_PROMPTING_LIBRARY", root.path());
+    let mut command = Command::new(env!("CARGO_BIN_EXE_contextclip-mcp"));
+    Command::env(&mut command, "CONTEXTCLIP_LIBRARY", root.path());
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -945,7 +945,7 @@ fn the_binary_speaks_only_json_rpc_on_stdout() {
     let lines: Vec<Value> = String::from_utf8(output.stdout).unwrap().lines()
         .map(|l| serde_json::from_str(l).unwrap()).collect();
     assert_eq!(lines.len(), 2, "{lines:?}");
-    assert_eq!(lines[0]["result"]["serverInfo"]["name"], "video-prompting");
+    assert_eq!(lines[0]["result"]["serverInfo"]["name"], "contextclip");
     assert_eq!(lines[1]["result"]["structuredContent"]["recordings"], json!([]));
 }
 
@@ -981,7 +981,7 @@ fn prompts_list_and_get_expose_self_contained_review_guide() {
         let text = text.as_str().unwrap().replace("\r\n", "\n");
         let opening = format!("Review {target} following these steps:\n\n");
         assert_eq!(reply, json!({"jsonrpc": "2.0", "id": id, "result": {
-            "resultType": "complete", "description": "Guided Video Prompting recording review",
+            "resultType": "complete", "description": "Guided ContextClip recording review",
             "messages": [{"role": "user", "content": {"type": "text", "text": null}}]
         }}));
         assert!(text.ends_with(&body), "review_recording must append the canonical skill body");
@@ -1448,9 +1448,9 @@ fn get_frames_defaults_to_jpeg_and_returns_png_when_requested() {
 }
 
 #[test]
-#[ignore = "needs VIDEO_PROMPTING_SAMPLE_MP4 pointing at a real MP4"]
+#[ignore = "needs CONTEXTCLIP_SAMPLE_MP4 pointing at a real MP4"]
 fn extracts_png_frames_from_a_real_mp4() {
-    let path = std::env::var_os("VIDEO_PROMPTING_SAMPLE_MP4").expect("set VIDEO_PROMPTING_SAMPLE_MP4");
+    let path = std::env::var_os("CONTEXTCLIP_SAMPLE_MP4").expect("set CONTEXTCLIP_SAMPLE_MP4");
     let frames = recorder_mcp::extract_frames(Path::new(&path), &[0, 500]).unwrap();
     assert_eq!(frames.len(), 2);
     for png in frames {

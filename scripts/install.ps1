@@ -1,9 +1,9 @@
 <#
 .SYNOPSIS
-    Installs Video Prompting for the current Windows user and registers it with installed AI clients.
+    Installs ContextClip for the current Windows user and registers it with installed AI clients.
 
 .DESCRIPTION
-    One-command installer for Video Prompting (PowerShell 5.1+ and 7+).
+    One-command installer for ContextClip (PowerShell 5.1+ and 7+).
     In an interactive console with no options, choose a read-only update check or
     review an install/update with your chosen clients, extension and Whisper model.
     Press Enter to cancel. Options (including common options), console input/output
@@ -13,13 +13,13 @@
       1. Gets the binaries:
          - From a clone (this script lives in <repo>\scripts): runs the documented
            `cargo build --workspace --release` and uses target\release.
-         - Otherwise: downloads the GitHub release asset video-prompting-windows-x64.zip and
-           its video-prompting-windows-x64.zip.sha256, and refuses to install unless the
+         - Otherwise: downloads the GitHub release asset contextclip-windows-x64.zip and
+           its contextclip-windows-x64.zip.sha256, and refuses to install unless the
            SHA-256 matches. Use -ReleaseDir for an offline copy and -Sha256 to pin a hash.
            -Update forces this release path (latest by default) even inside a clone, so a
            rerun updates the installed copy in place.
-      2. Installs video-prompting.exe and video-prompting-mcp.exe in
-         %LOCALAPPDATA%\video-prompting\bin, plus the interpret-recordings skill and,
+      2. Installs contextclip.exe and contextclip-mcp.exe in
+         %LOCALAPPDATA%\contextclip\bin, plus the interpret-recordings skill and,
          unless -OmitExtensions is set, the Pi extension. Release installs also store
          release.json in the install root for version reporting.
       3. Optionally (-Whisper) runs scripts\install-whisper.ps1 for local transcription.
@@ -53,16 +53,16 @@
     clone. Equivalent to -Source release, and cannot be combined with -Source build.
 
 .PARAMETER Repository
-    GitHub repository that publishes the release (default JoseGomis299/video-prompting).
+    GitHub repository that publishes the release (default JoseGomis299/contextclip).
 
 .PARAMETER ReleaseDir
-    Local folder containing video-prompting-windows-x64.zip (+ .sha256) instead of downloading.
+    Local folder containing contextclip-windows-x64.zip (+ .sha256) instead of downloading.
 
 .PARAMETER Sha256
     Expected SHA-256 of the release zip. Overrides the .sha256 file published with it.
 
 .PARAMETER InstallDir
-    Install root (default %LOCALAPPDATA%\video-prompting). Binaries go to <InstallDir>\bin.
+    Install root (default %LOCALAPPDATA%\contextclip). Binaries go to <InstallDir>\bin.
 
 .PARAMETER NoBuild
     From a clone, reuse the existing target\release binaries instead of running cargo.
@@ -92,7 +92,7 @@ param(
 
     [switch]$Update,
 
-    [string]$Repository = 'JoseGomis299/video-prompting',
+    [string]$Repository = 'JoseGomis299/contextclip',
 
     [string]$ReleaseDir,
 
@@ -116,11 +116,11 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-$script:ServerName = 'video-prompting'
+$script:ServerName = 'contextclip'
 $script:SkillName = 'interpret-recordings'
-$script:ExtensionName = 'pi-video-prompting'
-$script:AssetName = 'video-prompting-windows-x64.zip'
-$script:ExeNames = @('video-prompting.exe', 'video-prompting-mcp.exe')
+$script:ExtensionName = 'pi-contextclip'
+$script:AssetName = 'contextclip-windows-x64.zip'
+$script:ExeNames = @('contextclip.exe', 'contextclip-mcp.exe')
 $script:KnownClients = @('pi', 'opencode', 'codex', 'antigravity', 'claude')
 $script:ScriptRoot = $PSScriptRoot
 $script:Cmdlet = $PSCmdlet
@@ -182,7 +182,7 @@ function Assert-SafeInstallDir {
         throw "Refusing unsafe install path '$Path': network and device paths are not supported."
     }
     if (-not [System.IO.Path]::IsPathRooted($Path) -or $Path -notmatch '^[A-Za-z]:\\') {
-        throw "Refusing unsafe install path '$Path': use an absolute local path such as C:\Users\you\AppData\Local\video-prompting."
+        throw "Refusing unsafe install path '$Path': use an absolute local path such as C:\Users\you\AppData\Local\contextclip."
     }
     $full = [System.IO.Path]::GetFullPath($Path).TrimEnd('\')
     if ($full -match '^[A-Za-z]:$') {
@@ -247,10 +247,10 @@ function Copy-DirectoryFiles {
 
 function New-BackupPath {
     param([string]$Path)
-    $candidate = "$Path.video-prompting-backup-$($script:Stamp)"
+    $candidate = "$Path.contextclip-backup-$($script:Stamp)"
     $n = 1
     while (Test-Path -LiteralPath $candidate) {
-        $candidate = "$Path.video-prompting-backup-$($script:Stamp)-$n"
+        $candidate = "$Path.contextclip-backup-$($script:Stamp)-$n"
         $n++
     }
     return $candidate
@@ -265,7 +265,7 @@ function Write-TextFileWithBackup {
         $backup = New-BackupPath $Path
         Copy-Item -LiteralPath $Path -Destination $backup -WhatIf:$false
     }
-    $tmp = "$Path.video-prompting-tmp"
+    $tmp = "$Path.contextclip-tmp"
     [System.IO.File]::WriteAllText($tmp, $Text, (New-Object System.Text.UTF8Encoding($false)))
     Move-Item -LiteralPath $tmp -Destination $Path -Force -WhatIf:$false
     return $backup
@@ -497,7 +497,7 @@ function Save-Url {
     $previous = $ProgressPreference
     $ProgressPreference = 'SilentlyContinue'
     try {
-        Invoke-WebRequest -Uri $Url -OutFile $OutFile -UseBasicParsing -Headers @{ 'User-Agent' = 'video-prompting-installer' }
+        Invoke-WebRequest -Uri $Url -OutFile $OutFile -UseBasicParsing -Headers @{ 'User-Agent' = 'contextclip-installer' }
     }
     catch {
         throw "Download failed: $Url ($($_.Exception.Message)). Check -Version/-Repository, or run from a clone to build locally."
@@ -574,8 +574,8 @@ function Get-InstalledVersion {
 function Assert-Payload {
     param($Payload)
     $required = @(
-        (Join-Path $Payload.BinDir 'video-prompting.exe'),
-        (Join-Path $Payload.BinDir 'video-prompting-mcp.exe'),
+        (Join-Path $Payload.BinDir 'contextclip.exe'),
+        (Join-Path $Payload.BinDir 'contextclip-mcp.exe'),
         (Join-Path $Payload.ExtensionDir 'index.ts'),
         (Join-Path $Payload.SkillDir 'SKILL.md')
     )
@@ -676,7 +676,7 @@ function Install-Payload {
         if (-not (Confirm-Change $dst "install $exe")) { Add-Result 'install' $exe (Get-WouldStatus $status) $dst; continue }
         New-Item -ItemType Directory -Path $bin -Force -WhatIf:$false | Out-Null
         try { Copy-Item -LiteralPath $src -Destination $dst -Force -WhatIf:$false }
-        catch { throw "Could not replace '$dst' ($($_.Exception.Message)). Close Video Prompting (tray icon > Exit) and rerun." }
+        catch { throw "Could not replace '$dst' ($($_.Exception.Message)). Close ContextClip (tray icon > Exit) and rerun." }
         Add-Result 'install' $exe $status $dst
     }
     if ($Payload.MetaPath -and (Test-Path -LiteralPath $Payload.MetaPath -PathType Leaf)) {
@@ -856,7 +856,7 @@ function Update-CodexToml {
     $nl = if ($text.Contains("`r`n")) { "`r`n" } else { "`n" }
     $lines = New-Object System.Collections.Generic.List[string]
     foreach ($l in ($text -split "`r?`n")) { $lines.Add($l) }
-    $name = '(?:"video-prompting"|''video-prompting''|video-prompting)'
+    $name = '(?:"contextclip"|''contextclip''|contextclip)'
     $headerRx = "^\s*\[\s*mcp_servers\s*\.\s*$name\s*\]\s*(?:#.*)?$"
     $subRx = "^\s*\[\s*mcp_servers\s*\.\s*$name\s*\."
     $start = -1
@@ -865,7 +865,7 @@ function Update-CodexToml {
     $change = $null
     if ($start -lt 0) {
         if ($Remove) { Add-Result $client $item 'absent' $Path; return }
-        if ($text -match 'video-prompting') { Add-Result $client $item 'manual' "$Path mentions video-prompting in an unsupported layout; left unchanged. $hint"; return }
+        if ($text -match 'contextclip') { Add-Result $client $item 'manual' "$Path mentions contextclip in an unsupported layout; left unchanged. $hint"; return }
         $prefix = if ($text.Length -eq 0) { '' } elseif ($text.EndsWith("`n")) { $nl } else { $nl + $nl }
         $newText = $text + $prefix + "[mcp_servers.$($script:ServerName)]" + $nl + "command = $tomlValue" + $nl
         $change = 'added'
@@ -1028,7 +1028,7 @@ function Sync-ClientSkill {
 
 function Invoke-ClientRegistration {
     param([string[]]$Selected, [string]$Root, [string]$SkillSource, [switch]$Remove, [switch]$OmitExtensions)
-    $mcpExe = Join-Path $Root 'bin\video-prompting-mcp.exe'
+    $mcpExe = Join-Path $Root 'bin\contextclip-mcp.exe'
     $extIndex = Join-Path $Root "extensions\$($script:ExtensionName)\index.ts"
     $backupRoot = Join-Path $Root "backups\$($script:Stamp)"
     $userHome = Get-UserHome
@@ -1086,7 +1086,7 @@ function Remove-OwnedItem {
     if (Test-ReparsePoint $Path) { Add-Result 'install' $Item 'skipped' "$Path is a link; not removed."; return }
     if (-not (Confirm-Change $Path 'remove')) { Add-Result 'install' $Item 'would remove' $Path; return }
     try { Remove-Item -LiteralPath $Path -Recurse -Force -WhatIf:$false }
-    catch { throw "Could not remove '$Path' ($($_.Exception.Message)). Close Video Prompting and rerun." }
+    catch { throw "Could not remove '$Path' ($($_.Exception.Message)). Close ContextClip and rerun." }
     Add-Result 'install' $Item 'removed' $Path
 }
 
@@ -1128,7 +1128,7 @@ function Write-Summary {
 
 function Get-InstallRoot {
     if ([string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) { throw 'LOCALAPPDATA is not set; run this installer in a normal Windows user session.' }
-    $root = if ([string]::IsNullOrWhiteSpace($InstallDir)) { Join-Path $env:LOCALAPPDATA 'video-prompting' } else { $InstallDir }
+    $root = if ([string]::IsNullOrWhiteSpace($InstallDir)) { Join-Path $env:LOCALAPPDATA 'contextclip' } else { $InstallDir }
     return Assert-SafeInstallDir $root
 }
 
@@ -1221,11 +1221,11 @@ function Show-UpdateStatus {
     Write-Host '[2] Checking the latest release (metadata only)'
     $installed = Get-InstalledVersion $Root
     $hasInstall = (Test-Path -LiteralPath (Join-Path $Root 'release.json')) -or
-        (Test-Path -LiteralPath (Join-Path $Root 'bin\video-prompting.exe')) -or
-        (Test-Path -LiteralPath (Join-Path $Root 'bin\video-prompting-mcp.exe'))
+        (Test-Path -LiteralPath (Join-Path $Root 'bin\contextclip.exe')) -or
+        (Test-Path -LiteralPath (Join-Path $Root 'bin\contextclip-mcp.exe'))
     try {
         try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch {}
-        $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repository/releases/latest" -Headers @{ 'User-Agent' = 'video-prompting-installer' } -TimeoutSec 15
+        $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repository/releases/latest" -Headers @{ 'User-Agent' = 'contextclip-installer' } -TimeoutSec 15
     }
     catch {
         throw "Unable to check for updates: $($_.Exception.Message)"
@@ -1246,7 +1246,7 @@ function Show-UpdateStatus {
 
 function Get-GuidedInstallPlan {
     Write-Host ''
-    Write-Host '=== Video Prompting Installer ===' -ForegroundColor Cyan
+    Write-Host '=== ContextClip Installer ===' -ForegroundColor Cyan
     Write-Host '[1] Choose an action'
     Write-Host '  Press Enter at any prompt to cancel.'
     Write-Host '  1) Install or reinstall (use the default source)'
@@ -1314,7 +1314,7 @@ function Get-GuidedInstallPlan {
     }
 }
 
-function Invoke-VideoPromptingInstall {
+function Invoke-ContextClipInstall {
     param([hashtable]$Plan)
     if ($Plan) {
         $root = $Plan.Root
@@ -1335,7 +1335,7 @@ function Invoke-VideoPromptingInstall {
         $mode = Resolve-InstallSource $repoRoot $script:UpdateRequested
     }
 
-    Write-Host 'Video Prompting installer'
+    Write-Host 'ContextClip installer'
     Write-Host "  Install dir : $root"
     Write-Host "  Clients     : $(if ($selected.Count) { $selected -join ', ' } else { '(none)' })"
     if ($Uninstall) {
@@ -1376,7 +1376,7 @@ function Invoke-VideoPromptingInstall {
                     Write-Host "Installing release $($payload.VersionNumber)."
                 }
             }
-            if ($null -ne $payload -and (-not $WhatIfPreference -or (Test-Path -LiteralPath (Join-Path $payload.BinDir 'video-prompting.exe')))) {
+            if ($null -ne $payload -and (-not $WhatIfPreference -or (Test-Path -LiteralPath (Join-Path $payload.BinDir 'contextclip.exe')))) {
                 Install-Payload -Payload $payload -Root $root -OmitExtensions:$OmitExtensions
             }
             $skillSource = Join-Path $root "skills\$($script:SkillName)"
@@ -1397,7 +1397,7 @@ function Invoke-VideoPromptingInstall {
     if ($manual.Count -gt 0) { Write-Host "$($manual.Count) item(s) need a manual step (see Detail)." }
     if ($failed.Count -gt 0) { throw "$($failed.Count) registration(s) failed; see the summary above." }
     if ($WhatIfPreference) { Write-Host 'WhatIf: nothing was changed.' }
-    elseif (-not $Uninstall) { Write-Host 'Done. Restart your AI clients to load the video-prompting MCP server.' }
+    elseif (-not $Uninstall) { Write-Host 'Done. Restart your AI clients to load the contextclip MCP server.' }
 }
 
 if ($MyInvocation.InvocationName -ne '.') {
@@ -1405,7 +1405,7 @@ if ($MyInvocation.InvocationName -ne '.') {
         $MyInvocation.PipelineLength -le 1 -and (Test-InteractiveConsole) -and
         (Test-UnredirectedInvocation $MyInvocation $PSCommandPath)) {
         $plan = Get-GuidedInstallPlan
-        if ($plan) { Invoke-VideoPromptingInstall -Plan $plan }
+        if ($plan) { Invoke-ContextClipInstall -Plan $plan }
     }
-    else { Invoke-VideoPromptingInstall }
+    else { Invoke-ContextClipInstall }
 }

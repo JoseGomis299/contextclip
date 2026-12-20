@@ -21,7 +21,7 @@ import {
 } from "./staging.ts";
 import { clearAttachmentWidget, setAttachmentWidget } from "./widget.ts";
 
-const STATUS_KEY = "video-prompting";
+const STATUS_KEY = "contextclip";
 const WHISPER_STATUS = "⏳ Waiting for Whisper transcript (/rec ready to skip)…";
 /** Safety timeout for legacy transcript waiting without a matching app status. */
 const DEFAULT_TRANSCRIPT_WAIT_MS = 60_000;
@@ -39,7 +39,7 @@ export interface PluginDeps {
 
 function processingStatus(step: string | null, canSkip: boolean): string {
 	const label = displayText(step, STEP_MAX_CHARS) ?? "Processing recording";
-	return `⏳ Video Prompting: ${label}${canSkip ? " (/rec ready to skip)" : ""}…`;
+	return `⏳ ContextClip: ${label}${canSkip ? " (/rec ready to skip)" : ""}…`;
 }
 
 function parseModeArg(raw: string): { mode: RecordingMode; description: string } | undefined {
@@ -63,14 +63,14 @@ function parseModeArg(raw: string): { mode: RecordingMode; description: string }
 	}
 }
 
-export function createVideoPromptingExtension(deps: PluginDeps = {}) {
+export function createContextClipExtension(deps: PluginDeps = {}) {
 	const getRoot = deps.libraryRoot ?? (() => resolveLibraryRoot());
 	const reqRec = deps.requestRecording ?? requestRecording;
 	const reqPrune = deps.requestPrune ?? requestPrune;
 	const waitNew = deps.waitForNewRecording ?? waitForNewRecording;
 	const transcriptWaitMs = deps.transcriptWaitMs ?? DEFAULT_TRANSCRIPT_WAIT_MS;
 
-	return function videoPromptingExtension(pi: ExtensionAPI) {
+	return function contextClipExtension(pi: ExtensionAPI) {
 		let staged: StagedRecording | undefined;
 		let activeWatch: AbortController | undefined;
 		let processingSkip: AbortController | undefined;
@@ -110,19 +110,19 @@ export function createVideoPromptingExtension(deps: PluginDeps = {}) {
 			if (!ctx.hasUI) return;
 			ctx.ui.setStatus(STATUS_KEY, undefined);
 			clearAttachmentWidget(ctx);
-			ctx.ui.notify("Detached staged Video Prompting recording.", "info");
+			ctx.ui.notify("Detached staged ContextClip recording.", "info");
 		}
 
 		async function showRecording(ctx: ExtensionContext) {
 			if (!ctx.hasUI) return;
 			if (!staged) {
-				ctx.ui.notify("No staged Video Prompting recording.", "info");
+				ctx.ui.notify("No staged ContextClip recording.", "info");
 				return;
 			}
 			try {
-				await ctx.ui.editor("Attached Video Prompting recording (preview only; edits are discarded)", stagedPreviewFor(staged));
+				await ctx.ui.editor("Attached ContextClip recording (preview only; edits are discarded)", stagedPreviewFor(staged));
 			} catch {
-				ctx.ui.notify("Could not open the staged Video Prompting recording preview.", "warning");
+				ctx.ui.notify("Could not open the staged ContextClip recording preview.", "warning");
 			}
 		}
 
@@ -181,7 +181,7 @@ export function createVideoPromptingExtension(deps: PluginDeps = {}) {
 			}
 			const pending = new AbortController();
 			pruning = pending;
-			ctx.ui.setStatus(STATUS_KEY, "⏳ Review permanent deletion in Video Prompting…");
+			ctx.ui.setStatus(STATUS_KEY, "⏳ Review permanent deletion in ContextClip…");
 			try {
 				const reply = await reqPrune();
 				if (pending.signal.aborted) return;
@@ -194,11 +194,11 @@ export function createVideoPromptingExtension(deps: PluginDeps = {}) {
 				if (removed + skipped + failed === 0) {
 					ctx.ui.notify("No finalized recordings qualify for retention pruning.", "info");
 				} else {
-					const detail = failed ? " (may be partially deleted). Check Video Prompting." : ".";
+					const detail = failed ? " (may be partially deleted). Check ContextClip." : ".";
 					ctx.ui.notify(`Prune: ${removed} removed, ${skipped} skipped, ${failed} failed${detail}`, failed || skipped ? "warning" : "info");
 				}
 			} catch {
-				if (!pending.signal.aborted) ctx.ui.notify("No prune result. Check Video Prompting before retrying.", "warning");
+				if (!pending.signal.aborted) ctx.ui.notify("No prune result. Check ContextClip before retrying.", "warning");
 			} finally {
 				pruning = undefined;
 				if (!pending.signal.aborted) ctx.ui.setStatus(STATUS_KEY, undefined);
@@ -207,13 +207,13 @@ export function createVideoPromptingExtension(deps: PluginDeps = {}) {
 
 		async function startFlow(ctx: ExtensionContext, argText: string) {
 			if (!ctx.hasUI) {
-				throw new Error("Video Prompting recording requires an interactive Pi session.");
+				throw new Error("ContextClip recording requires an interactive Pi session.");
 			}
 			const trimmed = argText.trim();
 			const [sub, ...rest] = trimmed ? trimmed.split(/\s+/) : [];
 
 			if (pruning) {
-				ctx.ui.notify("Finish or cancel the prune confirmation in Video Prompting first.", "warning");
+				ctx.ui.notify("Finish or cancel the prune confirmation in ContextClip first.", "warning");
 				return;
 			}
 			if (sub === "prune") {
@@ -255,8 +255,8 @@ export function createVideoPromptingExtension(deps: PluginDeps = {}) {
 			if (requesting || activeWatch) {
 				ctx.ui.notify(
 					requesting
-						? "A recording setup or request is already open in Video Prompting."
-						: "Already waiting for an active recording. Stop it in Video Prompting, or run /rec clear.",
+						? "A recording setup or request is already open in ContextClip."
+						: "Already waiting for an active recording. Stop it in ContextClip, or run /rec clear.",
 					"warning",
 				);
 				return;
@@ -275,7 +275,7 @@ export function createVideoPromptingExtension(deps: PluginDeps = {}) {
 			requesting = request;
 			ctx.ui.setStatus(
 				STATUS_KEY,
-				chosen.mode === "setup" ? "⏳ Choose what to record in Video Prompting…" : "⏳ Confirm recording in Video Prompting…",
+				chosen.mode === "setup" ? "⏳ Choose what to record in ContextClip…" : "⏳ Confirm recording in ContextClip…",
 			);
 			let reply: ControlReply;
 			try {
@@ -296,7 +296,7 @@ export function createVideoPromptingExtension(deps: PluginDeps = {}) {
 
 			const watchController = new AbortController();
 			activeWatch = watchController;
-			ctx.ui.setStatus(STATUS_KEY, "● REC (stop in Video Prompting to attach to chat)");
+			ctx.ui.setStatus(STATUS_KEY, "● REC (stop in ContextClip to attach to chat)");
 			ctx.ui.notify("Recording started — stop it when ready and results will be staged into your chat box.", "info");
 
 			// Watch asynchronously in the background so the user can keep using Pi while recording.
@@ -345,28 +345,28 @@ export function createVideoPromptingExtension(deps: PluginDeps = {}) {
 		}
 
 		pi.registerCommand("rec", {
-			description: "Open Video Prompting recording setup, or use /rec with a direct mode, attach, show (preview), ready (attach without waiting for processing), clear, or prune (with desktop confirmation).",
+			description: "Open ContextClip recording setup, or use /rec with a direct mode, attach, show (preview), ready (attach without waiting for processing), clear, or prune (with desktop confirmation).",
 			handler: async (args, ctx) => {
 				await startFlow(ctx, args);
 			},
 		});
 
 		pi.registerShortcut("alt+r", {
-			description: "Open Video Prompting recording setup (stages results without sending)",
+			description: "Open ContextClip recording setup (stages results without sending)",
 			handler: async (ctx) => {
 				await startFlow(ctx, "");
 			},
 		});
 
 		pi.registerShortcut("alt+x", {
-			description: "Detach the staged Video Prompting recording",
+			description: "Detach the staged ContextClip recording",
 			handler: async (ctx) => {
 				if (staged && ctx.hasUI) detachRecording(ctx);
 			},
 		});
 
 		pi.registerShortcut("alt+w", {
-			description: "View the staged Video Prompting recording",
+			description: "View the staged ContextClip recording",
 			handler: async (ctx) => {
 				if (staged) await showRecording(ctx);
 			},
@@ -403,4 +403,4 @@ export function createVideoPromptingExtension(deps: PluginDeps = {}) {
 	};
 }
 
-export default createVideoPromptingExtension();
+export default createContextClipExtension();

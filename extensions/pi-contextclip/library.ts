@@ -67,10 +67,10 @@ export interface LoadedRecording {
 const ID_RE = /^[0-9a-f]{32}$/;
 
 export function resolveLibraryRoot(env: NodeJS.ProcessEnv = process.env): string {
-	const configured = env.VIDEO_PROMPTING_LIBRARY?.trim();
+	const configured = env.CONTEXTCLIP_LIBRARY?.trim();
 	if (configured) return configured;
 	const home = env.USERPROFILE || env.HOME || ".";
-	return path.join(home, "Videos", "VideoPrompting");
+	return path.join(home, "Videos", "ContextClip");
 }
 
 function readJson<T>(filePath: string): T | undefined {

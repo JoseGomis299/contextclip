@@ -14,8 +14,8 @@ function releaseMock() {
   const requests = [];
   const fetchImpl = async (url) => {
     requests.push(url);
-    if (url.endsWith('.sha256')) return new Response(`${digest}  video-prompting-installer.exe\n`, { status: 200 });
-    if (url.endsWith('video-prompting-installer.exe')) return new Response(executable, { status: 200 });
+    if (url.endsWith('.sha256')) return new Response(`${digest}  contextclip-installer.exe\n`, { status: 200 });
+    if (url.endsWith('contextclip-installer.exe')) return new Response(executable, { status: 200 });
     return new Response('not found', { status: 404 });
   };
   return { requests, fetchImpl };
@@ -28,16 +28,16 @@ function temporaryCache(t) {
 }
 
 test('checksum files require one plausible SHA-256 digest', () => {
-  assert.equal(parseChecksum(`${digest}  video-prompting-installer.exe\n`), digest);
+  assert.equal(parseChecksum(`${digest}  contextclip-installer.exe\n`), digest);
   assert.throws(() => parseChecksum('not-a-digest  file'), /malformed/);
   assert.throws(() => parseChecksum(''), /malformed/);
 });
 
 test('release endpoints require HTTPS and allow loopback HTTP for fixtures', () => {
-  assert.equal(releaseBase({}), 'https://github.com/JoseGomis299/video-prompting/releases/latest/download');
-  assert.equal(releaseBase({ VIDEO_PROMPTING_RELEASE_BASE_URL: 'http://127.0.0.1:8080/' }), 'http://127.0.0.1:8080');
-  assert.throws(() => releaseBase({ VIDEO_PROMPTING_RELEASE_BASE_URL: 'http://example.com/' }), /HTTPS/);
-  assert.throws(() => releaseBase({ VIDEO_PROMPTING_RELEASE_BASE_URL: 'file:///tmp/release' }), /HTTPS/);
+  assert.equal(releaseBase({}), 'https://github.com/JoseGomis299/contextclip/releases/latest/download');
+  assert.equal(releaseBase({ CONTEXTCLIP_RELEASE_BASE_URL: 'http://127.0.0.1:8080/' }), 'http://127.0.0.1:8080');
+  assert.throws(() => releaseBase({ CONTEXTCLIP_RELEASE_BASE_URL: 'http://example.com/' }), /HTTPS/);
+  assert.throws(() => releaseBase({ CONTEXTCLIP_RELEASE_BASE_URL: 'file:///tmp/release' }), /HTTPS/);
 });
 
 test('downloads, verifies and reuses a content-addressed installer', async (t) => {
@@ -45,13 +45,13 @@ test('downloads, verifies and reuses a content-addressed installer', async (t) =
   const { requests, fetchImpl } = releaseMock();
   const fixture = { fetchImpl, cacheDir, env: {} };
   const first = await resolveInstaller(fixture);
-  assert.equal(path.basename(first), `video-prompting-installer-${digest}.exe`);
+  assert.equal(path.basename(first), `contextclip-installer-${digest}.exe`);
   assert.deepEqual(fs.readFileSync(first), executable);
   assert.equal(requests.length, 2);
   assert.equal(await resolveInstaller(fixture), first);
   assert.equal(requests.length, 3, 'cached bytes skip the executable download but refresh latest checksum');
   assert.match(requests[2], /\.sha256$/);
-  assert.deepEqual(fs.readdirSync(cacheDir), [`video-prompting-installer-${digest}.exe`]);
+  assert.deepEqual(fs.readdirSync(cacheDir), [`contextclip-installer-${digest}.exe`]);
 });
 
 test('rejects a mismatched download without caching or spawning', async (t) => {
@@ -68,7 +68,7 @@ test('rejects a mismatched download without caching or spawning', async (t) => {
 
 test('repairs corrupted cached bytes and forwards arguments and exit status', async (t) => {
   const cacheDir = temporaryCache(t);
-  const cached = path.join(cacheDir, `video-prompting-installer-${digest}.exe`);
+  const cached = path.join(cacheDir, `contextclip-installer-${digest}.exe`);
   fs.writeFileSync(cached, 'corrupt');
   const { requests, fetchImpl } = releaseMock();
   let invocation;

@@ -33,7 +33,10 @@ fn main() {
         }
     };
 
-    let root = library_root_from_env();
+    let mut root = library_root_from_env();
+    if std::env::var_os("CONTEXTCLIP_LIBRARY").is_none() {
+        root = recorder_app::legacy::existing_library(root);
+    }
     let library = match Library::open(&root) {
         Ok(library) => library,
         Err(error) => {
@@ -57,6 +60,6 @@ fn main() {
 
 #[cfg(not(windows))]
 fn main() {
-    eprintln!("video-prompting runs on Windows only");
+    eprintln!("contextclip runs on Windows only");
     std::process::exit(1);
 }

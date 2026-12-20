@@ -1,14 +1,14 @@
 use super::{install, uninstall, validate};
 use std::{fs, path::Path};
 
-const RECORDER: &str = "bin/video-prompting.exe";
-const MCP: &str = "bin/video-prompting-mcp.exe";
-const EXTENSION: &str = "extensions/pi-video-prompting/index.ts";
+const RECORDER: &str = "bin/contextclip.exe";
+const MCP: &str = "bin/contextclip-mcp.exe";
+const EXTENSION: &str = "extensions/pi-contextclip/index.ts";
 const SKILL: &str = "skills/interpret-recordings/SKILL.md";
 const OLD: &str = "skills/interpret-recordings/nested/old.md";
 const USER: &str = "skills/interpret-recordings/personal.md";
 const META: &str = "release.json";
-const RELEASE: &[u8] = br#"{"name":"video-prompting","version":"1.0.0","asset":"video-prompting-windows-x64.zip"}"#;
+const RELEASE: &[u8] = br#"{"name":"contextclip","version":"1.0.0","asset":"contextclip-windows-x64.zip"}"#;
 
 fn put(root: &Path, path: &str, data: &[u8]) {
     let path = root.join(path);
@@ -44,7 +44,7 @@ fn install_updates_only_managed_files_and_uninstall_is_idempotent() {
     let source = temp.path().join("staged");
     let root = temp.path().join("installed");
     stage(&source);
-    put(&source, "extensions/pi-video-prompting/index.test.ts", b"test");
+    put(&source, "extensions/pi-contextclip/index.test.ts", b"test");
     put(&root, USER, b"personal");
     put(&root, "bin/other.exe", b"other binary");
     put(&root, "keep.txt", b"keep");
@@ -53,7 +53,7 @@ fn install_updates_only_managed_files_and_uninstall_is_idempotent() {
     for path in [RECORDER, MCP, EXTENSION, SKILL, OLD, META] {
         assert_eq!(fs::read(root.join(path)).unwrap(), fs::read(source.join(path)).unwrap());
     }
-    assert!(!root.join("extensions/pi-video-prompting/index.test.ts").exists());
+    assert!(!root.join("extensions/pi-contextclip/index.test.ts").exists());
     let mcp_mtime = fs::metadata(root.join(MCP)).unwrap().modified().unwrap();
     install(&source, &root, true).unwrap();
     assert_eq!(fs::metadata(root.join(MCP)).unwrap().modified().unwrap(), mcp_mtime);

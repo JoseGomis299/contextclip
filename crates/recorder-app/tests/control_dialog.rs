@@ -11,7 +11,7 @@ use recorder_app::win::control::{Answer, ask};
 fn an_unanswered_dialog_times_out_as_declined() {
     let started = Instant::now();
 
-    let answer = ask("Video Prompting test", "Closes by itself; do not click.", Some(["&Allow", "&Deny"]), Duration::from_secs(1));
+    let answer = ask("ContextClip test", "Closes by itself; do not click.", Some(["&Allow", "&Deny"]), Duration::from_secs(1));
 
     assert_eq!(answer, Answer::TimedOut);
     let waited = started.elapsed();

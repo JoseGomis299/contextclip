@@ -79,7 +79,7 @@ impl Tray {
         let mut data = self.data;
         data.uFlags = NIF_INFO;
         data.dwInfoFlags = NIIF_WARNING;
-        copy_wide(&mut data.szInfoTitle, "Video Prompting");
+        copy_wide(&mut data.szInfoTitle, "ContextClip");
         copy_wide(&mut data.szInfo, message);
         // SAFETY: as in `add`.
         unsafe { let _ = Shell_NotifyIconW(NIM_MODIFY, &data); }

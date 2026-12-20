@@ -74,7 +74,7 @@ impl Overlay {
         // SAFETY: app classes are registered in `run`; STATIC is built in.
         // An optional owner is a live top-level window on this thread.
         let hwnd = unsafe {
-            CreateWindowExW(style, class, w!("Video Prompting overlay"), WS_POPUP, origin.x, origin.y, width, height, owner, None, Some(instance()), None)?
+            CreateWindowExW(style, class, w!("ContextClip overlay"), WS_POPUP, origin.x, origin.y, width, height, owner, None, Some(instance()), None)?
         };
         let overlay = Self { hwnd, size, origin, surface: None };
         // SAFETY: `hwnd` is a live window owned by this thread.

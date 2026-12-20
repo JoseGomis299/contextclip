@@ -1,8 +1,8 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { widgetLinesFor, type StagedRecording } from "./staging.ts";
 
-const WIDGET_KEY = "video-prompting";
-const ACTIONS_KEY = "video-prompting-actions";
+const WIDGET_KEY = "contextclip";
+const ACTIONS_KEY = "contextclip-actions";
 
 export function setAttachmentWidget(
 	ctx: ExtensionContext,

@@ -7,7 +7,7 @@ pub fn get_text(url: &str) -> Result<String, String> {
     let config = ureq::Agent::config_builder().https_only(true)
         .timeout_global(Some(Duration::from_secs(30))).build();
     let mut response = ureq::Agent::new_with_config(config).get(url)
-        .header("User-Agent", "video-prompting-installer").header("Accept", "application/vnd.github+json").call().map_err(error)?;
+        .header("User-Agent", "contextclip-installer").header("Accept", "application/vnd.github+json").call().map_err(error)?;
     let mut text = String::new();
     response.body_mut().as_reader().take(512 * 1024 + 1).read_to_string(&mut text).map_err(error)?;
     if text.len() > 512 * 1024 { return Err("Metadata response is too large".into()); }
@@ -18,7 +18,7 @@ pub fn download(url: &str, dest: &Path) -> Result<(), String> {
     let config = ureq::Agent::config_builder().https_only(true)
         .timeout_global(Some(Duration::from_secs(1800))).build();
     let mut response = ureq::Agent::new_with_config(config).get(url)
-        .header("User-Agent", "video-prompting-installer").call().map_err(error)?;
+        .header("User-Agent", "contextclip-installer").call().map_err(error)?;
     let mut file = File::create_new(dest).map_err(error)?;
     let limit = 2_u64 << 30;
     let bytes = io::copy(&mut response.body_mut().as_reader().take(limit + 1), &mut file).map_err(error)?;

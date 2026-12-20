@@ -76,7 +76,7 @@ impl Config {
         let parent = self.path.parent().ok_or_else(|| file_error("locate parent for", &self.path))?;
         checked(parent)?;
         let mut prefix = self.path.file_name().unwrap_or_default().to_owned();
-        prefix.push(format!(".video-prompting-backup-{stamp}-"));
+        prefix.push(format!(".contextclip-backup-{stamp}-"));
         let mut backup = tempfile::Builder::new().prefix(&prefix).tempfile_in(parent)
             .map_err(|_| file_error("back up", &self.path))?;
         backup.write_all(old.as_bytes()).map_err(|_| file_error("back up", &self.path))?;

@@ -61,7 +61,7 @@ impl App {
             "{} asks to {action} of {}.\n\nPurpose: {}\n\nAllow this assistant to add drawings and text and save this capture? Sharing the saved capture requires a separate approval.",
             shown(client, false), shown(&selected.label(), false), shown(description, false),
         );
-        match control::ask("Video Prompting: allow annotated capture?", &prompt, Some(["&Allow", "&Deny"]), remaining) {
+        match control::ask("ContextClip: allow annotated capture?", &prompt, Some(["&Allow", "&Deny"]), remaining) {
             Answer::Yes => {},
             Answer::No => return Err(Decision::Declined),
             Answer::TimedOut => return Err(Decision::TimedOut),

@@ -47,7 +47,7 @@ pub fn resolve_install_script(exe_dir: Option<&Path>, local_appdata: Option<&Pat
         }
     }
     if let Some(local) = local_appdata {
-        let appdata = local.join("video-prompting").join("scripts").join("install-whisper.ps1");
+        let appdata = local.join("contextclip").join("scripts").join("install-whisper.ps1");
         if appdata.is_file() {
             return Some(appdata);
         }
@@ -319,7 +319,7 @@ mod tests {
         std::fs::write(&repo_script, "# repo").unwrap();
 
         let local_app = root.join("localapp");
-        let app_script = local_app.join("video-prompting").join("scripts").join("install-whisper.ps1");
+        let app_script = local_app.join("contextclip").join("scripts").join("install-whisper.ps1");
         std::fs::create_dir_all(app_script.parent().unwrap()).unwrap();
         std::fs::write(&app_script, "# appdata").unwrap();
 

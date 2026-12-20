@@ -87,8 +87,8 @@ fn request<C: AppControl>(cx: &Context<C>, request: Request) -> Outcome {
         (_, Ok(None)) => return Err("The annotated capture request was declined or the session is not available.".into()),
         (_, result) => {
             let error = result.err().unwrap_or_else(|| "unexpected annotated capture result".into());
-            eprintln!("video-prompting-mcp: annotated capture request failed: {error}");
-            return Err("The Video Prompting app did not confirm the annotated capture request (details are in the server log).".into());
+            eprintln!("contextclip-mcp: annotated capture request failed: {error}");
+            return Err("The ContextClip app did not confirm the annotated capture request (details are in the server log).".into());
         }
     };
     Ok(structured(body))

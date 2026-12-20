@@ -35,7 +35,7 @@
       - turbo : ggml-large-v3-turbo-q5_0.bin (~574 MB, highest accuracy; best with CUDA)
 
 .PARAMETER Destination
-    Target installation directory. Defaults to "$env:LOCALAPPDATA\video-prompting\whisper".
+    Target installation directory. Defaults to "$env:LOCALAPPDATA\contextclip\whisper".
 
 .PARAMETER NoVad
     Skip installing the Silero VAD model (ggml-silero-v6.2.0.bin).
@@ -68,7 +68,7 @@ param(
     [string]$Backend = 'auto',
 
     [Parameter(Position = 1)]
-    [string]$Destination = (Join-Path $env:LOCALAPPDATA 'video-prompting\whisper'),
+    [string]$Destination = (Join-Path $env:LOCALAPPDATA 'contextclip\whisper'),
 
     [switch]$NoVad,
 
@@ -537,7 +537,7 @@ function Copy-OrDownloadArtifact {
 
         $webClient = New-Object System.Net.WebClient
         try {
-            $webClient.Headers.Add('User-Agent', 'video-prompting-whisper-installer/1.0')
+            $webClient.Headers.Add('User-Agent', 'contextclip-whisper-installer/1.0')
             $webClient.DownloadFile([string]$Artifact.url, $stagedPath)
         }
         finally {

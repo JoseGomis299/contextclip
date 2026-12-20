@@ -1308,10 +1308,10 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    #[ignore = "needs VIDEO_PROMPTING_SAMPLE_MP4 pointing at a real MP4"]
+    #[ignore = "needs CONTEXTCLIP_SAMPLE_MP4 pointing at a real MP4"]
     fn cuts_a_clip_from_a_real_mp4() {
         let source = PathBuf::from(
-            std::env::var_os("VIDEO_PROMPTING_SAMPLE_MP4").expect("set VIDEO_PROMPTING_SAMPLE_MP4"),
+            std::env::var_os("CONTEXTCLIP_SAMPLE_MP4").expect("set CONTEXTCLIP_SAMPLE_MP4"),
         );
         let dir = TempDir::new("real");
         let plan = ClipPlan::plan(&source, 0, 1000).unwrap();

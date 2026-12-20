@@ -18,7 +18,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-pub const PIPE_NAME: &str = r"\\.\pipe\video-prompting-control";
+pub const PIPE_NAME: &str = r"\\.\pipe\contextclip-control";
 const ERROR_PIPE_BUSY: i32 = 231;
 
 /// What an `authorize_share` request would disclose.
@@ -202,13 +202,13 @@ impl PipeControl {
         }
     }
 
-    /// [`PIPE_NAME`] and `VIDEO_PROMPTING_APP`, else `video-prompting.exe`
+    /// [`PIPE_NAME`] and `CONTEXTCLIP_APP`, else `contextclip.exe`
     /// next to this executable.
     pub fn from_env() -> Self {
-        let app = std::env::var_os("VIDEO_PROMPTING_APP").map(PathBuf::from).or_else(|| {
+        let app = std::env::var_os("CONTEXTCLIP_APP").map(PathBuf::from).or_else(|| {
             std::env::current_exe()
                 .ok()
-                .and_then(|exe| exe.parent().map(|dir| dir.join("video-prompting.exe")))
+                .and_then(|exe| exe.parent().map(|dir| dir.join("contextclip.exe")))
         });
         Self::new(PIPE_NAME, app)
     }
@@ -232,7 +232,7 @@ impl PipeControl {
                     }
                     if Instant::now() >= deadline {
                         return Err(format!(
-                            "the Video Prompting app did not open {} within {} s",
+                            "the ContextClip app did not open {} within {} s",
                             self.pipe,
                             self.launch_wait.as_secs()
                         ));
@@ -245,10 +245,10 @@ impl PipeControl {
     }
 
     fn launch(&self) -> Result<(), String> {
-        let app = self.app.as_ref().ok_or("the app is not running and no executable is configured (set VIDEO_PROMPTING_APP)")?;
+        let app = self.app.as_ref().ok_or("the app is not running and no executable is configured (set CONTEXTCLIP_APP)")?;
         if !app.is_file() {
             return Err(format!(
-                "the app is not running and {} does not exist (set VIDEO_PROMPTING_APP)",
+                "the app is not running and {} does not exist (set CONTEXTCLIP_APP)",
                 app.display()
             ));
         }
@@ -259,7 +259,7 @@ impl PipeControl {
             .stderr(Stdio::null())
             .spawn()
             .map_err(|e| format!("cannot launch {}: {e}", app.display()))?;
-        eprintln!("video-prompting-mcp: launched {}", app.display());
+        eprintln!("contextclip-mcp: launched {}", app.display());
         Ok(())
     }
 

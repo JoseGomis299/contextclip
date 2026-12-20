@@ -1,8 +1,8 @@
-# Installing Video Prompting
+# Installing ContextClip
 
 ## Native Windows installer
 
-Run `video-prompting-installer.exe` from Windows Terminal. Use a release that includes the executable and its `.sha256` sidecar, or build it with `cargo build --locked --release -p video-prompting-installer` and run `target\release\video-prompting-installer.exe`. The Rust installer does not run the PowerShell installer. It downloads the latest Windows ZIP and checks its SHA-256 before extraction. A checksum detects corruption, not a compromised publisher.
+Run `contextclip-installer.exe` from Windows Terminal. Use a release that includes the executable and its `.sha256` sidecar, or build it with `cargo build --locked --release -p contextclip-installer` and run `target\release\contextclip-installer.exe`. The Rust installer does not run the PowerShell installer. It downloads the latest Windows ZIP and checks its SHA-256 before extraction. A checksum detects corruption, not a compromised publisher.
 
 1. On entry the wizard checks the latest release. When an older version is installed it shows `Update available: installed -> available` and preselects Update. Choose Install, Update, Check, or Uninstall. Check compares versions without downloading the package or installing anything. Close the recording app before updating.
 2. Select MCP clients. Detected clients start selected. Plugins are separate: only Pi / Gentle Shell currently has one. Skipping a component does not remove a previous installation.
@@ -10,31 +10,31 @@ Run `video-prompting-installer.exe` from Windows Terminal. Use a release that in
 4. Choose Turbo (~574 MB, first and recommended), Small (~190 MB), Tiny (~32 MB), or Do not install Whisper, plus CPU, CUDA, or Auto. Sizes exclude the runtime. The wizard reports lighter options when the PC has less RAM, CPU threads or CUDA VRAM, but Turbo is preselected for accuracy. Auto reuses an existing verified Whisper backend, then chooses CUDA when detected or CPU otherwise. Existing verified Whisper models, runtime and VAD are reused without downloading again.
 5. Review the plan. Press **Y** to apply or **Esc** to cancel. Restart affected clients. Uninstall removes the selected integrations and managed application files, not recordings or Whisper models.
 
-For automation, run `video-prompting-installer.exe --help`. Examples:
+For automation, run `contextclip-installer.exe --help`. Examples:
 
 ```powershell
-.\video-prompting-installer.exe --install --clients pi,codex --plugins pi --model turbo --dry-run
-.\video-prompting-installer.exe --install --clients auto --plugins pi --release-dir C:\Downloads\VideoPrompting
-.\video-prompting-installer.exe --check
-.\video-prompting-installer.exe --uninstall --clients pi,codex --plugins pi
+.\contextclip-installer.exe --install --clients pi,codex --plugins pi --model turbo --dry-run
+.\contextclip-installer.exe --install --clients auto --plugins pi --release-dir C:\Downloads\ContextClip
+.\contextclip-installer.exe --check
+.\contextclip-installer.exe --uninstall --clients pi,codex --plugins pi
 ```
 
-`--release-dir` expects `video-prompting-windows-x64.zip` and its `.sha256` alongside it. Whisper downloads are separate. No capture permission changes are made by these commands. Automation defaults to detected clients, no plugin and no Whisper download.
+`--release-dir` expects `contextclip-windows-x64.zip` and its `.sha256` alongside it. Whisper downloads are separate. No capture permission changes are made by these commands. Automation defaults to detected clients, no plugin and no Whisper download.
 
-### Run the wizard with `video-prompting`
+### Run the wizard with `contextclip`
 
-After an install or update, open a new terminal and run `video-prompting` with no arguments to open the same wizard from any working directory. The installer manages its own copy under `%LOCALAPPDATA%\video-prompting\command\video-prompting.exe` and adds only that directory to the current user's `PATH`, preserving existing entries. This command directory is separate from the recorder executable in `bin`, so the names do not compete. The command opens the installer wizard; it does not start or control a recording. Uninstalling the application keeps the command available for reinstalling or updating; remove the `command` directory and its `PATH` entry manually if you no longer want it.
+After an install or update, open a new terminal and run `contextclip` with no arguments to open the same wizard from any working directory. The installer manages its own copy under `%LOCALAPPDATA%\contextclip\command\contextclip.exe` and adds only that directory to the current user's `PATH`, preserving existing entries. This command directory is separate from the recorder executable in `bin`, so the names do not compete. The command opens the installer wizard; it does not start or control a recording. Uninstalling the application keeps the command available for reinstalling or updating; remove the `command` directory and its `PATH` entry manually if you no longer want it.
 
 ## Legacy PowerShell installer
 
-`scripts/install.ps1` installs Video Prompting for the current Windows user and registers it with the AI clients it finds. It runs on Windows PowerShell 5.1 and PowerShell 7+.
+`scripts/install.ps1` installs ContextClip for the current Windows user and registers it with the AI clients it finds. It runs on Windows PowerShell 5.1 and PowerShell 7+.
 
 ## One command (no clone)
 
 The installer script itself ships in every GitHub release. This downloads and runs the one-file installer:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -Command "& ([scriptblock]::Create((irm https://github.com/JoseGomis299/video-prompting/releases/latest/download/install.ps1)))"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "& ([scriptblock]::Create((irm https://github.com/JoseGomis299/contextclip/releases/latest/download/install.ps1)))"
 ```
 
 In an interactive terminal with no options, the installer displays an action menu. Choose **Install or reinstall** to use the default source (build from a clone, otherwise download), **Install/update** to use the latest GitHub release even inside a clone, or **Check for updates** to fetch release metadata without downloading or installing any assets.
@@ -44,10 +44,10 @@ For an install, use the detected clients or select your own list for MCP and Age
 Passing any installer option (including `-WhatIf`), redirecting console input/output or streams on the installer call (for example `> install.log` or `*> install.log`), or using the PowerShell host's `-NonInteractive` switch keeps the original unattended behavior. If a separate wrapper redirects its own output, pass an explicit option such as `-Source auto` to the installer inside it. Use a single, unredirected command line to open the wizard. Add installer options after the closing parentheses, for example `-Whisper`:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -Command "& ([scriptblock]::Create((irm https://github.com/JoseGomis299/video-prompting/releases/latest/download/install.ps1))) -Whisper"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "& ([scriptblock]::Create((irm https://github.com/JoseGomis299/contextclip/releases/latest/download/install.ps1))) -Whisper"
 ```
 
-`https://raw.githubusercontent.com/JoseGomis299/video-prompting/main/scripts/install.ps1` serves the same script from `main` if you prefer the repository copy.
+`https://raw.githubusercontent.com/JoseGomis299/contextclip/main/scripts/install.ps1` serves the same script from `main` if you prefer the repository copy.
 
 From a clone (builds with Rust):
 
@@ -75,10 +75,10 @@ powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -Update
 
 1. **Binaries.**
    - **From a clone** (`scripts\install.ps1` next to `Cargo.toml`): runs `cargo build --workspace --release` and uses `target\release`. `-NoBuild` reuses an existing build, and `-Update` skips the build and uses the release assets instead.
-   - **Otherwise**: downloads `video-prompting-windows-x64.zip` and `video-prompting-windows-x64.zip.sha256` from the GitHub release (`-Version latest` by default). It verifies the SHA-256 before extracting and refuses to install on a mismatch.
-2. **Install.** Copies `video-prompting.exe` and `video-prompting-mcp.exe` to `%LOCALAPPDATA%\video-prompting\bin`. By default the Pi extension (without tests) goes to `...\extensions\pi-video-prompting` and the `interpret-recordings` skill to `...\skills\interpret-recordings`; release installs also copy `release.json` to the install root. Identical files are not copied again. If a binary is in use, close Video Prompting from the tray and rerun.
+   - **Otherwise**: downloads `contextclip-windows-x64.zip` and `contextclip-windows-x64.zip.sha256` from the GitHub release (`-Version latest` by default). It verifies the SHA-256 before extracting and refuses to install on a mismatch.
+2. **Install.** Copies `contextclip.exe` and `contextclip-mcp.exe` to `%LOCALAPPDATA%\contextclip\bin`. By default the Pi extension (without tests) goes to `...\extensions\pi-contextclip` and the `interpret-recordings` skill to `...\skills\interpret-recordings`; release installs also copy `release.json` to the install root. Identical files are not copied again. If a binary is in use, close ContextClip from the tray and rerun.
 3. **Whisper (optional, `-Whisper`).** Runs the existing [`scripts/install-whisper.ps1`](../scripts/install-whisper.ps1) with `-Model <-WhisperModel>` and `-Backend <-WhisperBackend>` (defaults `tiny`, `auto`). See the README's Whisper section.
-4. **Clients.** Registers the stdio MCP server `video-prompting` → `%LOCALAPPDATA%\video-prompting\bin\video-prompting-mcp.exe` with every detected client, and installs the skill where the client supports skills. The MCP server finds `video-prompting.exe` next to itself, so no environment variables are written.
+4. **Clients.** Registers the stdio MCP server `contextclip` → `%LOCALAPPDATA%\contextclip\bin\contextclip-mcp.exe` with every detected client, and installs the skill where the client supports skills. The MCP server finds `contextclip.exe` next to itself, so no environment variables are written.
 
 The installer prints a summary table (client, item, status, detail). Status is one of `added`, `updated`, `unchanged`, `removed`, `absent`, `manual` (a step you must do yourself, with the exact command), `skipped`, `failed` (exit code 1), or `would …` under `-WhatIf`. Client config contents and CLI output are never printed.
 
@@ -90,20 +90,20 @@ The installer prints a summary table (client, item, status, detail). Status is o
 | `-OmitExtensions` | On install or update, skip copying the Pi / Gentle Shell extension and adding it to `settings.json`. Existing extension files and entries stay in place; binaries, selected clients, MCP registrations and skill installation are unaffected. Cannot be combined with `-Uninstall`. |
 | `-Source auto\|build\|release` | `auto`: build from a clone, otherwise download. |
 | `-Update` | Force the release path (latest by default) even inside a clone; equivalent to `-Source release` and incompatible with `-Source build`. |
-| `-Version <tag>` / `-Repository owner/name` | Release to download (default `latest` from `JoseGomis299/video-prompting`). |
+| `-Version <tag>` / `-Repository owner/name` | Release to download (default `latest` from `JoseGomis299/contextclip`). |
 | `-ReleaseDir <folder>` | Use a local copy of the zip (+ `.sha256`) instead of downloading. |
 | `-Sha256 <hex>` | Pin the expected zip hash. This overrides the `.sha256` file. |
-| `-InstallDir <path>` | Install root (default `%LOCALAPPDATA%\video-prompting`). |
+| `-InstallDir <path>` | Install root (default `%LOCALAPPDATA%\contextclip`). |
 | `-NoBuild` | From a clone, skip `cargo build` and use `target\release` as is. |
 | `-Whisper`, `-WhisperModel tiny\|small\|turbo`, `-WhisperBackend auto\|cpu\|cuda` | Also run `install-whisper.ps1`. |
 | `-WhatIf` | Print the plan; build, download, write and client CLIs are all skipped. |
-| `-Uninstall` | Remove the registrations, the skill copies that still match the installed copy, and the exact files and folders the installer copied (`bin\video-prompting.exe`, `bin\video-prompting-mcp.exe`, `extensions\pi-video-prompting`, `skills\interpret-recordings`, `release.json`). `bin`, `extensions` and `skills` are deleted only when nothing else is left in them, so a custom `-InstallDir` keeps your own files. The `whisper` folder and backups are kept. |
+| `-Uninstall` | Remove the registrations, the skill copies that still match the installed copy, and the exact files and folders the installer copied (`bin\contextclip.exe`, `bin\contextclip-mcp.exe`, `extensions\pi-contextclip`, `skills\interpret-recordings`, `release.json`). `bin`, `extensions` and `skills` are deleted only when nothing else is left in them, so a custom `-InstallDir` keeps your own files. The `whisper` folder and backups are kept. |
 
 **Safety**
 
 - Reruns are idempotent. An entry that is already correct is left alone: the file is not rewritten, no backup is made and no CLI `add` runs.
-- The installer only touches an entry whose command is exactly the `video-prompting-mcp.exe` it installs. An existing `video-prompting` entry that points to another command (another checkout, a manual setup) is treated as yours: install and uninstall leave it byte-identical and report a `manual` step. If you want the installer to manage it, remove that entry yourself (or point it at the installed path) and rerun.
-- Before a config edit that adds or changes entries, the original is copied to `<file>.video-prompting-backup-<yyyyMMdd-HHmmss>`. A replaced skill folder is moved to `%LOCALAPPDATA%\video-prompting\backups\<stamp>\`. Removing the installer's own entries on `-Uninstall` trims the file without making a backup; everything that is not ours stays untouched.
+- The installer only touches an entry whose command is exactly the `contextclip-mcp.exe` it installs. An existing `contextclip` entry that points to another command (another checkout, a manual setup) is treated as yours: install and uninstall leave it byte-identical and report a `manual` step. If you want the installer to manage it, remove that entry yourself (or point it at the installed path) and rerun.
+- Before a config edit that adds or changes entries, the original is copied to `<file>.contextclip-backup-<yyyyMMdd-HHmmss>`. A replaced skill folder is moved to `%LOCALAPPDATA%\contextclip\backups\<stamp>\`. Removing the installer's own entries on `-Uninstall` trims the file without making a backup; everything that is not ours stays untouched.
 - The installer only touches its own entry. Every unrelated key, server and extension is kept.
 - A config it cannot parse (for example JSON with comments) is left untouched and reported as `manual`. So is a config file that is a symlink.
 - `-InstallDir` must be an absolute local path. It cannot be a drive root, a system folder, your profile, `%LOCALAPPDATA%`/`%APPDATA%` itself, a link, or a path with shell metacharacters.
@@ -116,16 +116,16 @@ Detection: a client counts as installed when its CLI is on `PATH` or its config 
 
 | Client | MCP registration | Skill | Detected by |
 |---|---|---|---|
-| **Claude Code** | `claude mcp add --scope user video-prompting -- <mcp.exe>` (checked first with `claude mcp get video-prompting`; an entry that points to another command is left alone and reported as `manual`). Without the CLI the installer prints this command as a `manual` step; it does not edit `~/.claude.json`. | `~/.claude/skills/interpret-recordings/` | `claude`, `~/.claude` |
-| **Codex** | `codex mcp add video-prompting -- <mcp.exe>` (checked with `codex mcp get video-prompting --json`). Without the CLI: `[mcp_servers.video-prompting]` `command = "<mcp.exe>"` in `%CODEX_HOME%\config.toml` or `~/.codex/config.toml`. | `~/.agents/skills/interpret-recordings/` | `codex`, `~/.codex` |
-| **OpenCode** | Edits `~/.config/opencode/opencode.json` (or `opencode.jsonc`; `$XDG_CONFIG_HOME` is honoured). If the file already uses the V2 `mcp.servers` map: `mcp.servers.video-prompting = { "type": "local", "command": ["<mcp.exe>"] }`. Otherwise the V1 form `mcp.video-prompting = { "type": "local", "command": ["<mcp.exe>"], "enabled": true }`, which V2 still reads. | `~/.agents/skills/` (OpenCode reads it) | `opencode`, `~/.config/opencode` |
-| **Antigravity** | `agy mcp add video-prompting <mcp.exe>` (add-or-update). It is skipped when `~/.gemini/config/mcp_config.json` already has the same command. Without the CLI the installer edits that file: `mcpServers.video-prompting.command`. | `~/.agents/skills/` (read by the Antigravity App and CLI) | `agy`, `~/.gemini/config`, `~/.gemini/antigravity` |
-| **Pi / Gentle Shell** | For each agent dir that exists (`$PI_CODING_AGENT_DIR`, `~/.pi/agent`, `~/.gentle-shell/agent`), sets `mcpServers.video-prompting.command` in `<agent-dir>/mcp.json`. By default it also adds `<install>/extensions/pi-video-prompting/index.ts` to `extensions` in `<agent-dir>/settings.json`, unless a `pi-video-prompting` extension is already listed. `-OmitExtensions` skips the settings edit without affecting `mcp.json`. | `~/.agents/skills/` (Pi reads it) | `pi`, those dirs |
+| **Claude Code** | `claude mcp add --scope user contextclip -- <mcp.exe>` (checked first with `claude mcp get contextclip`; an entry that points to another command is left alone and reported as `manual`). Without the CLI the installer prints this command as a `manual` step; it does not edit `~/.claude.json`. | `~/.claude/skills/interpret-recordings/` | `claude`, `~/.claude` |
+| **Codex** | `codex mcp add contextclip -- <mcp.exe>` (checked with `codex mcp get contextclip --json`). Without the CLI: `[mcp_servers.contextclip]` `command = "<mcp.exe>"` in `%CODEX_HOME%\config.toml` or `~/.codex/config.toml`. | `~/.agents/skills/interpret-recordings/` | `codex`, `~/.codex` |
+| **OpenCode** | Edits `~/.config/opencode/opencode.json` (or `opencode.jsonc`; `$XDG_CONFIG_HOME` is honoured). If the file already uses the V2 `mcp.servers` map: `mcp.servers.contextclip = { "type": "local", "command": ["<mcp.exe>"] }`. Otherwise the V1 form `mcp.contextclip = { "type": "local", "command": ["<mcp.exe>"], "enabled": true }`, which V2 still reads. | `~/.agents/skills/` (OpenCode reads it) | `opencode`, `~/.config/opencode` |
+| **Antigravity** | `agy mcp add contextclip <mcp.exe>` (add-or-update). It is skipped when `~/.gemini/config/mcp_config.json` already has the same command. Without the CLI the installer edits that file: `mcpServers.contextclip.command`. | `~/.agents/skills/` (read by the Antigravity App and CLI) | `agy`, `~/.gemini/config`, `~/.gemini/antigravity` |
+| **Pi / Gentle Shell** | For each agent dir that exists (`$PI_CODING_AGENT_DIR`, `~/.pi/agent`, `~/.gentle-shell/agent`), sets `mcpServers.contextclip.command` in `<agent-dir>/mcp.json`. By default it also adds `<install>/extensions/pi-contextclip/index.ts` to `extensions` in `<agent-dir>/settings.json`, unless a `pi-contextclip` extension is already listed. `-OmitExtensions` skips the settings edit without affecting `mcp.json`. | `~/.agents/skills/` (Pi reads it) | `pi`, those dirs |
 
 Notes:
 
 - **One shared skill copy.** `~/.agents/skills` is the cross-tool Agent Skills folder that Codex, OpenCode, Antigravity and Pi all read, so the skill is copied there once instead of into each tool's own folder (which would create name collisions in Pi). Claude Code only reads `~/.claude/skills`. OpenCode also reads `~/.claude/skills`, but it resolves duplicate IDs by precedence, so the identical second copy is harmless.
-- **Pi edits files directly.** The installer edits `mcp.json` for MCP and `settings.json` for the extension. Gentle Shell keeps a separate agent dir and has no standalone CLI on `PATH`. The extension finds the installed app via `VIDEO_PROMPTING_APP`, a clone's `target\release|debug`, the `bin\video-prompting.exe` next to the installed extension (`<InstallDir>\bin`, so a custom `-InstallDir` works), or `%LOCALAPPDATA%\video-prompting\bin\video-prompting.exe`.
+- **Pi edits files directly.** The installer edits `mcp.json` for MCP and `settings.json` for the extension. Gentle Shell keeps a separate agent dir and has no standalone CLI on `PATH`. The extension finds the installed app via `CONTEXTCLIP_APP`, a clone's `target\release|debug`, the `bin\contextclip.exe` next to the installed extension (`<InstallDir>\bin`, so a custom `-InstallDir` works), or `%LOCALAPPDATA%\contextclip\bin\contextclip.exe`.
 - **OpenCode is edited directly.** OpenCode V2 has a non-interactive `opencode mcp add --global`, but it has no read-only `get` to check for an existing entry, and V1's `mcp add` is interactive. A documented config edit is therefore the only idempotent option that covers both versions.
 
 ## Release asset (packaging only)
@@ -133,17 +133,17 @@ Notes:
 `scripts/package-release.ps1` builds with `cargo build --workspace --release` (`-NoBuild` to skip) and writes:
 
 ```text
-target\package\video-prompting-windows-x64.zip
-target\package\video-prompting-windows-x64.zip.sha256   # "<sha256>  video-prompting-windows-x64.zip"
+target\package\contextclip-windows-x64.zip
+target\package\contextclip-windows-x64.zip.sha256   # "<sha256>  contextclip-windows-x64.zip"
 target\package\install.ps1                              # compatibility installer
-target\package\video-prompting-installer.exe
-target\package\video-prompting-installer.exe.sha256
+target\package\contextclip-installer.exe
+target\package\contextclip-installer.exe.sha256
 ```
 
-Zip layout: `bin\video-prompting.exe`, `bin\video-prompting-mcp.exe`, `extensions\pi-video-prompting\*` (no tests), `skills\interpret-recordings\*`, `scripts\install-whisper.ps1`, `release.json`. The script does not publish. To publish, upload all five files to a GitHub release yourself, for example:
+Zip layout: `bin\contextclip.exe`, `bin\contextclip-mcp.exe`, `extensions\pi-contextclip\*` (no tests), `skills\interpret-recordings\*`, `scripts\install-whisper.ps1`, `release.json`. The script does not publish. To publish, upload all five files to a GitHub release yourself, for example:
 
 ```powershell
-gh release create v0.1.0 target\package\video-prompting-windows-x64.zip target\package\video-prompting-windows-x64.zip.sha256 target\package\install.ps1 target\package\video-prompting-installer.exe target\package\video-prompting-installer.exe.sha256 --title "Video Prompting v0.1.0" --notes "Initial Windows release"
+gh release create v0.1.0 target\package\contextclip-windows-x64.zip target\package\contextclip-windows-x64.zip.sha256 target\package\install.ps1 target\package\contextclip-installer.exe target\package\contextclip-installer.exe.sha256 --title "ContextClip v0.1.0" --notes "Initial Windows release"
 ```
 
 The installer's default `-Version latest` and the one-command URL both read from `releases/latest/download/`.

@@ -6,7 +6,7 @@ fn install(clients: Vec<String>) -> Plan {
         action: "install".into(),
         clients,
         backend: "auto".into(),
-        root: "fixture/Video Prompting".into(),
+        root: "fixture/ContextClip".into(),
         ..Plan::default()
     }
 }
@@ -104,7 +104,7 @@ fn detected_registrations_and_plugins_can_be_changed_independently() {
     assert!(summary.contains("Keep enabled (no change)"));
     assert!(summary.contains("codex"));
     assert!(summary.contains("opencode"));
-    assert!(summary.contains("fixture/Video Prompting"));
+    assert!(summary.contains("fixture/ContextClip"));
 }
 
 #[test]

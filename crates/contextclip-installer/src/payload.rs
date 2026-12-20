@@ -17,13 +17,13 @@ use paths::{
 };
 
 const META: &str = "release.json";
-const BINARIES: [&str; 2] = ["bin/video-prompting.exe", "bin/video-prompting-mcp.exe"];
+const BINARIES: [&str; 2] = ["bin/contextclip.exe", "bin/contextclip-mcp.exe"];
 const SKILL: &str = "skills/interpret-recordings";
-const EXTENSION: &str = "extensions/pi-video-prompting";
+const EXTENSION: &str = "extensions/pi-contextclip";
 const SKILL_ENTRY: &str = "skills/interpret-recordings/SKILL.md";
-const EXTENSION_ENTRY: &str = "extensions/pi-video-prompting/index.ts";
+const EXTENSION_ENTRY: &str = "extensions/pi-contextclip/index.ts";
 // The two named trees can contain user files, which are not recursively removed.
-const INVENTORY: &str = ".video-prompting-payload.json";
+const INVENTORY: &str = ".contextclip-payload.json";
 
 type Files = BTreeSet<PathBuf>;
 
@@ -91,12 +91,12 @@ fn staged_files(root: &Path) -> Result<Files, String> {
     let meta = root.join(META);
     let _guard = pin_directories(root)?;
     let release = read_json(&meta)?;
-    if release["name"].as_str() != Some("video-prompting")
+    if release["name"].as_str() != Some("contextclip")
         || ["version", "asset"].into_iter().any(|key| {
             release[key].as_str().is_none_or(|value| value.trim().is_empty())
         })
     {
-        return Err(format!("Invalid '{}': expected Video Prompting release metadata", meta.display()));
+        return Err(format!("Invalid '{}': expected ContextClip release metadata", meta.display()));
     }
     let mut files = BINARIES.into_iter().chain([META]).map(PathBuf::from).collect();
     for tree in [SKILL, EXTENSION] {

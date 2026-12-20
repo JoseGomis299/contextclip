@@ -25,10 +25,10 @@ fn client_label(id: &str) -> String {
 }
 
 const ACTIONS: [(&str, &str, &str); 4] = [
-    ("install", "Install", "Set up Video Prompting on this PC."),
+    ("install", "Install", "Set up ContextClip on this PC."),
     ("update", "Update", "Install the newer release, keeping unchanged files and registrations."),
     ("check", "Check for updates", "Compare installed and latest versions without changing anything."),
-    ("uninstall", "Uninstall", "Remove Video Prompting and the integrations you select."),
+    ("uninstall", "Uninstall", "Remove ContextClip and the integrations you select."),
 ];
 const MODELS: [(&str, &str, &str); 4] = [
     ("turbo", "Turbo (~574 MB)  Recommended", "Model only. Highest accuracy. Recommended and selected by default; uses more memory and disk than Small or Tiny."),
@@ -338,7 +338,7 @@ impl<'a> Session<'a> {
             index + 1, steps.len(), "#".repeat(index + 1), ".".repeat(steps.len() - index - 1), context,
         );
         frame.lines = vec![
-            Line::new(Tone::Accent, fit("VIDEO PROMPTING", width)),
+            Line::new(Tone::Accent, fit("CONTEXTCLIP", width)),
             Line::new(Tone::Title, fit(&progress, width)),
             Line::new(Tone::Normal, ""),
             Line::new(Tone::Title, fit(self.step.title(), width)),

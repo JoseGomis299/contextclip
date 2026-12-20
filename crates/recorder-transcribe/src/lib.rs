@@ -28,12 +28,12 @@ pub use runner::{TranscriptionStep, transcribe, transcribe_with_steps};
 pub use whisper_json::{parse_server_json, parse_whisper_json};
 
 /// Environment variable naming the `whisper-cli` executable.
-pub const CLI_ENV: &str = "VIDEO_PROMPTING_WHISPER_CLI";
+pub const CLI_ENV: &str = "CONTEXTCLIP_WHISPER_CLI";
 /// Environment variable naming the ggml model file.
-pub const MODEL_ENV: &str = "VIDEO_PROMPTING_WHISPER_MODEL";
+pub const MODEL_ENV: &str = "CONTEXTCLIP_WHISPER_MODEL";
 /// Environment variable naming a Silero VAD ggml model; overrides the
 /// `ggml-silero-*.bin` found next to the Whisper model.
-pub const VAD_MODEL_ENV: &str = "VIDEO_PROMPTING_WHISPER_VAD_MODEL";
+pub const VAD_MODEL_ENV: &str = "CONTEXTCLIP_WHISPER_VAD_MODEL";
 
 /// File name of the server shipped next to `whisper-cli` in whisper.cpp releases.
 #[cfg(windows)]
@@ -175,7 +175,7 @@ impl WhisperConfig {
     }
 
     /// Reads [`CLI_ENV`] and [`MODEL_ENV`], falling back for any unset variable
-    /// to `%LOCALAPPDATA%\video-prompting\whisper\`. [`VAD_MODEL_ENV`], when
+    /// to `%LOCALAPPDATA%\contextclip\whisper\`. [`VAD_MODEL_ENV`], when
     /// set, replaces the VAD model found next to the Whisper model.
     pub fn from_env() -> Result<Self, Unavailable> {
         let mut config = Self::from_env_paths()?;
@@ -190,7 +190,7 @@ impl WhisperConfig {
         let env_model = std::env::var_os(MODEL_ENV).map(PathBuf::from).filter(|p| !p.as_os_str().is_empty());
         let (auto_cli, auto_model) = if env_cli.is_none() || env_model.is_none() {
             std::env::var_os("LOCALAPPDATA")
-                .map(|root| PathBuf::from(root).join("video-prompting").join("whisper"))
+                .map(|root| PathBuf::from(root).join("contextclip").join("whisper"))
                 .map(|dir| Self::discover_in(&dir))
                 .unwrap_or((None, None))
         } else {

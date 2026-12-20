@@ -304,11 +304,11 @@ fn wait_for<T>(why: &str, mut poll: impl FnMut() -> Option<T>) -> T {
 fn unavailable_reasons_tell_the_user_what_to_configure() {
     assert_eq!(
         unavailable_reason(&Unavailable::CliNotConfigured),
-        "set VIDEO_PROMPTING_WHISPER_CLI to the whisper-cli executable"
+        "set CONTEXTCLIP_WHISPER_CLI to the whisper-cli executable"
     );
     assert_eq!(
         unavailable_reason(&Unavailable::ModelNotConfigured),
-        "set VIDEO_PROMPTING_WHISPER_MODEL to a ggml model file"
+        "set CONTEXTCLIP_WHISPER_MODEL to a ggml model file"
     );
     assert_eq!(
         unavailable_reason(&Unavailable::CliNotFound(PathBuf::from("C:/w/whisper-cli.exe"))),
@@ -456,12 +456,12 @@ fn server_fallback_surfaces_notice_once_and_completes_via_cli() {
 }
 
 #[test]
-#[ignore = "needs real Whisper CLI/server, model, and VIDEO_PROMPTING_TEST_SPEECH_WAV"]
+#[ignore = "needs real Whisper CLI/server, model, and CONTEXTCLIP_TEST_SPEECH_WAV"]
 fn real_whisper_warm_stop_to_final_timing() {
     let (Ok(config), Some(wav_os)) =
-        (WhisperConfig::from_env(), std::env::var_os("VIDEO_PROMPTING_TEST_SPEECH_WAV"))
+        (WhisperConfig::from_env(), std::env::var_os("CONTEXTCLIP_TEST_SPEECH_WAV"))
     else {
-        eprintln!("skipping: Whisper or VIDEO_PROMPTING_TEST_SPEECH_WAV not set");
+        eprintln!("skipping: Whisper or CONTEXTCLIP_TEST_SPEECH_WAV not set");
         return;
     };
     let wav = PathBuf::from(wav_os);

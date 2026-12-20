@@ -19,17 +19,17 @@ Local Whisper transcription for recordings, using the
 3. Point the recorder at the files (and optionally a Silero VAD model):
 
    ```powershell
-   setx VIDEO_PROMPTING_WHISPER_CLI       "C:\tools\whisper\whisper-cli.exe"
-   setx VIDEO_PROMPTING_WHISPER_MODEL     "C:\tools\whisper\ggml-base.bin"
-   setx VIDEO_PROMPTING_WHISPER_VAD_MODEL "C:\tools\whisper\ggml-silero-v6.2.0.bin"
+   setx CONTEXTCLIP_WHISPER_CLI       "C:\tools\whisper\whisper-cli.exe"
+   setx CONTEXTCLIP_WHISPER_MODEL     "C:\tools\whisper\ggml-base.bin"
+   setx CONTEXTCLIP_WHISPER_VAD_MODEL "C:\tools\whisper\ggml-silero-v6.2.0.bin"
    ```
 
    Restart the tray recorder after changing its environment (an already running
    process won't see variables set by `setx`). For variables left unset the
-   recorder also looks in `%LOCALAPPDATA%\video-prompting\whisper\`. A
+   recorder also looks in `%LOCALAPPDATA%\contextclip\whisper\`. A
    `ggml-silero-*.bin` file in the same directory as the Whisper model is
    discovered automatically (and never chosen as the Whisper model); setting
-   `VIDEO_PROMPTING_WHISPER_VAD_MODEL` overrides it. When `whisper-server.exe`
+   `CONTEXTCLIP_WHISPER_VAD_MODEL` overrides it. When `whisper-server.exe`
    is present next to `whisper-cli.exe` (as in official whisper.cpp releases),
    `WhisperEngine` keeps the model loaded across requests; otherwise it falls
    back transparently to `whisper-cli.exe`.
@@ -143,7 +143,7 @@ cargo test --manifest-path crates/recorder-transcribe/Cargo.toml
 cargo test --manifest-path crates/recorder-transcribe/Cargo.toml -- --ignored
 ```
 
-To include the speech tests, also set `VIDEO_PROMPTING_TEST_SPEECH_WAV`
+To include the speech tests, also set `CONTEXTCLIP_TEST_SPEECH_WAV`
 to a synthetic 16 kHz, 16-bit mono WAV containing at least four seconds of
 speech. The final-path test prints its wall time and text.
 

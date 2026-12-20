@@ -1,6 +1,6 @@
 [package]
 name = "recorder-library"
-version = "0.2.2"
+version = "0.3.0"
 edition = "2024"
 publish = false
 description = "Local recording library: finalized packages, screenshots, transcripts, review history and search"

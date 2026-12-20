@@ -363,7 +363,7 @@ impl Decider for AppDecider {
         let deadline = Instant::now() + ANSWER_TIMEOUT;
         let request = match question {
             Question::Share(request) => {
-                let title = "Video Prompting: share with an AI assistant?";
+                let title = "ContextClip: share with an AI assistant?";
                 return match ask(title, &share_prompt(request), Some(["&Allow", "&Deny"]), ANSWER_TIMEOUT) {
                     Answer::Yes => Decision::Approved,
                     Answer::No => Decision::Declined,

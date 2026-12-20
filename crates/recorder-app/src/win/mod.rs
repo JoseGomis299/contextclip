@@ -72,10 +72,10 @@ use screenshot_notice::ScreenshotNotice;
 use tooltip::{Tooltip, screen_anchor};
 use tray::Tray;
 
-const SHELL_CLASS: PCWSTR = w!("VideoPromptingShell");
-pub(crate) const OVERLAY_CLASS: PCWSTR = w!("VideoPromptingOverlay");
-pub(crate) const TOOLBAR_CLASS: PCWSTR = w!("VideoPromptingToolbar");
-pub(crate) const CAMERA_CLASS: PCWSTR = w!("VideoPromptingCamera");
+const SHELL_CLASS: PCWSTR = w!("ContextClipShell");
+pub(crate) const OVERLAY_CLASS: PCWSTR = w!("ContextClipOverlay");
+pub(crate) const TOOLBAR_CLASS: PCWSTR = w!("ContextClipToolbar");
+pub(crate) const CAMERA_CLASS: PCWSTR = w!("ContextClipCamera");
 pub(crate) const WM_TRAY: u32 = WM_APP + 1;
 /// A recording request from the control pipe is waiting (see `control`).
 pub(crate) const WM_REMOTE: u32 = WM_APP + 2;
@@ -106,10 +106,10 @@ fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(Some(0)).collect()
 }
 
-/// Appends to `%LOCALAPPDATA%\video-prompting\recorder-app.log` and stderr.
+/// Appends to `%LOCALAPPDATA%\contextclip\recorder-app.log` and stderr.
 pub fn log(line: &str) {
     eprintln!("{line}");
-    let Some(dir) = std::env::var_os("LOCALAPPDATA").map(|root| PathBuf::from(root).join("video-prompting")) else {
+    let Some(dir) = std::env::var_os("LOCALAPPDATA").map(|root| PathBuf::from(root).join("contextclip")) else {
         return;
     };
     let _ = std::fs::create_dir_all(&dir);
@@ -120,9 +120,12 @@ pub fn log(line: &str) {
     }
 }
 
-/// `%APPDATA%\video-prompting\config.toml`.
+/// `%APPDATA%\contextclip\config.toml`.
 pub fn config_path() -> Option<PathBuf> {
-    std::env::var_os("APPDATA").map(|root| PathBuf::from(root).join("video-prompting").join("config.toml"))
+    let appdata = PathBuf::from(std::env::var_os("APPDATA")?);
+    let current = appdata.join("contextclip").join("config.toml");
+    let legacy = appdata.join("video-prompting").join("config.toml");
+    Some(if !current.exists() && legacy.exists() { legacy } else { current })
 }
 
 /// Asks the person at the desk whether a remotely requested recording may
@@ -130,7 +133,7 @@ pub fn config_path() -> Option<PathBuf> {
 /// No and closes itself as declined after `timeout`; nothing is captured
 /// unless this returns [`Answer::Yes`].
 pub fn confirm_recording_request(prompt: &str, timeout: Duration) -> Answer {
-    control::ask("Video Prompting: start recording?", prompt, None, timeout)
+    control::ask("ContextClip: start recording?", prompt, None, timeout)
 }
 
 fn request_for(action: Action) -> Option<Request> {
@@ -237,7 +240,7 @@ pub fn run(
         class.lpfnWndProc = Some(screenshot_notice::wndproc);
         class.style = Default::default();
         RegisterClassW(&class);
-        CreateWindowExW(WS_EX_TOOLWINDOW, SHELL_CLASS, w!("Video Prompting"), WS_POPUP, 0, 0, 0, 0, None, None, Some(instance()), None)?
+        CreateWindowExW(WS_EX_TOOLWINDOW, SHELL_CLASS, w!("ContextClip"), WS_POPUP, 0, 0, 0, 0, None, None, Some(instance()), None)?
     };
     // SAFETY: no preconditions.
     let (width, height) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
@@ -570,7 +573,7 @@ impl App {
                     let decision = self.session.prune_recordings(
                         self.config.retention_days(), deadline,
                         |prompt, remaining| match control::ask(
-                            "Video Prompting: permanently delete recordings?",
+                            "ContextClip: permanently delete recordings?",
                             prompt,
                             Some(["&Delete permanently", "&Cancel"]),
                             remaining,

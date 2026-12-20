@@ -1,58 +1,58 @@
-# Video Prompting
+# ContextClip
 
-Video Prompting is a Windows desktop screen recorder and local MCP server that prepares screen recordings, narration transcripts, annotated frames, clips and targeted screenshots for AI assistants.
+ContextClip is a Windows desktop screen recorder and local MCP server that prepares screen recordings, narration transcripts, annotated frames, clips and targeted screenshots for AI assistants.
 
-You record with a tray app, annotate while paused or frozen, and stop when the moment is over. The finished recording is stored locally and exposed to AI clients through `video-prompting-mcp.exe`. Content is shared with a client only after you approve each request in the desktop app; recordings stay local unless you choose to send them.
+You record with a tray app, annotate while paused or frozen, and stop when the moment is over. The finished recording is stored locally and exposed to AI clients through `contextclip-mcp.exe`. Content is shared with a client only after you approve each request in the desktop app; recordings stay local unless you choose to send them.
 
 ## Quick start
 
 ### Install or update the native setup wizard
 
-Requires Windows 11, PowerShell 5.1 or 7+, and an interactive terminal. This downloads the latest native installer, verifies its published SHA-256, opens the [English setup wizard](docs/install.md#native-windows-installer), and removes the temporary download. After choosing Install or Update, open a new terminal and run `video-prompting` from any directory to reopen the wizard.
+Requires Windows 11, PowerShell 5.1 or 7+, and an interactive terminal. This downloads the latest native installer, verifies its published SHA-256, opens the [English setup wizard](docs/install.md#native-windows-installer), and removes the temporary download. After choosing Install or Update, open a new terminal and run `contextclip` from any directory to reopen the wizard.
 
 ```powershell
 $ErrorActionPreference = 'Stop'
-$dir = Join-Path $env:TEMP "video-prompting-setup-$PID"
+$dir = Join-Path $env:TEMP "contextclip-setup-$PID"
 try {
   New-Item -ItemType Directory -Force $dir | Out-Null
-  $exe = Join-Path $dir 'video-prompting-installer.exe'
-  $base = 'https://github.com/JoseGomis299/video-prompting/releases/latest/download'
-  Invoke-WebRequest "$base/video-prompting-installer.exe" -OutFile $exe
-  $expected = ((Invoke-WebRequest "$base/video-prompting-installer.exe.sha256").Content -split '\s+')[0]
+  $exe = Join-Path $dir 'contextclip-installer.exe'
+  $base = 'https://github.com/JoseGomis299/contextclip/releases/latest/download'
+  Invoke-WebRequest "$base/contextclip-installer.exe" -OutFile $exe
+  $expected = ((Invoke-WebRequest "$base/contextclip-installer.exe.sha256").Content -split '\s+')[0]
   if ((Get-FileHash $exe -Algorithm SHA256).Hash -ne $expected) { throw 'Installer SHA-256 mismatch' }
   & $exe
-  if ($LASTEXITCODE -ne 0) { throw "Video Prompting setup failed (exit $LASTEXITCODE)" }
+  if ($LASTEXITCODE -ne 0) { throw "ContextClip setup failed (exit $LASTEXITCODE)" }
 } finally {
   Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
 }
 ```
 
-To build the installer from source instead, run `cargo build --release --locked -p video-prompting-installer` and open `target\release\video-prompting-installer.exe`.
+To build the installer from source instead, run `cargo build --release --locked -p contextclip-installer` and open `target\release\contextclip-installer.exe`.
 
 ### Run with npm
 
 On Windows 11 with Node.js 18 or newer, the npm launcher downloads the latest published installer, verifies its SHA-256 and opens the same wizard:
 
 ```powershell
-npx video-prompting
+npx contextclip
 ```
 
 Or install the command globally and run it from any directory:
 
 ```powershell
-npm install -g video-prompting
-video-prompting
+npm install -g contextclip
+contextclip
 ```
 
-After the wizard installs or updates the app, `video-prompting` is also added to your user `PATH` for new terminals, so npm is no longer required. See the [npm package](packages/npm/README.md) for arguments, cache location and platform requirements.
+After the wizard installs or updates the app, `contextclip` is also added to your user `PATH` for new terminals, so npm is no longer required. See the [npm package](packages/npm/README.md) for arguments, cache location and platform requirements.
 
 ### From a clone
 
 Requires the Rust MSVC toolchain, Visual Studio C++ Build Tools and Windows 11 SDK `10.0.26100.0` or newer.
 
 ```powershell
-cargo build --release --locked -p video-prompting-installer
-target\release\video-prompting-installer.exe
+cargo build --release --locked -p contextclip-installer
+target\release\contextclip-installer.exe
 ```
 
 To install an unreleased build offline, package it with `powershell -ExecutionPolicy Bypass -File scripts\package-release.ps1` and pass `--release-dir target\package` to the installer. See [docs/install.md](docs/install.md#native-windows-installer) for unattended options, client and plugin selection, Whisper and uninstall.
@@ -66,17 +66,17 @@ record → finalize into the local library → AI client calls MCP → you appro
 1. **Record.** The tray app captures a monitor, window or region with native Windows Graphics Capture and Media Foundation H.264/AAC MP4 encoding. Capture is pause-aware, so paused time is excluded from the media timeline. Microphone narration, application audio and optional system audio are captured alongside it.
 2. **Annotate while recording.** Use the floating toolbar, region screenshots, frozen annotation canvas, cursor trail, click ripples and keystroke HUD. A shortcut marks exactly the moment you want to explain.
 3. **Finalize.** Stopping writes an immutable recording folder under the library root with `metadata.json`, `video.mp4`, `narration.wav` / `system.wav`, screenshots, optional `events.json` and an optional `transcript.json`. Background overview-grid generation picks distinct moments and keyframes. Missing Whisper never blocks finalizing.
-4. **Interpret through MCP.** Your AI client runs `video-prompting-mcp.exe` over stdio. It can list and search recordings freely, but any transcript, event log, screenshot, frame, overview grid, clip, video or audio access opens an Allow/Deny dialog in `video-prompting.exe` (default Deny, cancellable with `Esc`, auto-declined after 120 s, over a current-user-only named pipe).
+4. **Interpret through MCP.** Your AI client runs `contextclip-mcp.exe` over stdio. It can list and search recordings freely, but any transcript, event log, screenshot, frame, overview grid, clip, video or audio access opens an Allow/Deny dialog in `contextclip.exe` (default Deny, cancellable with `Esc`, auto-declined after 120 s, over a current-user-only named pipe).
 5. **Review.** The client can append a review with a summary and key moments, which becomes part of the searchable record.
 
-Your library lives in `VIDEO_PROMPTING_LIBRARY` or by default `%USERPROFILE%\Videos\VideoPrompting`.
+Your library lives in `CONTEXTCLIP_LIBRARY` or by default `%USERPROFILE%\Videos\ContextClip`.
 
 ### Components
 
 | Crate | Binary / role |
 |---|---|
-| `crates/recorder-app` | `video-prompting.exe` — Windows tray app, global shortcuts, dockable toolbar, frozen annotation canvas, screenshot picker and notice, cursor trail, click/keystroke HUD, camera overlay, capture setup, overview-grid generation and the local MCP approval pipe (`\\.\pipe\video-prompting-control`). |
-| `crates/recorder-mcp` | `video-prompting-mcp.exe` — stdio MCP server exposing metadata, search, review history and per-call user-approved access to transcripts, events, screenshots, overview grids, frames, clips, video and audio, plus remote recording requests. |
+| `crates/recorder-app` | `contextclip.exe` — Windows tray app, global shortcuts, dockable toolbar, frozen annotation canvas, screenshot picker and notice, cursor trail, click/keystroke HUD, camera overlay, capture setup, overview-grid generation and the local MCP approval pipe (`\\.\pipe\contextclip-control`). |
+| `crates/recorder-mcp` | `contextclip-mcp.exe` — stdio MCP server exposing metadata, search, review history and per-call user-approved access to transcripts, events, screenshots, overview grids, frames, clips, video and audio, plus remote recording requests. |
 | `crates/recorder-capture` | Native Windows Graphics Capture + Direct3D11 + Media Foundation H.264/AAC MP4 recorder with pause-excluded timeline, configurable resolution/bitrate, and frame extraction. |
 | `crates/recorder-audio` | WASAPI microphone, process-tree application loopback and opt-in system loopback capture plus WAV narration export. |
 | `crates/recorder-library` | Atomic local recording archive (`<root>/<32-hex id>/`), finalized-only listing, screenshots, transcripts, keyframes, overview artifacts, append-only timestamped reviews and full-text search. |
@@ -89,13 +89,13 @@ See the [Windows visual style guide](docs/visual-style.md) for shared app chrome
 
 ## MCP and AI clients
 
-`scripts\install.ps1` registers the server automatically. To configure a client by hand, point it at `video-prompting-mcp.exe` (stdio transport, for example `%LOCALAPPDATA%\video-prompting\bin\video-prompting-mcp.exe` or `target\release\video-prompting-mcp.exe`):
+`scripts\install.ps1` registers the server automatically. To configure a client by hand, point it at `contextclip-mcp.exe` (stdio transport, for example `%LOCALAPPDATA%\contextclip\bin\contextclip-mcp.exe` or `target\release\contextclip-mcp.exe`):
 
 ```json
 {
   "mcpServers": {
-    "video-prompting": {
-      "command": "C:\\Users\\you\\AppData\\Local\\video-prompting\\bin\\video-prompting-mcp.exe"
+    "contextclip": {
+      "command": "C:\\Users\\you\\AppData\\Local\\contextclip\\bin\\contextclip-mcp.exe"
     }
   }
 }
@@ -129,7 +129,7 @@ For direct inspection without MCP, or clients that ignore MCP instructions, use 
 
 ## Recording features and shortcuts
 
-Default shortcuts (configurable in `%APPDATA%\video-prompting\config.toml`):
+Default shortcuts (configurable in `%APPDATA%\contextclip\config.toml`):
 
 | Shortcut | Config key | Action |
 |---|---|---|
@@ -142,22 +142,22 @@ Default shortcuts (configurable in `%APPDATA%\video-prompting\config.toml`):
 | `Ctrl+Alt+C` | `camera` | Toggle floating webcam overlay while recording (drag to move, drag edges/corners to resize, double-click for fullscreen, double-click or `Esc` to exit fullscreen) |
 | `Ctrl+Alt+A` | `audio_only` | Audio-only mode: choose Microphone, Microphone + System, or System audio only; stops when already recording |
 
-- **Screenshot confirmation:** a saved region screenshot shows a temporary thumbnail inside Video Prompting without taking focus. The notice shows `1/6` through `6/6` for the screenshots `/rec` attaches. Later screenshots are still saved and available through MCP, but `/rec` does not attach them. Click **×** to dismiss the notice without deleting the screenshot.
+- **Screenshot confirmation:** a saved region screenshot shows a temporary thumbnail inside ContextClip without taking focus. The notice shows `1/6` through `6/6` for the screenshots `/rec` attaches. Later screenshots are still saved and available through MCP, but `/rec` does not attach them. Click **×** to dismiss the notice without deleting the screenshot.
 - **Floating dockable toolbar:** appears while recording, docked centered at the top edge by default; drag the handle to move freely or dock to top, bottom, left or right (flips horizontal/vertical automatically). Never steals focus (`WS_EX_NOACTIVATE`) and is hidden from capture (`WDA_EXCLUDEFROMCAPTURE`).
 - **Frozen annotation:** click the pencil or use `Ctrl+Alt+D`. The drawing panel opens below the pencil toolbar and wraps its controls when space is tight. It offers pen, highlighter, line, arrow, rectangle, ellipse, eraser, undo, redo, clear and close; six quick color swatches plus a custom RGB selector; and independent sizes. Hover for tooltips; use `Tab` / `Shift+Tab` and `Enter` or `Space` to operate the panel from the keyboard. Hold `Shift` while dragging for squares/circles or 45° line snapping. `Esc` first dismisses an open dropdown; with no dropdown it closes drawing and discards current marks without stopping the recording.
 - **Audio policy:** microphone on by default (`narration.wav` + MP4 track); window targets record only that process tree's application audio (never silently falling back to the global mix); monitor targets keep system audio muted unless enabled under `[audio]` in `config.toml`.
-- **Video encoding (`[video]` in `%APPDATA%\video-prompting\config.toml`):** optional `max_width` (`2`–`16384`), `max_height` (`2`–`16384`) and `bitrate_kbps` (`100`–`200000`). Omitting them keeps native capture resolution and a size-based default bitrate; when a cap is set, frames (with overlays composited in capture space) are downscaled to even, aspect-ratio-preserving dimensions before H.264 encoding without upscaling smaller sources.
-- **Storage:** recordings live in `VIDEO_PROMPTING_LIBRARY` (default `%USERPROFILE%\Videos\VideoPrompting`), including optional `events.json` (clicks and keystrokes recorded only while the input overlay is on). Missing Whisper never blocks finalizing a recording.
+- **Video encoding (`[video]` in `%APPDATA%\contextclip\config.toml`):** optional `max_width` (`2`–`16384`), `max_height` (`2`–`16384`) and `bitrate_kbps` (`100`–`200000`). Omitting them keeps native capture resolution and a size-based default bitrate; when a cap is set, frames (with overlays composited in capture space) are downscaled to even, aspect-ratio-preserving dimensions before H.264 encoding without upscaling smaller sources.
+- **Storage:** recordings live in `CONTEXTCLIP_LIBRARY` (default `%USERPROFILE%\Videos\ContextClip`), including optional `events.json` (clicks and keystrokes recorded only while the input overlay is on). Missing Whisper never blocks finalizing a recording.
 
 ## Pi extension
 
-[extensions/pi-video-prompting/index.ts](extensions/pi-video-prompting/index.ts) is a zero-dependency Pi / Gentle Shell extension. Use `/rec` or `Alt+R` to open capture setup in the Windows app. Choose a target, adjust the icon toggles (hover or focus them to see their state), and confirm **Start Recording** locally; nothing records until then. The transcript is produced after Stop if **Save transcript** is on. Direct arguments are still available. When you stop, the extension stages the recording context, transcript, overview grid, screenshots and `events.json` **without sending**. In fullscreen Pi, click **View** to preview or **✕** to detach; use `/rec show` or **Alt+W** to preview and `/rec clear` or **Alt+X** to detach. Press `Enter` to send the draft with the staged attachment.
+[extensions/pi-contextclip/index.ts](extensions/pi-contextclip/index.ts) is a zero-dependency Pi / Gentle Shell extension. Use `/rec` or `Alt+R` to open capture setup in the Windows app. Choose a target, adjust the icon toggles (hover or focus them to see their state), and confirm **Start Recording** locally; nothing records until then. The transcript is produced after Stop if **Save transcript** is on. Direct arguments are still available. When you stop, the extension stages the recording context, transcript, overview grid, screenshots and `events.json` **without sending**. In fullscreen Pi, click **View** to preview or **✕** to detach; use `/rec show` or **Alt+W** to preview and `/rec clear` or **Alt+X** to detach. Press `Enter` to send the draft with the staged attachment.
 
-`scripts\install.ps1` copies the extension by default and adds it to settings when Pi / Gentle Shell is selected. Use `-OmitExtensions` on install or update to skip both steps without removing an existing extension or changing MCP registration or skills. Do not combine it with `-Uninstall`. If the app is not running, the extension launches it from `VIDEO_PROMPTING_APP`, a clone's `target\release` (or `target\debug`), the `bin` folder next to the installed extension, or `%LOCALAPPDATA%\video-prompting\bin`. See [extensions/pi-video-prompting/README.md](extensions/pi-video-prompting/README.md) for all subcommands (`/rec video|audio|audio+sys|system|attach [id]|show|ready|clear|prune`).
+`scripts\install.ps1` copies the extension by default and adds it to settings when Pi / Gentle Shell is selected. Use `-OmitExtensions` on install or update to skip both steps without removing an existing extension or changing MCP registration or skills. Do not combine it with `-Uninstall`. If the app is not running, the extension launches it from `CONTEXTCLIP_APP`, a clone's `target\release` (or `target\debug`), the `bin` folder next to the installed extension, or `%LOCALAPPDATA%\contextclip\bin`. See [extensions/pi-contextclip/README.md](extensions/pi-contextclip/README.md) for all subcommands (`/rec video|audio|audio+sys|system|attach [id]|show|ready|clear|prune`).
 
 ## Whisper setup (local transcription)
 
-Use `-Whisper` with the installer, or run the Whisper installer directly to place `whisper-cli.exe`, `whisper-server.exe`, required DLLs, a multilingual Whisper model (Tiny by default) and the Silero VAD model `ggml-silero-v6.2.0.bin` (~0.9 MB) inside `%LOCALAPPDATA%\video-prompting\whisper\` for automatic discovery with no environment variables:
+Use `-Whisper` with the installer, or run the Whisper installer directly to place `whisper-cli.exe`, `whisper-server.exe`, required DLLs, a multilingual Whisper model (Tiny by default) and the Silero VAD model `ggml-silero-v6.2.0.bin` (~0.9 MB) inside `%LOCALAPPDATA%\contextclip\whisper\` for automatic discovery with no environment variables:
 
 ```powershell
 # Auto-selects CUDA if an NVIDIA GPU is detected, otherwise CPU
@@ -169,12 +169,12 @@ Options:
 - `-Backend auto|cpu|cuda` (default `auto`): `cpu` downloads ~8 MB (`whisper-bin-x64.zip`); `cuda` downloads ~671 MB (`whisper-cublas-12.4.0-bin-x64.zip`, self-contained CUDA 12.4 DLLs requiring only an NVIDIA GPU driver).
 - `-Model tiny|small|turbo` (named only, default `tiny`): `ggml-tiny-q5_1.bin` (~32 MB), `ggml-small-q5_1.bin` (~190 MB), `ggml-large-v3-turbo-q5_0.bin` (~574 MB).
 - `-NoVad`: skip installing the Silero VAD model (`ggml-silero-v6.2.0.bin`).
-- `-Destination <path>`: install to a custom folder instead of `%LOCALAPPDATA%\video-prompting\whisper\`.
+- `-Destination <path>`: install to a custom folder instead of `%LOCALAPPDATA%\contextclip\whisper\`.
 - `-Force`: re-download and overwrite existing verified files.
 - `-SourceDir <path>`: install offline from a local directory containing the archives and model files.
 - `-SkipSmokeTest`: skip the binary startup checks (SHA-256 verification still runs).
 
-The installer verifies `whisper.cpp` v1.9.2 archives and model files against pinned SHA-256 hashes before extraction or placement, and runs `whisper-cli.exe --help` / `whisper-server.exe --help` before updating the install. These checks verify binary startup only; they do not load a model or test transcription. If a smoke check fails, the destination is left unchanged. Switching `-Model` removes the other managed model files from the destination, leaving Silero VAD and unrelated files alone. Override discovery with `VIDEO_PROMPTING_WHISPER_CLI`, `VIDEO_PROMPTING_WHISPER_MODEL` and `VIDEO_PROMPTING_WHISPER_VAD_MODEL`; clear an override to return to auto-discovery.
+The installer verifies `whisper.cpp` v1.9.2 archives and model files against pinned SHA-256 hashes before extraction or placement, and runs `whisper-cli.exe --help` / `whisper-server.exe --help` before updating the install. These checks verify binary startup only; they do not load a model or test transcription. If a smoke check fails, the destination is left unchanged. Switching `-Model` removes the other managed model files from the destination, leaving Silero VAD and unrelated files alone. Override discovery with `CONTEXTCLIP_WHISPER_CLI`, `CONTEXTCLIP_WHISPER_MODEL` and `CONTEXTCLIP_WHISPER_VAD_MODEL`; clear an override to return to auto-discovery.
 
 ## Build, test and release
 
@@ -183,11 +183,11 @@ The installer verifies `whisper.cpp` v1.9.2 archives and model files against pin
 cargo test --workspace
 
 # Run the Pi extension tests
-node --test extensions/pi-video-prompting/extension.test.ts
+node --test extensions/pi-contextclip/extension.test.ts
 
 # Build optimized release binaries:
-#   target\release\video-prompting.exe
-#   target\release\video-prompting-mcp.exe
+#   target\release\contextclip.exe
+#   target\release\contextclip-mcp.exe
 cargo build --workspace --release
 ```
 
@@ -213,4 +213,4 @@ To package a release locally (builds the workspace unless `-NoBuild` is passed):
 powershell -ExecutionPolicy Bypass -File scripts\package-release.ps1
 ```
 
-This writes `target\package\video-prompting-windows-x64.zip`, its `.sha256`, and `install.ps1`. Publishing them to a GitHub release is a manual step; see [docs/install.md](docs/install.md#release-asset-packaging-only) for the release layout and upload command.
+This writes `target\package\contextclip-windows-x64.zip`, its `.sha256`, and `install.ps1`. Publishing them to a GitHub release is a manual step; see [docs/install.md](docs/install.md#release-asset-packaging-only) for the release layout and upload command.

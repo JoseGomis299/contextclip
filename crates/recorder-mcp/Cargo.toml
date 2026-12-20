@@ -1,12 +1,12 @@
 [package]
 name = "recorder-mcp"
-version = "0.2.2"
+version = "0.3.0"
 edition = "2024"
 publish = false
-description = "MCP stdio server exposing the local Video Prompting recording library with per-call user approval"
+description = "MCP stdio server exposing the local ContextClip recording library with per-call user approval"
 
 [[bin]]
-name = "video-prompting-mcp"
+name = "contextclip-mcp"
 path = "src/main.rs"
 
 [dependencies]

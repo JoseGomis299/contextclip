@@ -17,7 +17,7 @@ use crate::theme;
 
 use super::layered::{Dib, Kind, Overlay};
 
-pub(super) const CLASS: PCWSTR = w!("VideoPromptingScreenshotNotice");
+pub(super) const CLASS: PCWSTR = w!("ContextClipScreenshotNotice");
 const DISPLAY_FOR: Duration = Duration::from_secs(5);
 const MARGIN: u32 = 16;
 const PADDING: u32 = 10;
@@ -186,7 +186,7 @@ mod tests {
         assert_eq!(attachment_label(1), "1/6 for /rec");
         assert_eq!(attachment_label(6), "6/6 for /rec");
         assert_eq!(attachment_label(7), "Not attached by /rec");
-        let pi_staging = include_str!("../../../../extensions/pi-video-prompting/staging.ts");
+        let pi_staging = include_str!("../../../../extensions/pi-contextclip/staging.ts");
         assert!(pi_staging.lines().any(|line| line == format!("const MAX_ATTACHED_SCREENSHOTS = {MAX_ATTACHED_SCREENSHOTS};")));
 
     }

@@ -353,8 +353,8 @@ fn transcribe_recording(
 }
 
 /// Transcribes captured audio with whisper.cpp via a session-scoped persistent
-/// [`WhisperEngine`], configured by `VIDEO_PROMPTING_WHISPER_CLI` /
-/// `VIDEO_PROMPTING_WHISPER_MODEL` (or `%LOCALAPPDATA%\video-prompting\whisper\`)
+/// [`WhisperEngine`], configured by `CONTEXTCLIP_WHISPER_CLI` /
+/// `CONTEXTCLIP_WHISPER_MODEL` (or `%LOCALAPPDATA%\contextclip\whisper\`)
 /// unless an explicit [`WhisperConfig`] is provided.
 #[derive(Default)]
 pub struct WhisperTranscriber {
@@ -474,8 +474,8 @@ impl Transcriber for WhisperTranscriber {
 
 pub fn unavailable_reason(why: &Unavailable) -> String {
     match why {
-        Unavailable::CliNotConfigured => "set VIDEO_PROMPTING_WHISPER_CLI to the whisper-cli executable".into(),
-        Unavailable::ModelNotConfigured => "set VIDEO_PROMPTING_WHISPER_MODEL to a ggml model file".into(),
+        Unavailable::CliNotConfigured => "set CONTEXTCLIP_WHISPER_CLI to the whisper-cli executable".into(),
+        Unavailable::ModelNotConfigured => "set CONTEXTCLIP_WHISPER_MODEL to a ggml model file".into(),
         Unavailable::CliNotFound(path) => format!("whisper-cli not found at {}", path.display()),
         Unavailable::ModelNotFound(path) => format!("Whisper model not found at {}", path.display()),
     }
