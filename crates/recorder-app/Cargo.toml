@@ -1,6 +1,6 @@
 [package]
 name = "recorder-app"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
 publish = false
 description = "Windows tray shell for the recorder: hotkeys, overlays and local confirmation"

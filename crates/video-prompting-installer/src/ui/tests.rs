@@ -18,6 +18,7 @@ fn session<'a>(plan: Plan, available: &'a [&'a str], plugins: &'a [String], capt
         plugins,
         capture,
         &Hardware { ram_gib: Some(16), threads: 8, vram_mib: Some(4096) },
+        None,
     )
 }
 
@@ -45,6 +46,24 @@ const SPACE: KeyCode = Char(' ');
 const CONFIRM: KeyCode = Char('y');
 
 #[test]
+fn newer_release_is_announced_and_update_is_selected_on_entry() {
+    let offer = UpdateOffer { installed: "0.2.0".into(), available: "0.2.1".into() };
+    let session = Session::new(
+        install(vec![]),
+        &["pi"],
+        &[],
+        false,
+        &Hardware { ram_gib: Some(16), threads: 8, vram_mib: Some(4096) },
+        Some(offer),
+    );
+    assert_eq!(session.plan.action, "update");
+    let (_, screens) = play(session, &[Esc]);
+    let first = screens[0].join("\n");
+    assert!(first.contains("Update available: 0.2.0 -> 0.2.1"), "{first}");
+    assert!(first.contains("> Update"), "{first}");
+}
+
+#[test]
 fn gentle_shell_users_can_identify_their_client_and_plugin() {
     let plugins = [String::from("pi")];
     let (_, screens) = play(session(install(vec![]), &["pi"], &plugins, false), &[Enter, Enter, Esc]);
@@ -57,7 +76,7 @@ fn gentle_shell_users_can_identify_their_client_and_plugin() {
 fn no_whisper_is_explicit_and_skips_runtime_backend_questions() {
     let (plan, screens) = play(
         session(install(vec![]), &[], &[], false),
-        &[Enter, Enter, Enter, Enter, Enter, CONFIRM],
+        &[Enter, Enter, Enter, Enter, Down, Down, Down, Enter, CONFIRM],
     );
     assert_eq!(plan.unwrap().model, None);
     let frames = screens.iter().map(|lines| lines.join("\n")).collect::<Vec<_>>();
@@ -73,7 +92,7 @@ fn detected_registrations_and_plugins_can_be_changed_independently() {
     let plugins = [String::from("pi"), String::from("opencode")];
     let (plan, screens) = play(
         session(install(vec!["pi".into()]), &["pi", "codex"], &plugins, true),
-        &[Enter, SPACE, Down, SPACE, Enter, SPACE, Down, SPACE, Enter, Enter, Enter, Enter, CONFIRM],
+        &[Enter, SPACE, Down, SPACE, Enter, SPACE, Down, SPACE, Enter, Enter, Down, Down, Down, Enter, CONFIRM],
     );
     let plan = plan.expect("confirmation returns a plan");
     assert_eq!(plan.clients, ["codex"]);
@@ -92,7 +111,7 @@ fn detected_registrations_and_plugins_can_be_changed_independently() {
 fn back_edits_consent_and_the_review_discloses_the_change() {
     let (plan, screens) = play(
         session(install(vec![]), &[], &[], false),
-        &[Enter, Enter, Enter, Enter, Left, Down, Enter, Down, Down, Down, Enter, Down, Down, Enter, CONFIRM],
+        &[Enter, Enter, Enter, Enter, Left, Down, Enter, Enter, Down, Down, Enter, CONFIRM],
     );
     let plan = plan.unwrap();
     assert_eq!(plan.capture, Some(true));
@@ -101,6 +120,7 @@ fn back_edits_consent_and_the_review_discloses_the_change() {
     let frames = screens.iter().map(|lines| lines.join("\n")).collect::<Vec<_>>();
     assert!(frames.iter().any(|frame| frame.contains("without someone at the PC")));
     assert!(frames.iter().any(|frame| frame.contains("16 GiB RAM") && frame.contains("4096 MiB CUDA VRAM") && frame.contains("Recommended: turbo")));
+    assert!(frames.iter().any(|frame| frame.contains("> Turbo (~574 MB)  Recommended")));
     assert!(frames.iter().any(|frame| frame.contains("does not guarantee")));
     let review = frames.last().unwrap();
     assert!(review.contains("Enable (currently disabled)"));

@@ -6,6 +6,13 @@ use crate::{Plan, hardware::Hardware};
 
 mod terminal;
 
+/// An installed version older than the latest published release.
+#[derive(Clone, Debug)]
+pub struct UpdateOffer {
+    pub installed: String,
+    pub available: String,
+}
+
 fn client_label(id: &str) -> String {
     match id {
         "pi" => "Pi / Gentle Shell",
@@ -19,15 +26,15 @@ fn client_label(id: &str) -> String {
 
 const ACTIONS: [(&str, &str, &str); 4] = [
     ("install", "Install", "Set up Video Prompting on this PC."),
-    ("update", "Update", "Refresh an existing installation."),
+    ("update", "Update", "Install the newer release, keeping unchanged files and registrations."),
     ("check", "Check for updates", "Compare installed and latest versions without changing anything."),
     ("uninstall", "Uninstall", "Remove Video Prompting and the integrations you select."),
 ];
 const MODELS: [(&str, &str, &str); 4] = [
-    ("", "Do not install Whisper", "No Whisper runtime, model or backend will be downloaded. You can add transcription later by running this wizard again."),
-    ("tiny", "Tiny (~32 MB)", "Model only. Lowest memory use; faster but less accurate."),
+    ("turbo", "Turbo (~574 MB)  Recommended", "Model only. Highest accuracy. Recommended and selected by default; uses more memory and disk than Small or Tiny."),
     ("small", "Small (~190 MB)", "Model only. Balances transcription accuracy and resource use."),
-    ("turbo", "Turbo (~574 MB)", "Model only. Highest accuracy; best on a capable NVIDIA GPU."),
+    ("tiny", "Tiny (~32 MB)", "Model only. Lowest memory use; faster but less accurate."),
+    ("", "Do not install Whisper", "No Whisper runtime, model or backend will be downloaded. You can add transcription later by running this wizard again."),
 ];
 const BACKENDS: [(&str, &str, &str); 3] = [
     ("auto", "Auto", "Select CUDA when detected; otherwise select CPU."),
@@ -86,6 +93,7 @@ struct Session<'a> {
     current_capture: bool,
     hardware_summary: String,
     cuda_note: &'static str,
+    update: Option<UpdateOffer>,
 }
 
 impl<'a> Session<'a> {
@@ -95,23 +103,29 @@ impl<'a> Session<'a> {
         supported_plugins: &'a [String],
         current_capture: bool,
         hardware: &Hardware,
+        update: Option<UpdateOffer>,
     ) -> Self {
         let choice = |options: &[(&str, &str, &str)], id| {
             options.iter().position(|(key, _, _)| *key == id).unwrap_or(0)
         };
+        let mut plan = plan;
+        if update.is_some() && plan.action == "install" { plan.action = "update".into(); }
         let mut cursors = [0; 7];
         cursors[Step::Action as usize] = choice(&ACTIONS, plan.action.as_str());
-        cursors[Step::Model as usize] = choice(&MODELS, plan.model.as_deref().unwrap_or(""));
+        cursors[Step::Model as usize] = choice(&MODELS, plan.model.as_deref().unwrap_or("turbo"));
         cursors[Step::Backend as usize] = choice(&BACKENDS, plan.backend.as_str());
         let ram = hardware.ram_gib.map_or_else(|| "Unknown RAM".into(), |ram| format!("{ram} GiB RAM"));
         let vram = hardware.vram_mib.filter(|&vram| vram > 0).map_or_else(
             || "CUDA VRAM not detected".into(),
             |vram| format!("{vram} MiB CUDA VRAM"),
         );
-        let hardware_summary = format!(
-            "{ram} / {} CPU threads / {vram}. Recommended: {}.",
-            hardware.threads, hardware.model(),
-        );
+        let fit = hardware.model();
+        let advice = if fit == "turbo" {
+            "Recommended: turbo.".to_owned()
+        } else {
+            format!("Recommended: turbo (selected); lighter option for this hardware: {fit}.")
+        };
+        let hardware_summary = format!("{ram} / {} CPU threads / {vram}. {advice}", hardware.threads);
         Self {
             clients: Item::list(available.iter().copied(), &plan.clients),
             plugins: Item::list(supported_plugins.iter().map(String::as_str), &plan.plugins),
@@ -125,6 +139,7 @@ impl<'a> Session<'a> {
             } else {
                 "No CUDA device with measurable VRAM was detected. Consider Auto or CPU."
             },
+            update,
         }
     }
 
@@ -194,7 +209,7 @@ impl<'a> Session<'a> {
         match self.step {
             Step::Action => self.plan.action = ACTIONS[index].0.into(),
             Step::Capture => self.plan.capture = [None, Some(true), Some(false)][index],
-            Step::Model => self.plan.model = (index != 0).then(|| MODELS[index].0.into()),
+            Step::Model => self.plan.model = (!MODELS[index].0.is_empty()).then(|| MODELS[index].0.into()),
             Step::Backend => self.plan.backend = BACKENDS[index].0.into(),
             Step::Clients | Step::Plugins => {}
             Step::Review => return false,
@@ -329,6 +344,12 @@ impl<'a> Session<'a> {
             Line::new(Tone::Title, fit(self.step.title(), width)),
             Line::new(Tone::Normal, ""),
         ];
+        if let Some(update) = &self.update {
+            frame.lines.push(Line::new(Tone::Warning, fit(
+                &format!("Update available: {} -> {}", update.installed, update.available), width,
+            )));
+            frame.lines.push(Line::new(Tone::Normal, ""));
+        }
         let capacity = usize::from(height) - frame.lines.len() - 1;
         frame.view.active = true;
         if self.step == Step::Review {
@@ -464,6 +485,7 @@ pub fn wizard(
     supported_plugins: &[String],
     current_capture: bool,
     hardware: &Hardware,
+    update: Option<&UpdateOffer>,
 ) -> Result<Option<Plan>, String> {
     let stderr = io::stderr();
     if !io::stdin().is_terminal() || !stderr.is_terminal() {
@@ -471,7 +493,7 @@ pub fn wizard(
     }
     let mut terminal = terminal::Terminal::enter(stderr.lock())
         .map_err(|error| format!("Could not open the setup wizard: {error}"))?;
-    let session = Session::new(plan, available, supported_plugins, current_capture, hardware);
+    let session = Session::new(plan, available, supported_plugins, current_capture, hardware, update.cloned());
     let result = run(session, event::read, |session| terminal.draw(session));
     let restore = terminal.restore();
     match (result, restore) {

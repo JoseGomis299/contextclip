@@ -61,8 +61,16 @@ pub fn is_installed(dest: &Path, model: &str, backend: &str) -> bool {
     }
     for artifact in [&selection.model, &selection.vad] {
         let entry = &record[if artifact.name == selection.model.name { "model" } else { "vad" }];
-        if entry["name"].as_str() != Some(artifact.name) { return false; }
-        let Some(hash) = entry["sha256"].as_str() else { return false };
+        // Older installer records omitted model/VAD metadata. In that case the
+        // pinned release hashes still prove the same files are already present.
+        let hash = if entry.is_null() {
+            artifact.sha256
+        } else if entry["name"].as_str() == Some(artifact.name) {
+            let Some(hash) = entry["sha256"].as_str() else { return false };
+            hash
+        } else {
+            return false;
+        };
         let path = dest.join(artifact.name);
         if !regular_file(&path).unwrap_or(false) || archive::verify(&path, hash).is_err() {
             return false;

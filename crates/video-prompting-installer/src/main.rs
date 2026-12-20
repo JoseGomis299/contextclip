@@ -57,6 +57,19 @@ fn latest_version() -> Result<String,String> {
     Ok(version.to_owned())
 }
 
+fn release_tuple(version: &str) -> Option<(u64, u64, u64)> {
+    let mut parts = version.trim_start_matches('v').split('.');
+    let tuple = (parts.next()?.parse().ok()?, parts.next()?.parse().ok()?, parts.next()?.parse().ok()?);
+    parts.next().is_none().then_some(tuple)
+}
+
+fn is_newer(available: &str, installed: &str) -> bool {
+    match (release_tuple(available), release_tuple(installed)) {
+        (Some(available), Some(installed)) => available > installed,
+        _ => false,
+    }
+}
+
 fn version(root: &Path) -> Result<String,String> {
     let bytes = fs::read(root.join("release.json")).map_err(|e| e.to_string())?;
     let meta: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
@@ -109,12 +122,12 @@ fn execute(plan: Plan, offline: Option<&Path>, dry: bool, force: bool) -> Result
             for line in command::activate(root, &executable)? { println!("{line}"); }
         }
         if let Some(model) = plan.model {
+        let destination = root.join("whisper");
+        let installed = ["cuda", "cpu"].into_iter().find(|backend| whisper::is_installed(&destination, &model, backend));
         let backend = match plan.backend.as_str() {
-            "auto" if hardware::detect().cuda() => "cuda",
-            "auto" => "cpu",
+            "auto" => installed.unwrap_or_else(|| if hardware::detect().cuda() { "cuda" } else { "cpu" }),
             value => value,
         };
-        let destination = root.join("whisper");
         if whisper::is_installed(&destination, &model, backend) {
             println!("Whisper {model} ({backend}) is already installed and verified; skipping download and file copy.");
         } else {
@@ -141,7 +154,12 @@ fn run() -> Result<(),String> {
             return Err("Interactive terminal required. See --help for unattended options.".into());
         }
         plan.clients = clients::detected();
-        let choice = ui::wizard(plan, clients::CLIENTS, &plugins, clients::preference()?, &hardware::detect())?;
+        let hardware = hardware::detect();
+        let update = version(&plan.root).ok().and_then(|installed| {
+            let available = latest_version().ok()?;
+            is_newer(&available, &installed).then_some(ui::UpdateOffer { installed, available })
+        });
+        let choice = ui::wizard(plan, clients::CLIENTS, &plugins, clients::preference()?, &hardware, update.as_ref())?;
         return match choice { Some(plan) => execute(plan, None, false, false), None => Ok(()) };
     };
     if !matches!(action.as_str(), "--install"|"--update"|"--check"|"--uninstall") { return Err("Choose an action. See --help.".into()); }
@@ -176,5 +194,21 @@ fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => { eprintln!("Error: {e}"); ExitCode::FAILURE }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_newer;
+
+    #[test]
+    fn only_newer_numeric_releases_offer_an_update() {
+        assert!(is_newer("0.2.2", "0.2.1"));
+        assert!(is_newer("0.10.0", "0.9.9"));
+        assert!(is_newer("1.0.0", "0.99.99"));
+        assert!(!is_newer("0.2.1", "0.2.1"));
+        assert!(!is_newer("0.2.0", "0.2.1"));
+        assert!(!is_newer("development", "0.2.1"));
+        assert!(!is_newer("0.2.1", "unknown"));
     }
 }
