@@ -1,15 +1,21 @@
 ---
 name: interpret-recordings
-description: "Triggers: ContextClip recording, screen or audio recording review, analyze my recording, /rec attachment, contextclip MCP, último video. Interpret narration, events, screenshots, and video."
+description: "Use for ContextClip screenshot or video capture, recording review, /rec attachments, contextclip MCP, or último video. Capture with annotations or interpret narration, events, screenshots, and video."
 license: Apache-2.0
 metadata:
   author: "joseg"
   version: "0.3.0"
 ---
 
-Interpret local screen and audio-only recordings made with ContextClip. Apply the same rules to `/rec` attachments and MCP reviews.
+Use ContextClip to capture screenshots and video or review existing recordings. Apply the review rules to `/rec` attachments and MCP reviews.
 
-## Hard rules
+## Capture requested by the user
+
+1. Use `start_annotated_capture` with `kind: "screenshot"` or `kind: "video"` and the purpose of the capture. The app uses its selected source. Respect its approval policy and stop if it declines.
+2. Choose the important detail yourself and call `add_capture_annotation` before saving, unless the user asks for a clean capture. Use an arrow or stroke when you know where the detail is from available evidence. Use a short explanatory label if you cannot locate the detail. Base the label on the task, not on unseen pixels. Choose the placement yourself; the user does not need to specify a mark or coordinates.
+3. Call `finish_annotated_capture` with the returned `session_id` and report the `recording_id`. The capture tools return no pixels. If the user also asks to see or inspect the file, use the separate media approval flow below.
+
+## Hard rules for reviews
 
 - Read metadata first. For MCP, use `get_recording` with the supplied 32-character lowercase hex id, or `get_latest_recording` for the latest finalized recording. Metadata and search (`list_recordings`, `get_recording`, `get_latest_recording`, `search_recordings`) require no approval.
 - Every MCP content call (`get_overview`, `get_transcript`, `get_events`, `get_screenshot`, `get_frames`, `get_clip`, `get_video`, `get_audio`) and `start_recording` requires explicit approval in the app. Approval is per call, never session-wide. Request the smallest range that answers the question. Never retry or work around a decline.

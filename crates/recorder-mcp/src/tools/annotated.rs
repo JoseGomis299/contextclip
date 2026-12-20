@@ -34,7 +34,7 @@ pub(super) fn definitions() -> [Value; 3] {
     });
     [
         tool("start_annotated_capture",
-            "Ask the user in the app to approve an annotated screenshot or live video. Returns a session_id only after approval.",
+            "Start an annotated screenshot or live video. The Windows app asks for approval unless unattended annotated capture is enabled on that PC. Returns a session_id if capture starts.",
             json!({"kind": {"type": "string", "enum": ["screenshot", "video"]}, "description": {
                 "type": "string", "minLength": 1, "maxLength": 500,
                 "description": "Nonblank purpose shown to the user; no control characters.",

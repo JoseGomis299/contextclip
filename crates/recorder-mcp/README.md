@@ -67,13 +67,13 @@ official Rust SDK (`rmcp`) needs Tokio for stdio. A loop over `serde_json` is ab
 | `get_video(id)` | yes | a `resource_link` to the `file:///…/video.mp4` URI, never base64 |
 | `get_audio(id, track?, from_ms?, to_ms?, delivery?)` | yes | `delivery: "link"` (default) or `"auto"`: a `resource_link` to `narration.wav` or `system.wav` (the whole track). `"inline"`: a caption plus an MCP `audio` block (`audio/wav`, 16 kHz mono 16-bit) of `[from_ms, to_ms)`, at most 60 s (see inline audio below) |
 | `start_recording(description)` | app confirmation | `{accepted}`; starts a regular recording only if the user accepts in the app |
-| `start_annotated_capture(kind, description)` | app confirmation | `{session_id}` after the user starts a `screenshot` or `video` session in the app |
+| `start_annotated_capture(kind, description)` | app confirmation by default | `{session_id}` when the app starts a `screenshot` or `video` session |
 | `add_capture_annotation(session_id, annotation)` | active approved session | `{}` after adding one mark to the held screenshot frame or live video |
 | `finish_annotated_capture(session_id)` | active approved session | `{recording_id, screenshot_number: 1}` for a screenshot or `{recording_id}` for a video |
 | `save_review(id, summary, key_moments?)` | no | appends one review (reviewer = client name) |
 
 For an annotated capture, choose a display or window in the Windows app's
-**Source** menu first. The app asks the user to approve capture of that source.
+**Source** menu. The app asks for approval unless [unattended annotated capture](#unattended-annotated-capture) is enabled.
 The description must be nonblank, at most 500 characters, and contain no control
 characters. A screenshot holds one frame for annotation before saving a PNG.
 A video starts without audio and includes marks added while it records. Marks
@@ -146,6 +146,37 @@ transcript text.
 Reading never creates a review. `save_review` is the only path to
 `Library::append_review`. The reviewer is `clientInfo.name` from `initialize`, or
 from the modern per-request `_meta` clientInfo.
+
+## Unattended annotated capture
+
+On the Windows PC that runs the desktop app and MCP server, add this to
+`%APPDATA%\contextclip\config.toml` and restart the app:
+
+```toml
+[mcp]
+unattended_annotated_capture = true
+```
+
+This applies to every MCP client that can reach the app's local user-only pipe.
+Enable it only if you trust the clients connected to that PC. The setting does
+not open a network endpoint. A remote agent needs an existing connection to
+the MCP server running on the Windows PC.
+
+Only annotated capture skips confirmation. It uses the source selected in the
+app, which starts on the primary display by default. The agent cannot pick a
+source with these tools. Regular `start_recording` and media reads still require
+their usual approvals. Set the value to `false` or remove it and restart the
+app to restore the dialog.
+
+Example: ask the agent, "Take a screenshot to document the checkout error" or
+"Record a short video showing how to check out." You do not need to specify an
+annotation or coordinates. The MCP instructions tell the agent to highlight the
+important detail or add a short explanatory label before saving, unless you ask
+for a clean capture.
+
+The agent calls `start_annotated_capture`, uses the returned `session_id` with
+`add_capture_annotation`, and ends with `finish_annotated_capture`. The app
+saves the output on the Windows PC and returns the recording ID, not the file.
 
 ## App control channel (for the desktop app)
 

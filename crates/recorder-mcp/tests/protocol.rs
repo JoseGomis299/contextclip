@@ -151,6 +151,18 @@ fn initialize_echoes_a_supported_version_and_identifies_the_server() {
 }
 
 #[test]
+fn mcp_instructions_make_useful_capture_annotations_the_default() {
+    let root = TempRoot::new();
+    let app = FakeApp::answering(Ok(true));
+    let replies = exchange(root.path(), &app, &[initialize()]);
+    let instructions = replies[0]["result"]["instructions"].as_str().unwrap();
+    assert!(instructions.contains("Choose the important detail yourself"));
+    assert!(instructions.contains("Use a short explanatory label if you cannot locate the detail"));
+    assert!(instructions.contains("unless the user asks for a clean capture"));
+    assert!(app.requests.borrow().is_empty(), "instructions must not start a capture");
+}
+
+#[test]
 fn server_discover_lists_versions_and_rejects_unsupported_request_versions() {
     let root = TempRoot::new();
     let app = FakeApp::answering(Ok(true));
