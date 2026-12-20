@@ -1082,8 +1082,8 @@ impl Renderer {
                 layout.start_rect.left + 18.0,
                 layout.start_rect.top + layout.start_rect.height() * 0.5,
             );
-            // Cut both rings out with the current button fill, including hover and press.
-            for (radius, color) in [(9.0, ink), (7.5, start_bg), (6.0, ink), (5.0, start_bg), (3.5, ink)] {
+            let outline = rgb(38, 38, 38);
+            for (radius, color) in [(9.0, outline), (7.5, ink)] {
                 self.set_color(color);
                 self.ctx.FillEllipse(
                     &D2D1_ELLIPSE { point: center, radiusX: radius, radiusY: radius },
