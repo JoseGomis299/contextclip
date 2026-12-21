@@ -1,9 +1,10 @@
-use super::{install, uninstall, validate};
+use super::{install, is_complete, uninstall, validate};
 use std::{fs, path::Path};
 
 const RECORDER: &str = "bin/contextclip.exe";
 const MCP: &str = "bin/contextclip-mcp.exe";
 const EXTENSION: &str = "extensions/pi-contextclip/index.ts";
+const OPENCLAW_EXTENSION: &str = "extensions/openclaw-contextclip/index.ts";
 const SKILL: &str = "skills/interpret-recordings/SKILL.md";
 const OLD: &str = "skills/interpret-recordings/nested/old.md";
 const USER: &str = "skills/interpret-recordings/personal.md";
@@ -17,7 +18,7 @@ fn put(root: &Path, path: &str, data: &[u8]) {
 }
 
 fn stage(root: &Path) {
-    for path in [RECORDER, MCP, EXTENSION, SKILL, OLD] {
+    for path in [RECORDER, MCP, EXTENSION, OPENCLAW_EXTENSION, SKILL, OLD] {
         put(root, path, path.as_bytes());
     }
     put(root, META, RELEASE);
@@ -45,29 +46,31 @@ fn install_updates_only_managed_files_and_uninstall_is_idempotent() {
     let root = temp.path().join("installed");
     stage(&source);
     put(&source, "extensions/pi-contextclip/index.test.ts", b"test");
+    put(&source, "extensions/openclaw-contextclip/extension.test.ts", b"test");
     put(&root, USER, b"personal");
     put(&root, "bin/other.exe", b"other binary");
     put(&root, "keep.txt", b"keep");
 
-    install(&source, &root, true).unwrap();
-    for path in [RECORDER, MCP, EXTENSION, SKILL, OLD, META] {
+    install(&source, &root, &["pi".into(), "openclaw".into()]).unwrap();
+    for path in [RECORDER, MCP, EXTENSION, OPENCLAW_EXTENSION, SKILL, OLD, META] {
         assert_eq!(fs::read(root.join(path)).unwrap(), fs::read(source.join(path)).unwrap());
     }
     assert!(!root.join("extensions/pi-contextclip/index.test.ts").exists());
+    assert!(!root.join("extensions/openclaw-contextclip/extension.test.ts").exists());
     let mcp_mtime = fs::metadata(root.join(MCP)).unwrap().modified().unwrap();
-    install(&source, &root, true).unwrap();
+    install(&source, &root, &["pi".into(), "openclaw".into()]).unwrap();
     assert_eq!(fs::metadata(root.join(MCP)).unwrap().modified().unwrap(), mcp_mtime);
     put(&source, RECORDER, b"updated");
     fs::remove_file(source.join(OLD)).unwrap();
 
-    install(&source, &root, true).unwrap();
+    install(&source, &root, &["pi".into(), "openclaw".into()]).unwrap();
     assert_eq!(fs::read(root.join(RECORDER)).unwrap(), b"updated");
     assert!(!root.join(OLD).exists());
     assert_eq!(fs::read(root.join(USER)).unwrap(), b"personal");
 
     uninstall(&root).unwrap();
     uninstall(&root).unwrap();
-    for path in [RECORDER, MCP, EXTENSION, SKILL, OLD, META] {
+    for path in [RECORDER, MCP, EXTENSION, OPENCLAW_EXTENSION, SKILL, OLD, META] {
         assert!(!root.join(path).exists(), "{path}");
     }
     for (path, expected) in [(USER, b"personal".as_slice()), ("bin/other.exe", b"other binary"), ("keep.txt", b"keep")] {
@@ -76,18 +79,50 @@ fn install_updates_only_managed_files_and_uninstall_is_idempotent() {
 }
 
 #[test]
-fn plugin_can_be_omitted_without_touching_an_existing_installation() {
+fn unselected_plugins_are_omitted_without_touching_existing_installations() {
     let temp = tempfile::tempdir().unwrap();
     let source = temp.path().join("staged");
     let root = temp.path().join("installed");
     stage(&source);
-    install(&source, &root, false).unwrap();
+    install(&source, &root, &[]).unwrap();
     assert!(root.join(SKILL).is_file());
     assert!(!root.join("extensions").exists());
-    install(&source, &root, true).unwrap();
+    install(&source, &root, &["pi".into(), "openclaw".into()]).unwrap();
+    assert!(root.join(OPENCLAW_EXTENSION).is_file());
     put(&source, EXTENSION, b"updated");
-    install(&source, &root, false).unwrap();
+    install(&source, &root, &["openclaw".into()]).unwrap();
     assert_eq!(fs::read(root.join(EXTENSION)).unwrap(), EXTENSION.as_bytes());
+}
+
+#[test]
+fn pi_only_payloads_stay_valid_and_reject_openclaw_selection_cleanly() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("staged");
+    let root = temp.path().join("installed");
+    stage(&source);
+    fs::remove_file(source.join(OPENCLAW_EXTENSION)).unwrap();
+    validate(&source).unwrap();
+    install(&source, &root, &["pi".into()]).unwrap();
+    assert!(root.join(EXTENSION).is_file());
+    assert!(!root.join(OPENCLAW_EXTENSION).exists());
+
+    let openclaw_root = temp.path().join("openclaw-install");
+    let error = install(&source, &openclaw_root, &["openclaw".into()]).unwrap_err();
+    assert!(error.contains("openclaw-contextclip"), "{error}");
+    assert!(!openclaw_root.exists());
+}
+
+#[test]
+fn completeness_tracks_each_selected_extension() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("staged");
+    let root = temp.path().join("installed");
+    stage(&source);
+    install(&source, &root, &["pi".into(), "openclaw".into()]).unwrap();
+    assert!(is_complete(&root, &["pi".into(), "openclaw".into()]));
+    fs::remove_file(root.join(OPENCLAW_EXTENSION)).unwrap();
+    assert!(!is_complete(&root, &["openclaw".into()]));
+    assert!(is_complete(&root, &["pi".into()]));
 }
 
 #[test]
@@ -98,13 +133,13 @@ fn rejected_input_leaves_installation_and_source_untouched() {
     stage(&source);
     put(&root, RECORDER, b"existing");
     fs::create_dir_all(root.join(SKILL)).unwrap();
-    let error = install(&source, &root, true).unwrap_err();
+    let error = install(&source, &root, &["pi".into(), "openclaw".into()]).unwrap_err();
     assert!(error.contains("SKILL.md"), "{error}");
     assert_eq!(fs::read(root.join(RECORDER)).unwrap(), b"existing");
     assert!(!root.join(MCP).exists());
     assert!(root.join(SKILL).is_dir());
 
-    let error = install(&source, &source.join("child"), true).unwrap_err();
+    let error = install(&source, &source.join("child"), &["pi".into(), "openclaw".into()]).unwrap_err();
     assert!(error.contains("overlap"), "{error}");
     assert!(!source.join("child").exists());
 }
@@ -117,7 +152,7 @@ fn rejects_protected_destinations_before_mutation() {
     let drive_root = temp.path().ancestors().last().unwrap();
     let protected_temp = std::env::temp_dir();
     for root in [drive_root, protected_temp.as_path(), Path::new("relative")] {
-        let error = install(&source, root, true).unwrap_err();
+        let error = install(&source, root, &["pi".into(), "openclaw".into()]).unwrap_err();
         assert!(error.contains("unsafe install path"), "{error}");
         let error = uninstall(root).unwrap_err();
         assert!(error.contains("unsafe install path"), "{error}");
@@ -130,11 +165,11 @@ fn update_replaces_hardlink_without_modifying_other_names() {
     let source = temp.path().join("staged");
     let root = temp.path().join("installed");
     stage(&source);
-    install(&source, &root, false).unwrap();
+    install(&source, &root, &[]).unwrap();
     let sibling = temp.path().join("other-name");
     fs::hard_link(root.join(RECORDER), &sibling).unwrap();
     put(&source, RECORDER, b"updated");
-    install(&source, &root, false).unwrap();
+    install(&source, &root, &[]).unwrap();
     assert_eq!(fs::read(&sibling).unwrap(), RECORDER.as_bytes());
     assert_eq!(fs::read(root.join(RECORDER)).unwrap(), b"updated");
 }
@@ -163,11 +198,11 @@ fn refuses_linked_ancestors_and_managed_subdirectories() {
     stage(&source);
     put(&outside, "keep.txt", b"keep");
     directory_link(&outside, &redirected);
-    let error = install(&source, &redirected.join("new"), true).unwrap_err();
+    let error = install(&source, &redirected.join("new"), &["pi".into(), "openclaw".into()]).unwrap_err();
     assert!(error.contains("link or reparse point"), "{error}");
     assert!(!outside.join("new").exists());
 
-    install(&source, &root, true).unwrap();
+    install(&source, &root, &["pi".into(), "openclaw".into()]).unwrap();
     let nested = root.join("skills/interpret-recordings/nested");
     fs::remove_dir_all(&nested).unwrap();
     directory_link(&outside, &nested);

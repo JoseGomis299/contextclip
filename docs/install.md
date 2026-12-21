@@ -7,20 +7,20 @@
 Run `contextclip-installer.exe` from Windows Terminal. Use a release that includes the executable and its `.sha256` sidecar, or build it with `cargo build --locked --release -p contextclip-installer` and run `target\release\contextclip-installer.exe`. The Rust installer does not run the PowerShell installer. It downloads the latest Windows ZIP and checks its SHA-256 before extraction. A checksum detects corruption, not a compromised publisher.
 
 1. On entry the wizard checks the latest release. When an older version is installed it shows `Update available: installed -> available` and preselects Update. Choose Install, Update, Check, or Uninstall. Check compares versions without downloading the package or installing anything. Close the recording app before updating.
-2. Select the MCP clients you want to connect. Detected clients start selected. Plugins are separate: only Pi / Gentle Shell currently has one. Skipping a component does not remove a previous installation.
+2. Select the MCP clients you want to connect. Detected clients start selected. Plugins are separate: the native installer offers Pi / Gentle Shell and OpenClaw plugins. Skipping a component does not remove a previous installation.
 3. Choose Turbo (~574 MB, first and recommended), Small (~190 MB), Tiny (~32 MB), or Do not install Whisper, plus CPU, CUDA, or Auto. Sizes exclude the runtime. The wizard reports lighter options when the PC has less RAM, CPU threads or CUDA VRAM, but Turbo is preselected for accuracy. Auto reuses an existing verified Whisper backend, then chooses CUDA when detected or CPU otherwise. Existing verified Whisper models, runtime and VAD are reused without downloading again.
 4. Review the plan. Press **Y** to apply or **Esc** to cancel. Restart affected clients. Uninstall removes the selected integrations and managed application files, not recordings or Whisper models.
 
 For automation, run `contextclip-installer.exe --help`. Examples:
 
 ```powershell
-.\contextclip-installer.exe --install --clients pi,codex --plugins pi --model turbo --dry-run
+.\contextclip-installer.exe --install --clients pi,codex,openclaw --plugins pi,openclaw --model turbo --dry-run
 .\contextclip-installer.exe --install --clients auto --plugins pi --release-dir C:\Downloads\ContextClip
 .\contextclip-installer.exe --check
-.\contextclip-installer.exe --uninstall --clients pi,codex --plugins pi
+.\contextclip-installer.exe --uninstall --clients pi,codex,openclaw --plugins pi,openclaw
 ```
 
-`--release-dir` expects `contextclip-windows-x64.zip` and its `.sha256` alongside it. Whisper downloads are separate. Automation defaults to detected clients, no plugin and no Whisper download.
+`--release-dir` expects `contextclip-windows-x64.zip` and its `.sha256` alongside it. Whisper downloads are separate. Automation defaults to detected clients, no plugin and no Whisper download. Existing Pi-only payloads remain valid; selecting the OpenClaw plugin requires a payload containing `extensions/openclaw-contextclip`.
 
 With `--root PATH`, the installer puts Whisper in `PATH\whisper` beside `PATH\bin\contextclip.exe`. The recorder looks there first, then in `%LOCALAPPDATA%\contextclip\whisper` if required files are missing. Nonempty `CONTEXTCLIP_WHISPER_CLI`, `CONTEXTCLIP_WHISPER_MODEL`, and `CONTEXTCLIP_WHISPER_VAD_MODEL` values still override discovery.
 
@@ -124,10 +124,11 @@ Detection: a client counts as installed when its CLI is on `PATH` or its config 
 | **OpenCode** | Edits `~/.config/opencode/opencode.json` (or `opencode.jsonc`; `$XDG_CONFIG_HOME` is honoured). If the file already uses the V2 `mcp.servers` map: `mcp.servers.contextclip = { "type": "local", "command": ["<mcp.exe>"] }`. Otherwise the V1 form `mcp.contextclip = { "type": "local", "command": ["<mcp.exe>"], "enabled": true }`, which V2 still reads. | `~/.agents/skills/` (OpenCode reads it) | `opencode`, `~/.config/opencode` |
 | **Antigravity** | `agy mcp add contextclip <mcp.exe>` (add-or-update). It is skipped when `~/.gemini/config/mcp_config.json` already has the same command. Without the CLI the installer edits that file: `mcpServers.contextclip.command`. | `~/.agents/skills/` (read by the Antigravity App and CLI) | `agy`, `~/.gemini/config`, `~/.gemini/antigravity` |
 | **Pi / Gentle Shell** | For each agent dir that exists (`$PI_CODING_AGENT_DIR`, `~/.pi/agent`, `~/.gentle-shell/agent`), sets `mcpServers.contextclip.command` in `<agent-dir>/mcp.json`. By default it also adds `<install>/extensions/pi-contextclip/index.ts` to `extensions` in `<agent-dir>/settings.json`, unless a `pi-contextclip` extension is already listed. `-OmitExtensions` skips the settings edit without affecting `mcp.json`. | `~/.agents/skills/` (Pi reads it) | `pi`, those dirs |
+| **OpenClaw** (native installer) | Edits `$OPENCLAW_CONFIG_PATH`, else `$OPENCLAW_STATE_DIR/openclaw.json`, else `~/.openclaw/openclaw.json`. Sets `mcp.servers.contextclip` to `{ "command": "<mcp.exe>", "args": [] }`. With `--plugins openclaw`, adds `<install>/extensions/openclaw-contextclip` to `plugins.load.paths`, enables `plugins.entries.contextclip`, and adds `contextclip` to an existing nonempty `plugins.allow`. Uninstall removes only those ContextClip entries. | `~/.agents/skills/interpret-recordings/` | `openclaw`, the resolved config directory |
 
 Notes:
 
-- **One shared skill copy.** `~/.agents/skills` is the cross-tool Agent Skills folder that Codex, OpenCode, Antigravity and Pi all read, so the skill is copied there once instead of into each tool's own folder (which would create name collisions in Pi). Claude Code only reads `~/.claude/skills`. OpenCode also reads `~/.claude/skills`, but it resolves duplicate IDs by precedence, so the identical second copy is harmless.
+- **One shared skill copy.** `~/.agents/skills` is the cross-tool Agent Skills folder that Codex, OpenCode, Antigravity, Pi and OpenClaw all read, so the skill is copied there once instead of into each tool's own folder (which would create name collisions in Pi). Claude Code only reads `~/.claude/skills`. OpenCode also reads `~/.claude/skills`, but it resolves duplicate IDs by precedence, so the identical second copy is harmless.
 - **Pi edits files directly.** The installer edits `mcp.json` for MCP and `settings.json` for the extension. Gentle Shell keeps a separate agent dir and has no standalone CLI on `PATH`. The extension finds the installed app via `CONTEXTCLIP_APP`, a clone's `target\release|debug`, the `bin\contextclip.exe` next to the installed extension (`<InstallDir>\bin`, so a custom `-InstallDir` works), or `%LOCALAPPDATA%\contextclip\bin\contextclip.exe`.
 - **OpenCode is edited directly.** OpenCode V2 has a non-interactive `opencode mcp add --global`, but it has no read-only `get` to check for an existing entry, and V1's `mcp add` is interactive. A documented config edit is therefore the only idempotent option that covers both versions.
 
@@ -143,7 +144,7 @@ target\package\contextclip-installer.exe
 target\package\contextclip-installer.exe.sha256
 ```
 
-Zip layout: `bin\contextclip.exe`, `bin\contextclip-mcp.exe`, `extensions\pi-contextclip\*` (no tests), `skills\interpret-recordings\*`, `scripts\install-whisper.ps1`, `release.json`. The script does not publish. To publish, upload all five files to a GitHub release yourself, for example:
+Zip layout: `bin\contextclip.exe`, `bin\contextclip-mcp.exe`, `extensions\pi-contextclip\*`, `extensions\openclaw-contextclip\*` (extensions exclude tests), `skills\interpret-recordings\*`, `scripts\install-whisper.ps1`, `release.json`. The script does not publish. To publish, upload all five files to a GitHub release yourself, for example:
 
 ```powershell
 gh release create v0.1.0 target\package\contextclip-windows-x64.zip target\package\contextclip-windows-x64.zip.sha256 target\package\install.ps1 target\package\contextclip-installer.exe target\package\contextclip-installer.exe.sha256 --title "ContextClip v0.1.0" --notes "Initial Windows release"

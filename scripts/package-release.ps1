@@ -14,6 +14,7 @@
     Zip layout:
       bin\contextclip.exe, bin\contextclip-mcp.exe
       extensions\pi-contextclip\*   (without *.test.ts)
+      extensions\openclaw-contextclip\*   (without *.test.ts)
       skills\interpret-recordings\*
       scripts\install-whisper.ps1
       release.json                      ({ "name", "version", "asset" })
@@ -76,7 +77,7 @@ foreach ($exe in @('contextclip.exe', 'contextclip-mcp.exe')) {
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing $path; build the release first." }
     $entries["bin/$exe"] = $path
 }
-foreach ($dir in @('extensions\pi-contextclip', 'skills\interpret-recordings')) {
+foreach ($dir in @('extensions\pi-contextclip', 'extensions\openclaw-contextclip', 'skills\interpret-recordings')) {
     $full = Join-Path $repoRoot $dir
     $root = [System.IO.Path]::GetFullPath($full).TrimEnd('\') + '\'
     foreach ($f in @(Get-ChildItem -LiteralPath $full -File -Recurse | Sort-Object FullName)) {

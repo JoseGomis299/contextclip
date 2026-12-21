@@ -17,10 +17,11 @@ mod tests;
 const SERVER: &str = "contextclip";
 const SKILL: &str = "interpret-recordings";
 const EXTENSION: &str = "pi-contextclip";
+const OPENCLAW_EXTENSION: &str = "openclaw-contextclip";
 
 /// Supported MCP client IDs, in display order.
-pub const CLIENTS: &[&str] = &["pi", "opencode", "codex", "antigravity", "claude"];
-const PLUGINS: &[&str] = &["pi"];
+pub const CLIENTS: &[&str] = &["pi", "opencode", "codex", "antigravity", "claude", "openclaw"];
+const PLUGINS: &[&str] = &["pi", "openclaw"];
 
 fn env(name: &str) -> Option<OsString> {
     #[cfg(test)]
@@ -78,6 +79,13 @@ fn antigravity_dir(home: &Path) -> PathBuf {
     home.join(".gemini").join("config")
 }
 
+fn openclaw_path(home: &Path) -> PathBuf {
+    env("OPENCLAW_CONFIG_PATH").map(PathBuf::from).unwrap_or_else(|| {
+        env("OPENCLAW_STATE_DIR").map(PathBuf::from).unwrap_or_else(|| home.join(".openclaw"))
+            .join("openclaw.json")
+    })
+}
+
 fn cli_path(name: &str, native_only: bool) -> Option<PathBuf> {
     if cfg!(windows) {
         let extensions: &[&str] = if native_only { &[".exe"] } else { &[".exe", ".com", ".cmd", ".bat"] };
@@ -105,6 +113,7 @@ pub fn detected() -> Vec<String> {
             "codex" => codex_dir(home).is_dir(),
             "antigravity" => antigravity_dir(home).is_dir() || home.join(".gemini").join("antigravity").is_dir(),
             "claude" => home.join(".claude").is_dir(),
+            "openclaw" => openclaw_path(home).parent().is_some_and(|path| path.is_dir()),
             _ => false,
         })
     }).map(|&id| id.to_owned()).collect()
@@ -182,6 +191,109 @@ fn plan_mcp_json(config: Config, command: &str, opencode: bool, plan: &mut Chang
     if let Some(cli) = cli {
         plan.operations.push(Operation::Cli(config, cli));
     } else {
+        let new = json_text(&config, root)?;
+        plan.operations.push(Operation::Write(config, new));
+    }
+    Ok(())
+}
+
+fn openclaw_mcp(root: &mut Map<String, Value>, config: &Config, command: &str, plan: &mut Changes) -> Result<bool, String> {
+    let Some(mcp) = json_container(root, "mcp", config, !plan.uninstall)? else { return Ok(false) };
+    let Some(servers) = json_container(mcp, "servers", config, !plan.uninstall)? else { return Ok(false) };
+    if let Some(entry) = servers.get(SERVER) {
+        if !entry.get("command").and_then(Value::as_str).is_some_and(|path| same_path(path, command)) {
+            foreign(config, plan);
+            return Ok(false);
+        }
+        if plan.uninstall {
+            servers.remove(SERVER);
+            return Ok(true);
+        }
+        if entry.get("args").and_then(Value::as_array).is_some_and(|args| args.is_empty()) {
+            return Ok(false);
+        }
+        servers.get_mut(SERVER).and_then(Value::as_object_mut)
+            .ok_or_else(|| format!("{SERVER} is not an object at {}", config.path.display()))?
+            .insert("args".into(), json!([]));
+        return Ok(true);
+    }
+    if plan.uninstall { return Ok(false) }
+    servers.insert(SERVER.into(), json!({"command": command, "args": []}));
+    Ok(true)
+}
+
+fn openclaw_plugin(root: &mut Map<String, Value>, config: &Config, extension: &str, uninstall: bool) -> Result<bool, String> {
+    let Some(plugins) = json_container(root, "plugins", config, !uninstall)? else { return Ok(false) };
+    let mut changed = false;
+    if let Some(load) = json_container(plugins, "load", config, !uninstall)? {
+        let paths = if uninstall { load.get_mut("paths") } else { Some(load.entry("paths").or_insert_with(|| json!([]))) };
+        if let Some(paths) = paths {
+            let paths = paths.as_array_mut().ok_or_else(|| format!("paths is not an array at {}", config.path.display()))?;
+            if uninstall {
+                let before = paths.len();
+                paths.retain(|entry| !entry.as_str().is_some_and(|path| same_path(path, extension)));
+                changed |= before != paths.len();
+            } else {
+                let mut found = false;
+                paths.retain_mut(|entry| {
+                    if !entry.as_str().is_some_and(|path| same_path(path, extension)) { return true }
+                    if found {
+                        changed = true;
+                        return false;
+                    }
+                    found = true;
+                    if entry.as_str() != Some(extension) {
+                        *entry = Value::String(extension.to_owned());
+                        changed = true;
+                    }
+                    true
+                });
+                if !found {
+                    paths.push(Value::String(extension.to_owned()));
+                    changed = true;
+                }
+            }
+        }
+    }
+    if let Some(entries) = json_container(plugins, "entries", config, !uninstall)? {
+        if let Some(entry) = entries.get(SERVER) {
+            if !entry.is_object() {
+                return Err(format!("{SERVER} is not an object at {}", config.path.display()));
+            }
+        }
+        if uninstall {
+            changed |= entries.remove(SERVER).is_some();
+        } else {
+            let entry = entries.entry(SERVER).or_insert_with(|| json!({}));
+            let entry = entry.as_object_mut().ok_or_else(|| format!("{SERVER} is not an object at {}", config.path.display()))?;
+            if entry.get("enabled") != Some(&Value::Bool(true)) {
+                entry.insert("enabled".into(), Value::Bool(true));
+                changed = true;
+            }
+        }
+    }
+    if let Some(allow) = plugins.get_mut("allow") {
+        let allow = allow.as_array_mut().ok_or_else(|| format!("allow is not an array at {}", config.path.display()))?;
+        if !allow.is_empty() {
+            if uninstall {
+                let before = allow.len();
+                allow.retain(|entry| entry.as_str() != Some(SERVER));
+                changed |= before != allow.len();
+            } else if !allow.iter().any(|entry| entry.as_str() == Some(SERVER)) {
+                allow.push(Value::String(SERVER.into()));
+                changed = true;
+            }
+        }
+    }
+    Ok(changed)
+}
+
+fn plan_openclaw(config: Config, command: &str, mcp: bool, extension: Option<&str>, plan: &mut Changes) -> Result<(), String> {
+    let mut root = json_object(&config)?;
+    let mut changed = false;
+    if mcp { changed |= openclaw_mcp(&mut root, &config, command, plan)?; }
+    if let Some(extension) = extension { changed |= openclaw_plugin(&mut root, &config, extension, plan.uninstall)?; }
+    if changed {
         let new = json_text(&config, root)?;
         plan.operations.push(Operation::Write(config, new));
     }
@@ -357,10 +469,17 @@ pub fn apply(root: &Path, clients: &[String], plugins: &[String], uninstall: boo
     let mut plan = Changes { uninstall, operations: Vec::new(), results: Vec::new() };
     let home = home()?;
     checked(&home)?;
-    let command = root.join("bin").join("contextclip-mcp.exe");
+    let command = root.join("bin").join(if cfg!(windows) { "contextclip-mcp.exe" } else { "contextclip-mcp" });
     if !clients.is_empty() { checked(&command)?; }
     let command = command.to_str().ok_or("MCP path is not valid Unicode")?;
     let pi_plugin = plugins.iter().any(|id| id == "pi");
+    let openclaw_client = clients.iter().any(|id| id == "openclaw");
+    let openclaw_plugin = plugins.iter().any(|id| id == "openclaw");
+    let openclaw_extension = if openclaw_plugin {
+        let path = root.join("extensions").join(OPENCLAW_EXTENSION).components().collect::<PathBuf>();
+        checked(&path)?;
+        Some(path.to_str().ok_or("Extension path is not valid Unicode")?.replace('\\', "/"))
+    } else { None };
     let mut agents = Vec::new();
     if pi_plugin || clients.iter().any(|id| id == "pi") {
         agents = pi_dirs(&home);
@@ -383,8 +502,14 @@ pub fn apply(root: &Path, clients: &[String], plugins: &[String], uninstall: boo
                 let base = env("CLAUDE_CONFIG_DIR").map(PathBuf::from).unwrap_or_else(|| home.clone());
                 plan_claude(Config::read(base.join(".claude.json"))?, command, &mut plan, ClientCli::find("claude", CliKind::Claude))?;
             }
+            "openclaw" => {}
             _ => {}
         }
+    }
+    if openclaw_client || openclaw_plugin {
+        plan_openclaw(
+            Config::read(openclaw_path(&home))?, command, openclaw_client, openclaw_extension.as_deref(), &mut plan,
+        )?;
     }
     if pi_plugin {
         let index = root.join("extensions").join(EXTENSION).join("index.ts");
@@ -396,7 +521,7 @@ pub fn apply(root: &Path, clients: &[String], plugins: &[String], uninstall: boo
     }
     let source = root.join("skills").join(SKILL);
     let backups = root.join("backups");
-    let shared = clients.iter().any(|id| id != "claude");
+    let shared = clients.iter().any(|id| id != "claude") || openclaw_plugin;
     let claude = clients.iter().any(|id| id == "claude");
     for (selected, dir) in [(shared, ".agents"), (claude, ".claude")] {
         if selected && let Some(skill) = Skill::plan(&source, home.join(dir).join("skills").join(SKILL), backups.join(dir.trim_start_matches('.')), uninstall)? {

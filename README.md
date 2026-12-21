@@ -64,10 +64,13 @@ An agent can install ContextClip without the wizard. Download `contextclip-insta
 
 # Install with MCP registration, the Pi / Gentle Shell extension and Whisper Turbo.
 .\contextclip-installer.exe --install --clients auto --plugins pi --model turbo
+
+# Install OpenClaw MCP registration and its extension without downloading Whisper.
+.\contextclip-installer.exe --install --clients openclaw --plugins openclaw
 ```
 
-- `--clients auto` registers the MCP server for the clients detected on the PC. Use an explicit list such as `--clients pi,codex` or `--clients none` instead.
-- `--plugins pi` adds the Pi / Gentle Shell extension. Automation installs no plugin unless asked: pass it only when the user requests the extension, otherwise use `--plugins none` or omit it.
+- `--clients auto` registers the MCP server for the clients detected on the PC. Use an explicit list such as `--clients pi,codex,openclaw` or `--clients none` instead.
+- `--plugins pi` adds the Pi / Gentle Shell extension; `--plugins openclaw` adds the OpenClaw extension. Automation installs no plugin unless asked: request each plugin explicitly, otherwise use `--plugins none` or omit it.
 - `--model turbo` installs Whisper Turbo (`ggml-large-v3-turbo-q5_0.bin`, ~574 MB) with its runtime under `%LOCALAPPDATA%\contextclip\whisper`. `--backend auto` selects CUDA when detected and CPU otherwise; `--model skip` keeps an existing model.
 - `--root PATH` installs under `PATH` instead. `--release-dir PATH` installs from a local `contextclip-windows-x64.zip` and its `.sha256`.
 
@@ -192,11 +195,13 @@ Shortcuts are configurable in `%APPDATA%\contextclip\config.toml`:
 - **Video:** optional `max_width`, `max_height` and `bitrate_kbps` under `[video]`.
 - **Storage:** recordings include optional `events.json` when the input overlay is enabled.
 
-## Pi extension
+## Client extensions
 
-[extensions/pi-contextclip/index.ts](extensions/pi-contextclip/index.ts) is a zero-dependency Pi / Gentle Shell extension. Use `/rec` or `Alt+R` to open capture setup, choose a target and confirm **Start Recording**. The extension stages recordings, overview grids, transcripts, screenshots and events without sending. Use `/rec show` to preview or `/rec clear` to detach; press `Enter` to send the draft with its attachment.
+[extensions/pi-contextclip/index.ts](extensions/pi-contextclip/index.ts) is a zero-dependency Pi / Gentle Shell extension. Use `/rec` or `Alt+R` to open capture setup, choose a target and confirm **Start Recording**. The extension stages recordings, overview grids, transcripts, screenshots and events without sending. Use `/rec show` to preview or `/rec clear` to detach; press `Enter` to send the draft with its attachment. See [extensions/pi-contextclip/README.md](extensions/pi-contextclip/README.md) for subcommands.
 
-The setup wizard installs the plugin only when selected. See [extensions/pi-contextclip/README.md](extensions/pi-contextclip/README.md) for subcommands.
+[extensions/openclaw-contextclip/](extensions/openclaw-contextclip/) provides the matching OpenClaw integration: `/rec` capture commands and `before_prompt_build` staging, without `/narrate`. The native setup wizard registers it in `openclaw.json` only when `--plugins openclaw` is selected; `--clients openclaw` independently configures MCP and installs the shared interpretation skill.
+
+The setup wizard installs each plugin only when selected.
 
 ## Whisper transcription
 
@@ -214,6 +219,7 @@ Choose CPU, CUDA or Auto. Auto reuses an existing verified backend, then selects
 ```sh
 cargo test --workspace
 node --test extensions/pi-contextclip/extension.test.ts
+node --test extensions/openclaw-contextclip/extension.test.ts
 cargo build --workspace --release
 ```
 
@@ -223,7 +229,7 @@ Release executables are `target\release\contextclip.exe` and `target\release\con
 powershell -ExecutionPolicy Bypass -File scripts\package-release.ps1
 ```
 
-The package contains `contextclip-windows-x64.zip`, its `.sha256`, `contextclip-installer.exe` and its `.sha256`.
+The package contains `contextclip-windows-x64.zip`, its `.sha256`, `contextclip-installer.exe` and its `.sha256`. The ZIP includes both Pi and OpenClaw extensions, excluding extension tests.
 
 Hardware and OS integration tests are ignored by default:
 

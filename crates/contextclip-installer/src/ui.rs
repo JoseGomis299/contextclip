@@ -20,6 +20,7 @@ fn client_label(id: &str) -> String {
         "codex" => "Codex",
         "antigravity" => "Antigravity",
         "claude" => "Claude Code",
+        "openclaw" => "OpenClaw",
         _ => return terminal_text(id),
     }.to_owned()
 }

@@ -5,6 +5,8 @@ fn installer(home: &std::path::Path) -> Command {
     for key in ["APPDATA", "LOCALAPPDATA", "USERPROFILE", "HOME", "PI_CODING_AGENT_DIR", "CODEX_HOME", "XDG_CONFIG_HOME"] {
         cmd.env(key, home);
     }
+    cmd.env("OPENCLAW_CONFIG_PATH", home.join("openclaw.json"));
+    cmd.env("OPENCLAW_STATE_DIR", home.join("openclaw-state"));
     cmd.current_dir(home).env("PATH", "");
     cmd
 }
@@ -23,6 +25,8 @@ fn offline_install_update_and_remove_in_a_disposable_profile() {
         ("release.json", r#"{"name":"contextclip","version":"1.0.0","asset":"contextclip-windows-x64.zip"}"#),
         ("bin/contextclip.exe", "app"), ("bin/contextclip-mcp.exe", "server"),
         ("extensions/pi-contextclip/index.ts", "plugin"),
+        ("extensions/openclaw-contextclip/index.ts", "plugin"),
+        ("extensions/openclaw-contextclip/extension.test.ts", "test"),
         ("skills/interpret-recordings/SKILL.md", "skill"),
     ] {
         zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
@@ -32,7 +36,7 @@ fn offline_install_update_and_remove_in_a_disposable_profile() {
     let hash = Sha256::digest(fs::read(file).unwrap());
     fs::write(dir.join(format!("{asset}.sha256")), format!("{hash:x}  {asset}\n")).unwrap();
     for action in ["--install", "--update", "--uninstall"] {
-        let output = installer(dir).args([action, "--clients", "pi", "--plugins", "pi", "--release-dir"]).arg(dir).output().unwrap();
+        let output = installer(dir).args([action, "--clients", "pi,openclaw", "--plugins", "pi,openclaw", "--release-dir"]).arg(dir).output().unwrap();
         assert_eq!(output.status.code(), Some(0), "{output:?}");
         assert!(output.stderr.is_empty());
         let installed = action != "--uninstall";
@@ -40,6 +44,12 @@ fn offline_install_update_and_remove_in_a_disposable_profile() {
         assert_eq!(config["mcpServers"]["contextclip"]["command"].is_string(), installed);
         assert_eq!(root.join("bin/contextclip.exe").exists(), installed);
         assert_eq!(root.join("extensions/pi-contextclip/index.ts").exists(), installed);
+        assert_eq!(root.join("extensions/openclaw-contextclip/index.ts").exists(), installed);
+        assert!(!root.join("extensions/openclaw-contextclip/extension.test.ts").exists());
+        let openclaw: serde_json::Value = serde_json::from_slice(&fs::read(dir.join("openclaw.json")).unwrap()).unwrap();
+        assert_eq!(openclaw["mcp"]["servers"]["contextclip"]["command"].is_string(), installed);
+        assert_eq!(openclaw["plugins"]["entries"]["contextclip"]["enabled"].as_bool(), installed.then_some(true));
+        assert_eq!(openclaw["plugins"]["load"]["paths"].as_array().is_some_and(|paths| paths.iter().any(|path| path.as_str().is_some_and(|path| path.contains("openclaw-contextclip")))), installed);
         assert!(!root.join("config.toml").exists());
     }
 }
@@ -61,6 +71,16 @@ fn preview_does_not_modify_profiles() {
     assert_eq!(result.status.code(), Some(0));
     assert!(result.stderr.is_empty());
     assert_eq!(String::from_utf8(result.stdout).unwrap(), format!("install: {}\nMCP: codex\nPlugins: pi\nWhisper: turbo (auto)\nConnected local MCP clients can take screenshots, record the screen or microphone, and read any recording without confirmation.\n", home.path().join("contextclip").display()));
+    assert_eq!(fs::read_dir(home.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn openclaw_preview_accepts_client_and_plugin_without_modifying_profiles() {
+    let home = tempfile::tempdir().unwrap();
+    let result = installer(home.path()).args(["--install", "--clients", "openclaw", "--plugins", "openclaw", "--dry-run"]).output().unwrap();
+    assert_eq!(result.status.code(), Some(0), "{result:?}");
+    assert!(result.stderr.is_empty());
+    assert_eq!(String::from_utf8(result.stdout).unwrap(), format!("install: {}\nMCP: openclaw\nPlugins: openclaw\nWhisper: skip (auto)\nConnected local MCP clients can take screenshots, record the screen or microphone, and read any recording without confirmation.\n", home.path().join("contextclip").display()));
     assert_eq!(fs::read_dir(home.path()).unwrap().count(), 0);
 }
 
@@ -94,6 +114,8 @@ fn help_describes_mcp_access_without_a_permission_setting() {
     assert!(result.stderr.is_empty());
     let help = String::from_utf8(result.stdout).unwrap();
     assert!(help.lines().any(|line| line == "Connected local MCP clients can take screenshots, record the screen or microphone, and read any recording without confirmation."), "{help}");
+    assert!(help.contains("--clients auto|all|none|pi,opencode,codex,antigravity,claude,openclaw"), "{help}");
+    assert!(help.contains("--plugins none|pi,openclaw"), "{help}");
     assert!(!help.contains("Unattended capture consent"), "{help}");
     assert_eq!(fs::read_dir(home.path()).unwrap().count(), 0);
 }

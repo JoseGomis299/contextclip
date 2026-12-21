@@ -33,9 +33,11 @@ impl Fixture {
         let local = temp.path().join("local");
         let root = temp.path().join("payload");
         put(root.join("bin/contextclip-mcp.exe"), "fixture binary");
+        put(root.join("bin/contextclip-mcp"), "fixture binary");
         put(root.join("skills/interpret-recordings/SKILL.md"), "skill");
         put(root.join("skills/interpret-recordings/references/format.md"), "reference");
         put(root.join("extensions/pi-contextclip/index.ts"), "extension");
+        put(root.join("extensions/openclaw-contextclip/index.ts"), "extension");
         VARS.replace(Some(HashMap::new()));
         for (key, path) in [("USERPROFILE", &home), ("APPDATA", &app), ("LOCALAPPDATA", &local)] {
             Self::set(key, path);
@@ -53,7 +55,8 @@ impl Fixture {
     }
 
     fn command(&self) -> String {
-        self.root.join("bin").join("contextclip-mcp.exe").display().to_string()
+        let binary = if cfg!(windows) { "contextclip-mcp.exe" } else { "contextclip-mcp" };
+        self.root.join("bin").join(binary).display().to_string()
     }
 }
 
@@ -86,7 +89,7 @@ fn gentle_shell_agent_is_detected_and_plugin_and_mcp_are_independent() {
     let mcp = agent.join("mcp.json");
     put(&settings, r#"{"theme":"dark","extensions":["user.ts"]}"#);
     assert_eq!(detected(), ["pi"]);
-    assert_eq!(plugins(), ["pi"]);
+    assert_eq!(plugins(), ["pi", "openclaw"]);
     f.apply(&[], &["pi"], false).unwrap();
     assert!(!mcp.exists());
     assert_eq!(json_at(&settings)["extensions"][1], f.root.join("extensions/pi-contextclip/index.ts").to_string_lossy().replace('\\', "/"));
@@ -97,6 +100,126 @@ fn gentle_shell_agent_is_detected_and_plugin_and_mcp_are_independent() {
     assert_eq!(json_at(&settings)["extensions"], json!(["user.ts"]));
     assert!(mcp.exists());
     assert!(!f.home.join(".pi/agent").exists());
+}
+
+#[test]
+fn openclaw_config_precedence_detection_and_shared_skill() {
+    let f = Fixture::new();
+    Fixture::set("PATH", Path::new(""));
+    let explicit = f.home.join("custom/openclaw.json");
+    let state = f.home.join("state");
+    Fixture::set("OPENCLAW_STATE_DIR", &state);
+    Fixture::set("OPENCLAW_CONFIG_PATH", &explicit);
+    assert!(!detected().iter().any(|id| id == "openclaw"));
+    put(&explicit, "{}");
+    assert!(detected().iter().any(|id| id == "openclaw"));
+    f.apply(&["openclaw"], &[], false).unwrap();
+    assert_eq!(json_at(&explicit)["mcp"]["servers"][SERVER], json!({"command": f.command(), "args": []}));
+    assert!(!state.join("openclaw.json").exists());
+    assert_eq!(text(f.home.join(".agents/skills/interpret-recordings/SKILL.md")), "skill");
+
+    let f = Fixture::new();
+    Fixture::set("PATH", Path::new(""));
+    let state = f.home.join("state");
+    Fixture::set("OPENCLAW_STATE_DIR", &state);
+    put(state.join("openclaw.json"), "{}");
+    assert!(detected().iter().any(|id| id == "openclaw"));
+    f.apply(&["openclaw"], &[], false).unwrap();
+    assert_eq!(json_at(state.join("openclaw.json"))["mcp"]["servers"][SERVER]["command"], f.command());
+}
+
+#[test]
+fn openclaw_mcp_and_plugin_are_atomic_idempotent_and_cleanly_removed() {
+    let f = Fixture::new();
+    let config = f.home.join(".openclaw/openclaw.json");
+    let extension = f.root.join("extensions/openclaw-contextclip").to_string_lossy().replace('\\', "/");
+    let original = json!({
+        "other": {"keep": true},
+        "mcp": {"servers": {
+            "other": {"command": "other-server"},
+            SERVER: {"command": f.command(), "args": ["stale"], "keep": true}
+        }},
+        "plugins": {
+            "load": {"paths": ["/user/extension", extension, extension]},
+            "entries": {"other": {"enabled": true}, SERVER: {"enabled": false, "keep": true}},
+            "allow": ["other"]
+        }
+    });
+    put(&config, &original.to_string());
+    f.apply(&["openclaw"], &["openclaw"], false).unwrap();
+    let value = json_at(&config);
+    assert_eq!(value["other"], json!({"keep": true}));
+    assert_eq!(value["mcp"]["servers"]["other"]["command"], "other-server");
+    assert_eq!(value["mcp"]["servers"][SERVER], json!({"command": f.command(), "args": [], "keep": true}));
+    assert_eq!(value["plugins"]["load"]["paths"], json!(["/user/extension", extension]));
+    assert_eq!(value["plugins"]["entries"][SERVER], json!({"enabled": true, "keep": true}));
+    assert_eq!(value["plugins"]["entries"]["other"]["enabled"], true);
+    assert_eq!(value["plugins"]["allow"], json!(["other", SERVER]));
+    assert_eq!(text(f.home.join(".agents/skills/interpret-recordings/SKILL.md")), "skill");
+
+    let installed = text(&config);
+    assert!(f.apply(&["openclaw"], &["openclaw"], false).unwrap().is_empty());
+    assert_eq!(text(&config), installed);
+    f.apply(&["openclaw"], &["openclaw"], true).unwrap();
+    let value = json_at(&config);
+    assert!(value["mcp"]["servers"].get(SERVER).is_none());
+    assert_eq!(value["mcp"]["servers"]["other"]["command"], "other-server");
+    assert_eq!(value["plugins"]["load"]["paths"], json!(["/user/extension"]));
+    assert!(value["plugins"]["entries"].get(SERVER).is_none());
+    assert_eq!(value["plugins"]["entries"]["other"]["enabled"], true);
+    assert_eq!(value["plugins"]["allow"], json!(["other"]));
+    assert_eq!(value["other"], json!({"keep": true}));
+    assert!(!f.home.join(".agents/skills/interpret-recordings").exists());
+    let removed = text(&config);
+    assert!(f.apply(&["openclaw"], &["openclaw"], true).unwrap().is_empty());
+    assert_eq!(text(&config), removed);
+}
+
+#[test]
+fn openclaw_plugin_only_installs_skill_and_leaves_empty_allowlist_alone() {
+    let f = Fixture::new();
+    let config = f.home.join(".openclaw/openclaw.json");
+    put(&config, r#"{"plugins":{"allow":[]}}"#);
+    f.apply(&[], &["openclaw"], false).unwrap();
+    let value = json_at(&config);
+    assert!(value["mcp"].is_null());
+    assert_eq!(value["plugins"]["allow"], json!([]));
+    assert_eq!(value["plugins"]["entries"][SERVER]["enabled"], true);
+    assert_eq!(value["plugins"]["load"]["paths"].as_array().unwrap().len(), 1);
+    assert_eq!(text(f.home.join(".agents/skills/interpret-recordings/SKILL.md")), "skill");
+}
+
+#[test]
+fn malformed_openclaw_shapes_fail_without_touching_config_or_skill() {
+    let f = Fixture::new();
+    let config = f.home.join(".openclaw/openclaw.json");
+    for original in [
+        "", "{", "[]", r#"{"mcp":false}"#, r#"{"mcp":{"servers":[]}}"#,
+        r#"{"plugins":false}"#, r#"{"plugins":{"load":[]}}"#,
+        r#"{"plugins":{"load":{"paths":{}}}}"#, r#"{"plugins":{"entries":[]}}"#,
+        r#"{"plugins":{"entries":{"contextclip":true}}}"#, r#"{"plugins":{"allow":{}}}"#,
+    ] {
+        put(&config, original);
+        for remove in [false, true] {
+            assert!(f.apply(&["openclaw"], &["openclaw"], remove).is_err(), "{original:?}");
+            assert_eq!(text(&config), original);
+            assert!(!f.home.join(".agents").exists());
+        }
+    }
+}
+
+#[test]
+fn openclaw_foreign_mcp_entry_is_left_byte_identical() {
+    let f = Fixture::new();
+    let config = f.home.join(".openclaw/openclaw.json");
+    let original = r#"{"mcp":{"servers":{"contextclip":{"command":"elsewhere","args":[]}}}}"#;
+    put(&config, original);
+    for remove in [false, true] {
+        let result = f.apply(&["openclaw"], &[], remove).unwrap();
+        assert!(result.iter().any(|entry| entry.starts_with("manual: ")));
+        assert_eq!(text(&config), original);
+        assert_eq!(f.home.join(".agents/skills/interpret-recordings/SKILL.md").exists(), !remove);
+    }
 }
 
 #[test]

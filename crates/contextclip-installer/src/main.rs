@@ -5,8 +5,9 @@ const HELP: &str = "ContextClip | Windows setup
 
 Run without arguments for the interactive wizard. For automation choose one action:
   --install | --update | --check | --uninstall
-  --clients auto|all|none|pi,opencode,codex,antigravity,claude
-  --plugins none|pi       Independent of MCP (default: none in automation)
+  --clients auto|all|none|pi,opencode,codex,antigravity,claude,openclaw
+  --plugins none|pi,openclaw
+                        Independent of MCP (default: none in automation)
   --model tiny|small|turbo|skip   Skip keeps an existing model
   --backend auto|cpu|cuda
   --root PATH             Install directory (default: %LOCALAPPDATA%\\contextclip)
@@ -91,14 +92,13 @@ fn execute(plan: Plan, offline: Option<&Path>, dry: bool, force: bool) -> Result
     if setup { println!("{MCP_ACCESS_NOTICE}"); }
     let remove = plan.action == "uninstall";
     if !remove {
-        let plugin = !plan.plugins.is_empty();
         let current = version(root).ok();
         if plan.action == "check" && offline.is_none() {
             let latest = latest_version()?;
             println!("Installed: {}\nAvailable: {latest}", current.as_deref().unwrap_or("unknown"));
             return Ok(());
         }
-        let already_current = if !force && offline.is_none() && payload::is_complete(root, plugin) && current.is_some() {
+        let already_current = if !force && offline.is_none() && payload::is_complete(root, &plan.plugins) && current.is_some() {
             latest_version().ok().is_some_and(|latest| Some(latest.as_str()) == current.as_deref())
         } else { false };
         if already_current {
@@ -112,7 +112,7 @@ fn execute(plan: Plan, offline: Option<&Path>, dry: bool, force: bool) -> Result
                 return Ok(());
             }
             println!("Installing ContextClip {latest}...");
-            payload::install(&package, root, plugin)?;
+            payload::install(&package, root, &plan.plugins)?;
         }
     }
     for line in clients::apply(root, &plan.clients, &plan.plugins, remove)? { println!("{line}"); }

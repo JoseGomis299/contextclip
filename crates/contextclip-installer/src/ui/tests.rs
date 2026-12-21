@@ -71,6 +71,15 @@ fn gentle_shell_users_can_identify_their_client_and_plugin() {
 }
 
 #[test]
+fn openclaw_is_labelled_in_client_and_plugin_choices() {
+    let plugins = [String::from("openclaw")];
+    let (_, screens) = play(session(install(vec![]), &["openclaw"], &plugins), &[Enter, Enter, Esc]);
+    for screen in &screens[1..3] {
+        assert!(screen.iter().any(|line| line.contains("OpenClaw")), "{}", screen.join("\n"));
+    }
+}
+
+#[test]
 fn no_whisper_is_explicit_and_skips_runtime_backend_questions() {
     let (plan, screens) = play(
         session(install(vec![]), &[], &[]),

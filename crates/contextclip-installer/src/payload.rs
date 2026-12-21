@@ -20,19 +20,29 @@ const META: &str = "release.json";
 const BINARIES: [&str; 2] = ["bin/contextclip.exe", "bin/contextclip-mcp.exe"];
 const SKILL: &str = "skills/interpret-recordings";
 const EXTENSION: &str = "extensions/pi-contextclip";
+const OPENCLAW_EXTENSION: &str = "extensions/openclaw-contextclip";
 const SKILL_ENTRY: &str = "skills/interpret-recordings/SKILL.md";
 const EXTENSION_ENTRY: &str = "extensions/pi-contextclip/index.ts";
-// The two named trees can contain user files, which are not recursively removed.
+const OPENCLAW_EXTENSION_ENTRY: &str = "extensions/openclaw-contextclip/index.ts";
+const EXTENSIONS: [(&str, &str, &str); 2] = [
+    ("pi", EXTENSION, EXTENSION_ENTRY),
+    ("openclaw", OPENCLAW_EXTENSION, OPENCLAW_EXTENSION_ENTRY),
+];
+// The named trees can contain user files, which are not recursively removed.
 const INVENTORY: &str = ".contextclip-payload.json";
 
 type Files = BTreeSet<PathBuf>;
 
+fn extension_id(path: &Path) -> Option<&'static str> {
+    EXTENSIONS.iter().find_map(|(id, tree, _)| under(path, Path::new(tree)).then_some(*id))
+}
+
 fn extension_file(path: &Path) -> bool {
-    under(path, Path::new(EXTENSION))
+    extension_id(path).is_some()
 }
 
 fn tree_file(path: &Path) -> bool {
-    [SKILL, EXTENSION].into_iter().any(|tree| {
+    [SKILL, EXTENSION, OPENCLAW_EXTENSION].into_iter().any(|tree| {
         let tree = Path::new(tree);
         under(path, tree) && !same_path(path, tree)
     })
@@ -102,13 +112,17 @@ fn staged_files(root: &Path) -> Result<Files, String> {
     for tree in [SKILL, EXTENSION] {
         scan_tree(root, Path::new(tree), &mut files)?;
     }
+    if file_exists(&root.join(OPENCLAW_EXTENSION_ENTRY))? {
+        scan_tree(root, Path::new(OPENCLAW_EXTENSION), &mut files)?;
+    }
     Ok(files)
 }
 
 /// True when the release marker and requested installed entry points are present.
-pub fn is_complete(root: &Path, plugin: bool) -> bool {
-    let required = BINARIES.into_iter().chain([META, SKILL_ENTRY])
-        .chain(plugin.then_some(EXTENSION_ENTRY).into_iter());
+pub fn is_complete(root: &Path, plugins: &[String]) -> bool {
+    let required = BINARIES.into_iter().chain([META, SKILL_ENTRY]).chain(
+        EXTENSIONS.iter().filter(|(id, _, _)| plugins.iter().any(|plugin| plugin == id)).map(|(_, _, entry)| *entry),
+    );
     required.into_iter().all(|name| file_exists(&root.join(name)).unwrap_or(false))
 }
 
@@ -241,21 +255,25 @@ fn prune(root: &Path, files: &Files) -> Result<(), String> {
     Ok(())
 }
 
-/// Install or update managed files. Disabling the optional Pi extension omits
-/// changes to it; it does not uninstall a previously installed extension.
-pub fn install(source: &Path, root: &Path, plugin: bool) -> Result<(), String> {
+/// Install or update managed files. Unselected extensions are omitted without
+/// uninstalling or changing files from a previous installation.
+pub fn install(source: &Path, root: &Path, plugins: &[String]) -> Result<(), String> {
     let source_location = checked_source(source)?;
     let destination = checked_destination(root)?;
     if under(&source_location, &destination) || under(&destination, &source_location) {
         return Err("The staged release and install paths overlap".into());
     }
-    let mut desired = staged_files(source)?;
-    if !plugin {
-        desired.retain(|path| !extension_file(path));
+    let selected = |id| plugins.iter().any(|plugin| plugin == id);
+    for (id, _, entry) in EXTENSIONS {
+        if selected(id) && !file_exists(&source.join(entry))? {
+            return Err(format!("Install payload is incomplete: '{}' is missing.", source.join(entry).display()));
+        }
     }
+    let mut desired = staged_files(source)?;
+    desired.retain(|path| extension_id(path).is_none_or(|id| selected(id)));
     let previous = read_inventory(root)?;
     let mut next: Files = desired.iter().filter(|path| tree_file(path)).cloned().collect();
-    next.extend(previous.iter().filter(|path| !plugin && extension_file(path)).cloned());
+    next.extend(previous.iter().filter(|path| extension_id(path).is_some_and(|id| !selected(id))).cloned());
     let stale: Files = previous.iter().filter(|path| !next.iter().any(|keep| same_path(path, keep))).cloned().collect();
     for file in desired.iter().chain(&stale) {
         file_exists(&root.join(file))?;
@@ -290,7 +308,7 @@ pub fn install(source: &Path, root: &Path, plugin: bool) -> Result<(), String> {
 pub fn uninstall(root: &Path) -> Result<(), String> {
     checked_destination(root)?;
     let mut files = read_inventory(root)?;
-    files.extend(BINARIES.into_iter().chain([SKILL_ENTRY, EXTENSION_ENTRY, META]).map(PathBuf::from));
+    files.extend(BINARIES.into_iter().chain([SKILL_ENTRY, EXTENSION_ENTRY, OPENCLAW_EXTENSION_ENTRY, META]).map(PathBuf::from));
     for file in &files {
         file_exists(&root.join(file))?;
     }
