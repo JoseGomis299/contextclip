@@ -20,7 +20,9 @@ use std::cell::RefCell;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+#[cfg(test)]
+use std::time::Duration;
 
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -48,7 +50,7 @@ use crate::camera::{CameraFrame, CameraHit, CameraLayerPool, CameraOverlayState,
 use crate::canvas::{BoardAction, CanvasKey, canvas_char, canvas_shortcut};
 use crate::canvas_controls::PanelGrid;
 use crate::config::{Action, Config};
-use crate::control::{Decision, OneAtATime, RecordingMode, recording_prompt};
+use crate::control::{Decision, OneAtATime, RecordingMode};
 use crate::desktop;
 use crate::input_hud::{KeyToken, render_input_hud};
 use crate::mapping::SourceMapping;
@@ -126,14 +128,6 @@ pub fn config_path() -> Option<PathBuf> {
     let current = appdata.join("contextclip").join("config.toml");
     let legacy = appdata.join("video-prompting").join("config.toml");
     Some(if !current.exists() && legacy.exists() { legacy } else { current })
-}
-
-/// Asks the person at the desk whether a remotely requested recording may
-/// start (`prompt` from [`crate::control::recording_prompt`]). Defaults to
-/// No and closes itself as declined after `timeout`; nothing is captured
-/// unless this returns [`Answer::Yes`].
-pub fn confirm_recording_request(prompt: &str, timeout: Duration) -> Answer {
-    control::ask("ContextClip: start recording?", prompt, None, timeout)
 }
 
 fn request_for(action: Action) -> Option<Request> {
@@ -214,7 +208,7 @@ thread_local! {
 }
 
 /// Runs the shell until Quit. Blocks on the Win32 message loop. With
-/// `control`, AI assistants (the MCP server) can ask for confirmations.
+/// `control`, connected local MCP clients can request capture or retention pruning.
 pub fn run(
     mut session: AppSession,
     control: Option<ControlPipe>,
@@ -618,18 +612,15 @@ impl App {
         }
     }
 
-    /// Shows the local confirmation and starts recording the selected source
-    /// only if the user accepts before the request's deadline.
+    /// Starts a local MCP recording, showing a source picker only for setup mode.
     fn remote_start(&mut self, job: &RemoteStart) -> Decision {
-        let remaining = match time_left(job.deadline, Instant::now(), self.session.state().phase) {
-            Ok(remaining) => remaining,
+        if let Err(decision) = time_left(job.deadline, Instant::now(), self.session.state().phase) {
+            return decision;
+        }
+        let plan = match self.prepare_remote_start(job) {
+            Ok(start) => start.into_start_plan(),
             Err(decision) => return decision,
         };
-        let confirmed = match self.confirm_remote(job, remaining) {
-            Ok(confirmed) => confirmed,
-            Err(decision) => return decision,
-        };
-        let plan = confirmed.into_start_plan();
         let mut warnings = Vec::new();
         let decision = self.session.start_remote(plan, &mut |message| warnings.push(message));
         for message in warnings {
@@ -640,9 +631,7 @@ impl App {
         decision
     }
 
-    fn confirm_remote(
-        &mut self, job: &RemoteStart, remaining: Duration,
-    ) -> std::result::Result<ConfirmedStart, Decision> {
+    fn prepare_remote_start(&mut self, job: &RemoteStart) -> std::result::Result<ConfirmedStart, Decision> {
         let selected = self.session.selected_source();
         if job.request.mode == RecordingMode::Setup {
             let sources = selectable_sources(desktop_sources());
@@ -664,17 +653,9 @@ impl App {
                 &mut |line| log(&line),
             );
         }
-        let audio_source = mode_source(job.request.mode);
-        let Some(source) = audio_source.as_ref().or(selected) else {
+        prepare_regular_start(job.request.mode, selected).inspect_err(|_| {
             self.warn("An AI assistant asked to start recording, but no source is selected. Choose one under Source in the tray menu, then ask again.");
-            return Err(Decision::Failed("no recording source is selected in the app".into()));
-        };
-        let prompt = recording_prompt(&job.request, Some(&source.label()), source.is_audio_only());
-        match confirm_recording_request(&prompt, remaining) {
-            Answer::Yes => Ok(ConfirmedStart::from_confirmation(audio_source)),
-            Answer::No => Err(Decision::Declined),
-            Answer::TimedOut => Err(Decision::TimedOut),
-        }
+        })
     }
 
     /// The selected source on screen now, and the frames it records (its
@@ -1852,6 +1833,50 @@ impl App {
             }
         }
         true
+    }
+}
+
+fn prepare_regular_start(mode: RecordingMode, selected: Option<&Source>) -> std::result::Result<ConfirmedStart, Decision> {
+    let audio_source = mode_source(mode);
+    if audio_source.is_none() && selected.is_none() {
+        return Err(Decision::Failed("no recording source is selected in the app".into()));
+    }
+    Ok(ConfirmedStart::without_setup(audio_source))
+}
+
+#[cfg(test)]
+mod regular_start_tests {
+    use super::*;
+    use crate::sources::SourceKind;
+
+    #[test]
+    fn screen_and_audio_modes_prepare_capture_without_confirmation() {
+        let screen = Source {
+            handle: 1,
+            name: "Display 1".into(),
+            bounds: ScreenRect { x: 0, y: 0, width: 1920, height: 1080 },
+            kind: SourceKind::Monitor { primary: true },
+        };
+        for (mode, selected, expected) in [
+            (RecordingMode::Selected, Some(&screen), None),
+            (RecordingMode::AudioMic, None, Some(Source::audio_only(AudioOnlyMode::Microphone))),
+            (RecordingMode::AudioMicAndSystem, None, Some(Source::audio_only(AudioOnlyMode::MicrophoneAndSystem))),
+            (RecordingMode::AudioSystem, None, Some(Source::audio_only(AudioOnlyMode::System))),
+        ] {
+            let plan = prepare_regular_start(mode, selected).unwrap().into_start_plan();
+            assert_eq!(plan.source, expected);
+            assert!(plan.audio.is_none());
+            assert!(plan.camera.is_none());
+            assert!(plan.save_transcript);
+        }
+    }
+
+    #[test]
+    fn missing_selected_source_is_still_refused() {
+        assert_eq!(
+            prepare_regular_start(RecordingMode::Selected, None),
+            Err(Decision::Failed("no recording source is selected in the app".into()))
+        );
     }
 }
 

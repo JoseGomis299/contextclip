@@ -145,7 +145,7 @@ function sleep(ms: number): Promise<void> {
 /**
  * Requests ContextClip to start a recording over the local named pipe,
  * launching `contextclip.exe` first if it is not yet running.
- * The app still requires a local Start action in setup or confirmation in a direct mode.
+ * Setup requires a local Start action; direct modes start without confirmation.
  */
 export async function requestRecording(options: RequestRecordingOptions): Promise<ControlReply> {
 	const pipeName = options.pipeName ?? PIPE_NAME;

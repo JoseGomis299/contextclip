@@ -13,8 +13,8 @@ Use for a requested screenshot or screen recording that must run unattended thro
 
 ## Hard Rules
 
-- Run without human input. Start only when trusted setup evidence confirms the running Windows app has `[mcp] unattended_annotated_capture = true`. If off or unknown, return a setup blocker without calling capture or asking for confirmation.
-- Keep the app's selected source. Do not fall back to `start_recording` or call media-reading tools that ask for approval. Report refusals without retrying.
+- Current ContextClip releases allow local MCP capture without a desktop prompt. Only start a capture the user requested. If an older installation requires confirmation, report the blocker and stop.
+- Keep the app's selected source. Do not fall back to `start_recording` or read saved media unless the user also requests a review. Report refusals without retrying.
 
 ## Decision Gates
 

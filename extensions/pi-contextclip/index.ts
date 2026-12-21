@@ -286,7 +286,7 @@ export function createContextClipExtension(deps: PluginDeps = {}) {
 			requesting = request;
 			ctx.ui.setStatus(
 				STATUS_KEY,
-				chosen.mode === "setup" ? "⏳ Choose what to record in ContextClip…" : "⏳ Confirm recording in ContextClip…",
+				chosen.mode === "setup" ? "⏳ Choose what to record in ContextClip…" : "⏳ Starting recording in ContextClip…",
 			);
 			let reply: ControlReply;
 			try {

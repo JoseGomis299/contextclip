@@ -60,7 +60,7 @@ enum Section {
     Audio,
     Video,
     Library,
-    Mcp,
+    LegacyMcp,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -125,7 +125,6 @@ pub struct Config {
     audio: AudioSettings,
     video: VideoSettings,
     retention_days: Option<NonZeroU32>,
-    unattended_annotated_capture: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -186,9 +185,9 @@ impl fmt::Display for ConfigError {
             }
             Self::UnknownMcpSetting { line, name } => write!(
                 f,
-                "config line {line}: unknown MCP setting `{name}` (expected unattended_annotated_capture)"
+                "config line {line}: unknown legacy MCP setting `{name}`"
             ),
-            Self::McpSyntax { line } => write!(f, "config line {line}: expected unattended_annotated_capture = true or false"),
+            Self::McpSyntax { line } => write!(f, "config line {line}: expected a legacy MCP setting in key = value form"),
             Self::RepeatedSetting { line, name } => write!(f, "config line {line}: {name} is set twice"),
             Self::UnknownAction { line, name } => write!(
                 f,
@@ -214,7 +213,6 @@ impl Default for Config {
             audio: AudioSettings::default(),
             video: VideoSettings::default(),
             retention_days: None,
-            unattended_annotated_capture: false,
         }
     }
 }
@@ -237,11 +235,6 @@ impl Config {
         self.retention_days
     }
 
-    /// A local opt-in to start annotated captures without prompting.
-    pub(crate) fn unattended_annotated_capture(&self) -> bool {
-        self.unattended_annotated_capture
-    }
-
     /// Reads the file at `path`; a missing file means the defaults.
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
         match std::fs::read_to_string(path) {
@@ -256,7 +249,6 @@ impl Config {
         let mut set = [false; 8];
         let mut audio_set = [false; 3];
         let mut video_set = [false; 3];
-        let mut mcp_set = false;
         let mut section = Section::None;
         for (index, raw) in text.lines().enumerate() {
             let line = index + 1;
@@ -270,7 +262,7 @@ impl Config {
                     "audio" => Section::Audio,
                     "video" => Section::Video,
                     "library" => Section::Library,
-                    "mcp" => Section::Mcp,
+                    "mcp" => Section::LegacyMcp,
                     other => return Err(ConfigError::UnknownSection { line, name: other.into() }),
                 };
                 continue;
@@ -301,21 +293,12 @@ impl Config {
                     );
                     continue;
                 }
-                Section::Mcp => {
-                    const NAME: &str = "unattended_annotated_capture";
-                    let (name, value) = content.split_once('=').ok_or(ConfigError::McpSyntax { line })?;
-                    if name.trim() != NAME {
+                Section::LegacyMcp => {
+                    // Ignore the retired permission key without discarding other preferences.
+                    let (name, _) = content.split_once('=').ok_or(ConfigError::McpSyntax { line })?;
+                    if name.trim() != "unattended_annotated_capture" {
                         return Err(ConfigError::UnknownMcpSetting { line, name: name.trim().into() });
                     }
-                    if mcp_set {
-                        return Err(ConfigError::RepeatedSetting { line, name: NAME });
-                    }
-                    config.unattended_annotated_capture = match value.trim() {
-                        "true" => true,
-                        "false" => false,
-                        _ => return Err(ConfigError::InvalidSwitch { line, name: NAME }),
-                    };
-                    mcp_set = true;
                     continue;
                 }
                 Section::Shortcuts => {}

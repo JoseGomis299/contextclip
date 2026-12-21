@@ -32,7 +32,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BOOL, PCWSTR, PWSTR};
 
-use crate::control::{ANSWER_TIMEOUT, CaptureCommand, Decider, Decision, Question, RecordingRequest, share_prompt};
+use crate::control::{ANSWER_TIMEOUT, CaptureCommand, Decider, Decision, Question, RecordingRequest};
 
 use super::{WM_REMOTE, log, wide};
 
@@ -271,9 +271,9 @@ unsafe extern "system" fn find_dialog(window: HWND, found: LPARAM) -> BOOL {
     BOOL::from(true)
 }
 
-/// A topmost confirmation box with Cancel/Deny as the default button.
-/// Uses `MB_OKCANCEL` relabeled via `captions` (default `Yes`/`No`, e.g.
-/// `Allow`/`Deny`), so `Esc`, the title-bar `X`, `Enter`, and timeout all fail
+/// A topmost confirmation box with the cancel choice as the default button.
+/// Uses `MB_OKCANCEL` relabeled via `captions` (default `Yes`/`No`), so
+/// `Esc`, the title-bar `X`, `Enter`, and timeout all fail
 /// closed as decline. After `timeout` it closes itself and reports
 /// [`Answer::TimedOut`]. Blocks the calling thread, which must not hold another
 /// message box open.
@@ -335,8 +335,7 @@ pub fn ask(title: &str, text: &str, captions: Option<[&str; 2]>, timeout: Durati
 /// A recording request handed to the UI thread, which owns the controller.
 pub(crate) struct RemoteStart {
     pub request: RecordingRequest,
-    /// After this the dialog is not shown (or is closed) and the reply is
-    /// [`Decision::TimedOut`].
+    /// After this the request times out without starting capture.
     pub deadline: Instant,
 }
 
@@ -351,8 +350,8 @@ pub(crate) struct RemoteJob {
     pub reply: mpsc::Sender<Decision>,
 }
 
-/// Answers questions with local dialogs: shares on the connection thread,
-/// recording and retention on the UI thread that owns the library backend.
+/// Dispatches recording, annotated capture and retention to the UI thread
+/// that owns the recording session and library backend.
 pub(crate) struct AppDecider {
     pub shell: isize,
     pub jobs: mpsc::Sender<RemoteJob>,
@@ -362,14 +361,6 @@ impl Decider for AppDecider {
     fn decide(&self, question: &Question) -> Decision {
         let deadline = Instant::now() + ANSWER_TIMEOUT;
         let request = match question {
-            Question::Share(request) => {
-                let title = "ContextClip: share with an AI assistant?";
-                return match ask(title, &share_prompt(request), Some(["&Allow", "&Deny"]), ANSWER_TIMEOUT) {
-                    Answer::Yes => Decision::Approved,
-                    Answer::No => Decision::Declined,
-                    Answer::TimedOut => Decision::TimedOut,
-                };
-            }
             Question::Recording(request) => RemoteRequest::Start(RemoteStart { request: request.clone(), deadline }),
             Question::Capture(command) => RemoteRequest::Capture(command.clone(), deadline),
             Question::Prune => RemoteRequest::Prune(deadline),
@@ -381,7 +372,7 @@ impl Decider for AppDecider {
         // SAFETY: posting to the shell window; a failure leaves the job
         // for the UI thread's periodic poll.
         let _ = unsafe { PostMessageW(Some(HWND(self.shell as *mut std::ffi::c_void)), WM_REMOTE, WPARAM(0), LPARAM(0)) };
-        // Margin for starting capture or applying retention after approval.
+        // Margin for reporting capture startup or applying retention after confirmation.
         decision
             .recv_timeout(ANSWER_TIMEOUT + Duration::from_secs(30))
             .unwrap_or_else(|_| Decision::Failed("the app did not answer".into()))

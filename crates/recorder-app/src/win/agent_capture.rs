@@ -5,13 +5,12 @@ use recorder_interaction::{RgbaLayer, Size};
 use recorder_interaction::annotation::{Annotation, CaptureKind};
 use recorder_library::RecordingId;
 
-use crate::config::Config;
-use crate::control::{CaptureCommand, CaptureResult, Decision, shown};
+use crate::control::{CaptureCommand, CaptureResult, Decision};
 use crate::remote_setup::{same_target, time_left};
 use crate::session::{Frame, Phase};
 use crate::sources::{Source, SourceKind};
 
-use super::{Answer, App, agent_annotation::render, control, desktop_sources, log};
+use super::{App, agent_annotation::render, desktop_sources, log};
 
 pub(super) struct AgentCapture {
     token: RecordingId,
@@ -30,9 +29,7 @@ impl App {
         }
         self.sync_agent_capture();
         let result = match command {
-            CaptureCommand::Start { client, description, kind, .. } => {
-                self.start_agent_capture(&client, &description, kind, deadline)
-            }
+            CaptureCommand::Start { kind, .. } => self.start_agent_capture(kind, deadline),
             CaptureCommand::Add { session_id, annotation, .. } => self.add_agent_annotation(session_id, &annotation),
             CaptureCommand::Finish { session_id, .. } => self.finish_agent_capture(session_id),
         };
@@ -45,28 +42,12 @@ impl App {
         }
     }
 
-    fn start_agent_capture(
-        &mut self, client: &str, description: &str, kind: CaptureKind, deadline: Instant,
-    ) -> Result<CaptureResult, Decision> {
-        let remaining = time_left(deadline, Instant::now(), self.session.state().phase)?;
+    fn start_agent_capture(&mut self, kind: CaptureKind, deadline: Instant) -> Result<CaptureResult, Decision> {
+        time_left(deadline, Instant::now(), self.session.state().phase)?;
         if self.agent_capture.is_some() {
             return Err(Decision::Failed("an annotated capture is already in progress".into()));
         }
-        let selected = self.session.selected_source().filter(|source| !source.is_audio_only())
-            .ok_or_else(|| Decision::Failed("choose a display or window in the app's Source menu".into()))?;
-        authorize_start(&self.config, || {
-            let action = match kind {
-                CaptureKind::Screenshot => "take one screenshot",
-                CaptureKind::Video => "record a video without audio",
-            };
-            let prompt = format!(
-                "{} asks to {action} of {}.\n\nPurpose: {}\n\nAllow this assistant to add drawings and text and save this capture? Sharing the saved capture requires a separate approval.",
-                shown(client, false), shown(&selected.label(), false), shown(description, false),
-            );
-            control::ask("ContextClip: allow annotated capture?", &prompt, Some(["&Allow", "&Deny"]), remaining)
-        })?;
-        let source = desktop_sources().into_iter().find(|source| same_target(selected, source))
-            .ok_or_else(|| Decision::Failed("the selected display or window is no longer available".into()))?;
+        let source = resolve_capture_source(self.session.selected_source(), desktop_sources)?;
         let token = RecordingId::generate().map_err(|error| failed("cannot create an annotated capture session", error))?;
         time_left(deadline, Instant::now(), self.session.state().phase)?;
         let target = match kind {
@@ -151,15 +132,11 @@ impl App {
     }
 }
 
-fn authorize_start(config: &Config, confirm: impl FnOnce() -> Answer) -> Result<(), Decision> {
-    if config.unattended_annotated_capture() {
-        return Ok(());
-    }
-    match confirm() {
-        Answer::Yes => Ok(()),
-        Answer::No => Err(Decision::Declined),
-        Answer::TimedOut => Err(Decision::TimedOut),
-    }
+fn resolve_capture_source(selected: Option<&Source>, desktop_now: impl FnOnce() -> Vec<Source>) -> Result<Source, Decision> {
+    let selected = selected.filter(|source| !source.is_audio_only())
+        .ok_or_else(|| Decision::Failed("choose a display or window in the app's Source menu".into()))?;
+    desktop_now().into_iter().find(|source| same_target(selected, source))
+        .ok_or_else(|| Decision::Failed("the selected display or window is no longer available".into()))
 }
 
 fn no_session() -> Decision {
@@ -175,18 +152,29 @@ fn failed(message: &str, error: impl std::fmt::Display) -> Decision {
 mod tests {
     use super::*;
 
-    #[test]
-    fn unattended_capture_does_not_open_confirmation() {
-        let config = Config::parse("[mcp]\nunattended_annotated_capture = true\n").unwrap();
-        assert_eq!(authorize_start(&config, || panic!("must not open confirmation")), Ok(()));
-    }
+    use crate::sources::{AudioOnlyMode, ScreenRect};
 
     #[test]
-    fn absent_or_disabled_switch_still_requires_confirmation() {
-        for config in [Config::default(), Config::parse("[mcp]\nunattended_annotated_capture = false\n").unwrap()] {
-            assert_eq!(authorize_start(&config, || Answer::Yes), Ok(()));
-            assert_eq!(authorize_start(&config, || Answer::No), Err(Decision::Declined));
-            assert_eq!(authorize_start(&config, || Answer::TimedOut), Err(Decision::TimedOut));
+    fn annotated_start_uses_the_live_visual_source_without_confirmation() {
+        let selected = Source {
+            handle: 1,
+            name: "Display 1".into(),
+            kind: SourceKind::Monitor { primary: true },
+            bounds: ScreenRect { x: 0, y: 0, width: 1920, height: 1080 },
+        };
+        let mut live = selected.clone();
+        live.bounds.width = 1280;
+        assert_eq!(resolve_capture_source(Some(&selected), || vec![live.clone()]), Ok(live));
+        assert_eq!(
+            resolve_capture_source(Some(&selected), Vec::new),
+            Err(Decision::Failed("the selected display or window is no longer available".into()))
+        );
+        let mic = Source::audio_only(AudioOnlyMode::Microphone);
+        for source in [None, Some(&mic)] {
+            assert_eq!(
+                resolve_capture_source(source, || panic!("no visual source to resolve")),
+                Err(Decision::Failed("choose a display or window in the app's Source menu".into()))
+            );
         }
     }
 }

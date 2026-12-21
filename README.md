@@ -2,7 +2,7 @@
 
 ContextClip is a Windows screen recorder and local MCP server that turns screen activity into reviewable context for AI assistants: annotated captures, clips, frames, transcripts and screenshots.
 
-Record with the tray app, annotate while paused or frozen, and stop when the moment is over. Recordings stay local and are shared with a client only after you approve the request in the desktop app.
+Record with the tray app, annotate while paused or frozen, and stop when the moment is over. Recordings are stored locally. Any connected MCP client can read recordings or start a capture without a confirmation prompt. Connect only clients you trust.
 
 ## Quick start
 
@@ -49,7 +49,6 @@ try {
 The wizard lets you choose:
 
 - MCP clients and optional plugins independently.
-- Whether to allow unattended annotated capture, keeping the current setting by default.
 - Whisper transcription: **Turbo** is recommended and preselected, with **Small**, **Tiny** and **Do not install Whisper** available.
 - Install, Update, Check for updates or Uninstall. If a newer release exists, the wizard shows it on entry and preselects **Update**.
 
@@ -72,7 +71,7 @@ An agent can install ContextClip without the wizard. Download `contextclip-insta
 - `--model turbo` installs Whisper Turbo (`ggml-large-v3-turbo-q5_0.bin`, ~574 MB) with its runtime under `%LOCALAPPDATA%\contextclip\whisper`. `--backend auto` selects CUDA when detected and CPU otherwise; `--model skip` keeps an existing model.
 - `--root PATH` installs under `PATH` instead. `--release-dir PATH` installs from a local `contextclip-windows-x64.zip` and its `.sha256`.
 
-Automation never changes the unattended annotated capture setting; it stays off unless the user enables it in the interactive wizard.
+The installer no longer offers a capture-permission setting. The app ignores the old permission setting and still honors unrelated preferences.
 
 Verify the result and report it:
 
@@ -103,7 +102,7 @@ To install an unreleased build offline, package it with `scripts\package-release
 ## How it works
 
 ```text
-record → annotate and finalize locally → AI client calls MCP → you approve → reviewed context
+record → annotate and finalize locally → AI client calls MCP → reviewed context
 ```
 
 1. **Record.** Capture a monitor, window or region with Windows Graphics Capture and Media Foundation H.264/AAC encoding. Pauses are excluded from the media timeline. Microphone narration, application audio and optional system audio are captured alongside it.
@@ -118,8 +117,8 @@ The library is stored in `CONTEXTCLIP_LIBRARY` or by default `%USERPROFILE%\Vide
 
 | Crate | Role |
 |---|---|
-| `crates/recorder-app` | `contextclip.exe` — tray app, shortcuts, toolbar, annotation canvas, capture setup, overlays and local MCP approval pipe. |
-| `crates/recorder-mcp` | `contextclip-mcp.exe` — stdio MCP server with metadata, search, reviews and approved media access. |
+| `crates/recorder-app` | `contextclip.exe` — tray app, shortcuts, toolbar, annotation canvas, capture setup, overlays and local MCP control pipe. |
+| `crates/recorder-mcp` | `contextclip-mcp.exe` — stdio MCP server with metadata, search, reviews and local media access. |
 | `crates/recorder-capture` | Windows Graphics Capture, Direct3D11 and Media Foundation H.264/AAC recorder. |
 | `crates/recorder-audio` | WASAPI microphone, application loopback and optional system audio capture. |
 | `crates/recorder-library` | Local recording archive, screenshots, transcripts, keyframes, overviews, reviews and search. |
@@ -146,27 +145,27 @@ The setup wizard registers the server automatically. Manual configuration points
 
 ### Tools
 
-| Tool | Approval | Purpose |
-|---|---|---|
-| `list_recordings` | No | Finalized recordings, newest first |
-| `get_latest_recording` | No | Metadata for the most recent recording |
-| `get_recording` | No | Metadata for one recording |
-| `search_recordings` | No | Search titles, reviews, key moments and transcripts |
-| `get_transcript` | Yes | Timestamped transcript segments, paged |
-| `get_events` | Yes | Clicks and keys on the media timeline |
-| `get_screenshot` | Yes | One saved region screenshot as PNG |
-| `get_overview` | Yes | JPEG grid of up to 16 timestamped key moments |
-| `get_frames` | Yes | Sampled frames; JPEG by default, PNG/high detail limited to 8 |
-| `get_clip` | Yes | MP4 clip of a range, at most 60 s |
-| `get_video` | Yes | Resource link to `video.mp4` |
-| `get_audio` | Yes | Audio link, or an inline WAV clip up to 60 s |
-| `start_recording` | App confirmation | Requests a recording from the desktop app |
-| `start_annotated_capture` | App confirmation by default | Starts an annotated screenshot or silent video session |
-| `add_capture_annotation` | Existing session | Adds a stroke, arrow or text label |
-| `finish_annotated_capture` | Existing session | Saves the annotated capture without sharing it |
-| `save_review` | No | Appends a review with summary and key moments |
+| Tool | Purpose |
+|---|---|
+| `list_recordings` | Finalized recordings, newest first |
+| `get_latest_recording` | Metadata for the most recent recording |
+| `get_recording` | Metadata for one recording |
+| `search_recordings` | Search titles, reviews, key moments and transcripts |
+| `get_transcript` | Timestamped transcript segments, paged |
+| `get_events` | Clicks and keys on the media timeline |
+| `get_screenshot` | One saved region screenshot as PNG |
+| `get_overview` | JPEG grid of up to 16 timestamped key moments |
+| `get_frames` | Sampled frames; JPEG by default, PNG/high detail limited to 8 |
+| `get_clip` | MP4 clip of a range, at most 60 s |
+| `get_video` | Resource link to `video.mp4` |
+| `get_audio` | Audio link, or an inline WAV clip up to 60 s |
+| `start_recording` | Requests a recording from the desktop app |
+| `start_annotated_capture` | Starts an annotated screenshot or silent video session |
+| `add_capture_annotation` | Adds a stroke, arrow or text label |
+| `finish_annotated_capture` | Saves the annotated capture and returns its recording ID |
+| `save_review` | Appends a review with summary and key moments |
 
-Request validation happens before approval prompts. Errors never include local paths. The server embeds the interpretation guide in MCP `instructions` and exposes the `review_recording` prompt.
+MCP uses local stdio and does not open a network endpoint. Media reads and capture starts do not prompt; annotation tools still require an active session. Deletion is separate and still requires explicit confirmation in the app. Errors never include local paths. The server embeds the interpretation guide in MCP `instructions` and exposes the `review_recording` prompt.
 
 For direct inspection, see [skills/interpret-recordings/SKILL.md](skills/interpret-recordings/SKILL.md). Full protocol details are in [crates/recorder-mcp/README.md](crates/recorder-mcp/README.md).
 

@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use recorder_app::control::{
-    CaptureResult, Decider, Decision, MAX_REQUEST_BYTES, OneAtATime, PruneResult, Question, RecordingMode, RecordingRequest, ShareContent,
-    ShareRequest, handle_line, recording_prompt, serve, share_prompt,
+    CaptureResult, Decider, Decision, MAX_REQUEST_BYTES, OneAtATime, PruneResult, Question, RecordingMode,
+    RecordingRequest, handle_line, serve,
 };
 
 const ID: &str = "0123456789abcdef0123456789abcdef";
@@ -119,27 +119,13 @@ fn prune_request_only_asks_when_the_payload_has_no_caller_policy_scope_or_approv
 }
 
 #[test]
-fn approved_share_names_exactly_what_would_be_shared() {
-    let fake = Fake::new(Decision::Approved);
-
-    assert_eq!(reply(&share_line(), &fake), "{\"id\":\"4242-1\",\"approved\":true}\n");
-    assert_eq!(
-        fake.asked(),
-        vec![Question::Share(ShareRequest {
-            client: "pi".into(),
-            recording_id: ID.into(),
-            recording_title: "Checkout bug".into(),
-            content: ShareContent::Transcript,
-            detail: "transcript of \"Checkout bug\" from 00:00.000 to the end".into(),
-        })]
-    );
-}
-
-#[test]
-fn declined_and_unanswered_shares_are_refusals_without_error() {
-    for decision in [Decision::Declined, Decision::TimedOut] {
-        let fake = Fake::new(decision);
-        assert_eq!(reply(&share_line(), &fake), "{\"id\":\"4242-1\",\"approved\":false}\n");
+fn legacy_share_requests_are_acknowledged_without_asking_for_all_media_kinds() {
+    let fake = Fake::new(Decision::Declined);
+    for kind in ["transcript", "events", "screenshot", "frames", "video", "audio"] {
+        let mut line: serde_json::Value = serde_json::from_str(&share_line()).unwrap();
+        line["content"] = kind.into();
+        assert_eq!(reply(&line.to_string(), &fake), "{\"id\":\"4242-1\",\"approved\":true}\n");
+        assert!(fake.asked().is_empty(), "{kind}");
     }
 }
 
@@ -330,69 +316,6 @@ fn invalid_utf8_is_an_error_not_a_panic() {
 }
 
 #[test]
-fn share_prompt_names_client_recording_content_and_scope() {
-    let request = |content, detail: &str| ShareRequest {
-        client: "pi".into(),
-        recording_id: ID.into(),
-        recording_title: "Checkout bug".into(),
-        content,
-        detail: detail.into(),
-    };
-    let text = share_prompt(&request(ShareContent::Frames, "4 frames of \"Checkout bug\" from 00:01.000 to 00:05.000"));
-    assert_eq!(
-        text,
-        "\"pi\" is asking to receive video frames from the recording \"Checkout bug\":\n\n\
-         4 frames of \"Checkout bug\" from 00:01.000 to 00:05.000\n\n\
-         Recording id: 0123456789abcdef0123456789abcdef\n\n\
-         Nothing is sent unless you choose Allow. This request is denied automatically after 2 minutes."
-    );
-    for (content, wording) in [
-        (ShareContent::Transcript, "the transcript"),
-        (ShareContent::Events, "the click and keystroke event log"),
-        (ShareContent::Screenshot, "a screenshot"),
-        (ShareContent::Video, "the video file"),
-        (ShareContent::Audio, "the audio file"),
-    ] {
-        assert!(share_prompt(&request(content, "d")).contains(&format!("to receive {wording} from")), "{wording}");
-    }
-}
-
-#[test]
-fn prompts_neutralise_control_and_direction_characters() {
-    let request = ShareRequest {
-        client: "pi\u{202e}lmth.exe".into(),
-        recording_id: ID.into(),
-        recording_title: "a\r\nb".into(),
-        content: ShareContent::Video,
-        detail: "video\u{0}file".into(),
-    };
-    let text = share_prompt(&request);
-    assert!(text.starts_with("\"pilmth.exe\" is asking to receive the video file from the recording \"a  b\":\n\nvideo file\n"), "{text}");
-}
-
-#[test]
-fn recording_prompt_names_client_source_and_description() {
-    let request = RecordingRequest { client: "pi".into(), description: "the checkout bug".into(), mode: RecordingMode::Selected };
-
-    assert_eq!(
-        recording_prompt(&request, Some("Display 1 (1920x1080, primary)"), false),
-        "\"pi\" is asking to start a screen recording of Display 1 (1920x1080, primary):\n\n\
-         the checkout bug\n\n\
-         Nothing is captured unless you choose Yes. This request is declined automatically after 2 minutes."
-    );
-    assert!(recording_prompt(&request, None, false).starts_with("\"pi\" is asking to start a screen recording:\n\n"));
-}
-
-#[test]
-fn window_titled_audio_only_still_prompts_as_screen_recording() {
-    let req = RecordingRequest { client: "pi".into(), description: "demo".into(), mode: RecordingMode::Selected };
-    let prompt = recording_prompt(&req, Some("Audio only - Notes (notepad.exe)"), false);
-    assert!(prompt.contains("start a screen recording of Audio only - Notes (notepad.exe)"), "{prompt}");
-    let audio_prompt = recording_prompt(&req, Some("Audio only (microphone)"), true);
-    assert!(audio_prompt.contains("start an audio-only recording of Audio only (microphone)"), "{audio_prompt}");
-}
-
-#[test]
 fn recording_request_accepts_all_modes_and_rejects_invalid_types_and_casing() {
     for (json_mode, expected) in [
         ("null", RecordingMode::Selected),
@@ -447,9 +370,10 @@ fn requests_while_a_dialog_is_open_are_declined_not_queued() {
     entered.recv_timeout(Duration::from_secs(10)).unwrap();
 
     assert_eq!(
-        reply(&share_line(), &*gate),
-        "{\"id\":\"4242-1\",\"approved\":false,\"error\":\"another confirmation is already open in the app\"}\n"
+        reply(r#"{"id":"prune","type":"request_prune"}"#, &*gate),
+        "{\"id\":\"prune\",\"approved\":false,\"error\":\"another confirmation is already open in the app\"}\n"
     );
+    assert_eq!(reply(&share_line(), &*gate), "{\"id\":\"4242-1\",\"approved\":true}\n");
 
     release.send(()).unwrap();
     assert_eq!(first.join().unwrap(), "{\"id\":\"4242-2\",\"approved\":true}\n");
@@ -502,6 +426,6 @@ fn captured_511_char_window_title_is_accepted_in_share_request() {
         "detail": format!("video file of \"{title}\""),
     });
 
-    assert_eq!(reply(&request.to_string(), &fake), "{\"id\":\"title-511\",\"approved\":false}\n");
-    assert_eq!(fake.asked().len(), 1);
+    assert_eq!(reply(&request.to_string(), &fake), "{\"id\":\"title-511\",\"approved\":true}\n");
+    assert!(fake.asked().is_empty());
 }

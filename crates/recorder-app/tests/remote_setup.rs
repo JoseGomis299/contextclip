@@ -287,7 +287,7 @@ fn start_plan_passes_save_transcript_once_and_plain_confirmation_keeps_saving() 
     assert_eq!(*r.transcriber.final_started.lock().unwrap(), 0);
 
     // A plain confirmation (no capture setup) keeps saving transcripts.
-    let plain = ConfirmedStart::from_confirmation(None);
+    let plain = ConfirmedStart::without_setup(None);
     assert!(plain.save_transcript && plain.setup.is_none());
     assert_eq!(
         r.session.start_remote(plain.into_start_plan(), &mut |w| warnings.push(w)),

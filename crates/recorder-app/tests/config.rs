@@ -51,17 +51,22 @@ fn config_overrides_some_shortcuts_and_keeps_other_defaults() {
 }
 
 #[test]
-fn unattended_annotated_capture_is_an_explicit_local_switch() {
-    assert_ne!(Config::parse("[mcp]\nunattended_annotated_capture = true\n").unwrap(), Config::default());
-    assert_eq!(Config::parse("[mcp]\nunattended_annotated_capture = false\n").unwrap(), Config::default());
-    assert_eq!(
-        Config::parse("[mcp]\nunattended_annotated_capture = 1\n").unwrap_err().to_string(),
-        "config line 2: unattended_annotated_capture expects true or false"
-    );
-    assert_eq!(
-        Config::parse("[mcp]\nunattended_annotated_capture = false\nunattended_annotated_capture = true\n").unwrap_err().to_string(),
-        "config line 3: unattended_annotated_capture is set twice"
-    );
+fn legacy_unattended_setting_is_ignored_without_losing_other_preferences() {
+    let preferences = "[audio]\nmicrophone = false\n[video]\nmax_width = 1280\n[library]\nretention_days = 7\n";
+    let expected = Config::parse(preferences).unwrap();
+    assert!(!expected.audio().microphone);
+    assert_eq!(expected.video().max_width, Some(1280));
+    assert_eq!(expected.retention_days().unwrap().get(), 7);
+
+    for legacy in [
+        "unattended_annotated_capture = false\n",
+        "unattended_annotated_capture = true\n",
+        "unattended_annotated_capture = 1\n",
+        "unattended_annotated_capture = true\nunattended_annotated_capture = false\n",
+    ] {
+        let config = format!("[mcp]\n{legacy}{preferences}");
+        assert_eq!(Config::parse(&config).unwrap(), expected, "legacy entry: {legacy}");
+    }
 }
 
 #[test]

@@ -4,8 +4,8 @@
 //! One newline-terminated JSON request per connection, one reply line back:
 //! `{"id", "approved", "error"?, "prune"?}`. Prune results carry counts only;
 //! recording content never travels over it. This module is platform-free:
-//! a [`Decider`] (local dialogs in `win::control`, a fake in tests) answers
-//! each validated [`Question`].
+//! a [`Decider`] (the app dispatcher in `win::control`, a fake in tests)
+//! handles validated app requests.
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::sync::Mutex;
@@ -26,40 +26,16 @@ const MAX_TITLE_CHARS: usize = 512;
 const MAX_TEXT_CHARS: usize = 1_000;
 const BUSY: &str = "another confirmation is already open in the app";
 
-/// What an `authorize_share` request would disclose.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+/// Recognized content kinds on legacy `authorize_share` requests.
+#[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum ShareContent {
+enum ShareContent {
     Transcript,
     Events,
     Screenshot,
     Frames,
     Video,
     Audio,
-}
-
-impl ShareContent {
-    fn wording(self) -> &'static str {
-        match self {
-            Self::Transcript => "the transcript",
-            Self::Events => "the click and keystroke event log",
-            Self::Screenshot => "a screenshot",
-            Self::Frames => "video frames",
-            Self::Video => "the video file",
-            Self::Audio => "the audio file",
-        }
-    }
-}
-
-/// May `client` receive `content` of a recording? `detail` is the exact
-/// scope (range, screenshot number, frame count) chosen by the MCP server.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ShareRequest {
-    pub client: String,
-    pub recording_id: String,
-    pub recording_title: String,
-    pub content: ShareContent,
-    pub detail: String,
 }
 
 /// Optional recording mode requested over the control pipe.
@@ -76,7 +52,7 @@ pub enum RecordingMode {
     AudioSystem,
 }
 
-/// May `client` start a recording? Nothing is captured unless the user accepts.
+/// A request to start a recording or open manual capture setup.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecordingRequest {
     pub client: String,
@@ -84,7 +60,7 @@ pub struct RecordingRequest {
     pub mode: RecordingMode,
 }
 
-/// Only Start requests permission. Add and Finish need the session capability.
+/// Start creates an annotated capture session. Add and Finish need its session capability.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(tag = "type", deny_unknown_fields)]
 pub enum CaptureCommand {
@@ -123,10 +99,9 @@ pub enum CaptureResult {
     },
 }
 
-/// A validated request, to be put to the person at the desk.
+/// A validated request for the app to handle.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Question {
-    Share(ShareRequest),
     Recording(RecordingRequest),
     Capture(CaptureCommand),
     Prune,
@@ -144,7 +119,7 @@ pub struct PruneResult {
 /// How a question ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Decision {
-    /// The user accepted (and, for a recording, capture started).
+    /// The request succeeded (for a recording, capture started).
     Approved,
     Pruned(PruneResult),
     Capture(CaptureResult),
@@ -155,8 +130,8 @@ pub enum Decision {
     Failed(String),
 }
 
-/// Asks the user. Implementations block until the user answers or the
-/// question times out, and may be called from several connection threads.
+/// Handles validated app requests. Calls may block on manual setup or prune
+/// confirmation and may arrive on several connection threads.
 pub trait Decider: Send + Sync {
     fn decide(&self, question: &Question) -> Decision;
 }
@@ -167,9 +142,8 @@ impl<D: Decider + ?Sized> Decider for std::sync::Arc<D> {
     }
 }
 
-/// Shows at most one question at a time: a request arriving while another
-/// is open is declined with an error instead of queued, so no dialog piles
-/// up behind another and every client gets a prompt answer.
+/// Allows at most one app request at a time. While one is in progress,
+/// another app request is declined instead of queued behind it.
 pub struct OneAtATime<D> {
     inner: D,
     open: Mutex<()>,
@@ -233,7 +207,7 @@ impl Reply {
     }
 }
 
-/// Validates one request line and asks `decider` only when it is valid.
+/// Validates a request line before dispatching it or acknowledging a legacy share.
 pub fn handle_line(line: &[u8], decider: &dyn Decider) -> Reply {
     let Ok(Value::Object(request)) = serde_json::from_slice::<Value>(line) else {
         return Reply::error(Value::Null, "malformed request: not a JSON object");
@@ -280,7 +254,10 @@ pub fn handle_line(line: &[u8], decider: &dyn Decider) -> Reply {
         };
     }
     match parse(&request) {
-        Ok(question) => Reply::decided(id, decider.decide(&question)),
+        Ok(ParsedRequest::Recording(request)) => Reply::decided(id, decider.decide(&Question::Recording(request))),
+        // Older MCP servers still send this request. Acknowledge it without dispatching
+        // a dialog or reading any media on the control channel.
+        Ok(ParsedRequest::LegacyShare) => Reply::decided(id, Decision::Approved),
         Err(problem) => Reply::error(id, format!("malformed request: {problem}")),
     }
 }
@@ -308,7 +285,12 @@ pub fn serve(reader: impl Read, mut writer: impl Write, decider: &dyn Decider) -
     writer.flush()
 }
 
-fn parse(request: &Map<String, Value>) -> Result<Question, String> {
+enum ParsedRequest {
+    Recording(RecordingRequest),
+    LegacyShare,
+}
+
+fn parse(request: &Map<String, Value>) -> Result<ParsedRequest, String> {
     let text = |field: &str, max: usize| -> Result<String, String> {
         let value = request.get(field).and_then(Value::as_str).ok_or(format!("`{field}` is required"))?;
         if value.chars().count() > max {
@@ -331,68 +313,32 @@ fn parse(request: &Map<String, Value>) -> Result<Question, String> {
             Some(value) => RecordingMode::deserialize(value)
                 .map_err(|_| "`mode` must be selected, setup, audio_mic, audio_mic_and_system or audio_system".to_owned())?,
         };
-        return Ok(Question::Recording(RecordingRequest {
+        return Ok(ParsedRequest::Recording(RecordingRequest {
             client,
             description: required("description", MAX_TEXT_CHARS)?,
             mode,
         }));
     }
-    let recording_id = text("recording_id", 32)
+    text("recording_id", 32)
         .ok()
         .filter(|id| id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
         .ok_or("`recording_id` must be 32 lowercase hexadecimal characters")?;
-    let recording_title = text("recording_title", MAX_TITLE_CHARS)?;
-    let content = request
+    text("recording_title", MAX_TITLE_CHARS)?;
+    request
         .get("content")
         .and_then(|content| ShareContent::deserialize(content).ok())
         .ok_or("`content` must be transcript, events, screenshot, frames, video or audio")?;
-    let detail = required("detail", MAX_TEXT_CHARS)?;
-    Ok(Question::Share(ShareRequest { client, recording_id, recording_title, content, detail }))
+    required("detail", MAX_TEXT_CHARS)?;
+    Ok(ParsedRequest::LegacyShare)
 }
 
 /// Shown text: control characters become spaces (newlines too unless
 /// `multiline`) and bidirectional overrides are dropped, so a requester
 /// cannot disguise what is being asked.
+#[cfg(windows)]
 pub(crate) fn shown(text: &str, multiline: bool) -> String {
     text.chars()
         .filter(|c| !matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
         .map(|c| if c.is_control() && !(multiline && c == '\n') { ' ' } else { c })
         .collect()
-}
-
-fn minutes(timeout: Duration) -> String {
-    match timeout.as_secs() {
-        60 => "1 minute".into(),
-        seconds if seconds % 60 == 0 => format!("{} minutes", seconds / 60),
-        seconds => format!("{seconds} seconds"),
-    }
-}
-
-/// The confirmation text for a share request; Allow / Deny, Deny by default.
-pub fn share_prompt(request: &ShareRequest) -> String {
-    format!(
-        "\"{}\" is asking to receive {} from the recording \"{}\":\n\n{}\n\nRecording id: {}\n\n\
-         Nothing is sent unless you choose Allow. This request is denied automatically after {}.",
-        shown(&request.client, false),
-        request.content.wording(),
-        shown(&request.recording_title, false),
-        shown(&request.detail, true),
-        request.recording_id,
-        minutes(ANSWER_TIMEOUT),
-    )
-}
-
-/// The confirmation text for a remote recording request; `source` is what
-/// would be captured and `audio_only` comes from the actual typed `Source`,
-/// never from untrusted window-title prefixes.
-pub fn recording_prompt(request: &RecordingRequest, source: Option<&str>, audio_only: bool) -> String {
-    let kind = if audio_only { "an audio-only recording" } else { "a screen recording" };
-    let target = source.map(|source| format!(" of {}", shown(source, false))).unwrap_or_default();
-    format!(
-        "\"{}\" is asking to start {kind}{target}:\n\n{}\n\n\
-         Nothing is captured unless you choose Yes. This request is declined automatically after {}.",
-        shown(&request.client, false),
-        shown(&request.description, true),
-        minutes(ANSWER_TIMEOUT),
-    )
 }

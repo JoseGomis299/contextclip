@@ -250,8 +250,8 @@ pub struct ConfirmedStart {
 }
 
 impl ConfirmedStart {
-    /// A start accepted in the plain confirmation dialog (no capture setup).
-    pub fn from_confirmation(source: Option<Source>) -> Self {
+    /// A start using the app's defaults instead of the capture setup picker.
+    pub fn without_setup(source: Option<Source>) -> Self {
         Self { source, setup: None, save_transcript: true }
     }
 

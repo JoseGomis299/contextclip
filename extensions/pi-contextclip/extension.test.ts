@@ -1230,6 +1230,7 @@ test("cancel detaches an in-flight request without letting its late approval res
 
 	const pending = rec.run("video");
 	assert.equal(requests, 1);
+	assert.equal(rec.status(), "⏳ Starting recording in ContextClip…");
 	await rec.run("system");
 	await rec.run("cancel");
 	await rec.run("audio");

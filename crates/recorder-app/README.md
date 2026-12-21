@@ -118,11 +118,12 @@ decider); the pipe and dialogs in `src/win/control.rs`.
 - **Requests.** One JSON line per connection, at most 64 KiB; the app answers
   one line `{"id", "approved", "error"?}` and disconnects. A malformed, invalid
   or oversized request gets `approved: false` with an `error` and never shows a
-  dialog. Only yes/no answers cross the pipe, never recording content.
-- **`authorize_share`** shows a topmost Allow / Deny box (Deny is the default)
-  naming the client, the content kind (transcript, a screenshot, video frames,
-  the video file), the recording title and id, and the exact scope from the
-  request's `detail` (time range, screenshot number, frame count).
+  dialog. The pipe carries decisions and control results, never recording content.
+- **Media access.** Any connected local MCP client can read saved recordings
+  without confirmation. Only connect clients you trust with your recordings and
+  capture sources. The app still validates and acknowledges the old
+  `authorize_share` request for compatibility, but does not open a dialog or
+  return media; current clients do not need to send that request.
 - **`request_recording` with `"mode": "setup"`** opens the hardware-accelerated
   Discord-style Capture setup picker directly, with no separate permission
   dialog. Three top tabs (**Screens**, **Applications**, **Audio**) switch the
@@ -149,23 +150,23 @@ decider); the pipe and dialogs in `src/win/control.rs`.
   `transcript.json` is written, and processing reports `transcript_off`.
   If the MP4 encoder drops audio, the Stop notice reports the missing duration;
   the separate WAV files keep that audio.
-- **`request_recording` with `"mode": "selected"` (also the default)** shows
-  the start-recording confirmation with the client, the currently selected
-  source and the client's description. On
-  Yes the app starts recording that source; the reply is `approved: true`
-  only if recording actually started. With no source selected, or while
-  already recording, the reply is a refusal with an `error` (the tray asks
-  you to pick a source). The modes `audio_mic`, `audio_mic_and_system`, and
-  `audio_system` keep their separate audio-only confirmations.
-- **Timeout.** A dialog left unanswered for 120 s closes itself and the
-  reply is `approved: false`.
-- **One dialog at a time.** A request arriving while another confirmation is
-  open is **declined, not queued**: `approved: false`, `error: "another
-  confirmation is already open in the app"`.
-- Control characters and bidirectional overrides in client-supplied text are
-  neutralised before display. Text longer than the limits (client 200,
-  title 512, description/detail 1000 characters) is refused, not truncated,
-  so the dialog always shows the whole request.
+- **`request_recording` with `"mode": "selected"` (also the default)** starts
+  recording the selected source without confirmation. The modes `audio_mic`,
+  `audio_mic_and_system`, and `audio_system` start the corresponding audio-only
+  capture without a picker. The reply is `approved: true` only if capture
+  actually starts. No selected source in selected mode, or an active recording,
+  still causes a refusal with an `error`. Recording indicators and local stop
+  controls stay available.
+- **Annotated capture.** `request_annotated_capture` starts a screenshot or a
+  silent video on the selected display or window without confirmation. Drawing
+  and finishing still require the session ID returned by the start request.
+- **Timeout.** Manual capture setup and prune confirmation still time out.
+- **One app request at a time.** While an app request is in progress, another
+  capture or prune request is **declined, not queued**: `approved: false`,
+  `error: "another confirmation is already open in the app"`. The legacy
+  share acknowledgement does not need the app dispatcher.
+- Request text length limits remain in force; invalid arguments are refused,
+  not truncated.
 
 Known limits: a client that connects and never sends a newline keeps one
 idle connection thread; named pipes are machine-global, so if another
@@ -187,19 +188,8 @@ A window target never records the system mix instead of its application
 audio: if process loopback is unsupported (Windows build < 20348) the
 recording continues without it and the tray says so.
 
-### Unattended annotated capture
-
-To let connected MCP agents start annotated captures without a dialog, add this
-to the Windows app's `config.toml` and restart the app:
-
-```toml
-[mcp]
-unattended_annotated_capture = true
-```
-
-This applies only to `start_annotated_capture`, uses the selected display or
-window, and gives no permission to read saved media. Omit the setting or set it
-to `false` and restart to require the dialog again. See the [MCP example](../recorder-mcp/README.md#unattended-annotated-capture).
+The old `[mcp]` key `unattended_annotated_capture` is ignored, including
+when set to `false`. Other preferences in `config.toml` still apply.
 
 ### Retention
 
