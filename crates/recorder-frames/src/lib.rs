@@ -1,11 +1,14 @@
 //! Frames of a recording's `video.mp4`, shared by the desktop app (key frames
 //! and overview grids at processing time) and the MCP server (`get_frames`).
 //!
-//! Decoding and encoding use Media Foundation and WIC (Windows only); image
-//! scaling, near-duplicate comparison and grid composition are platform-free.
+//! Decoding and encoding use Media Foundation and WIC on Windows and `ffmpeg`
+//! subprocesses elsewhere; image scaling, near-duplicate comparison and grid
+//! composition are platform-free.
 
 #[cfg(windows)]
 mod decode;
+#[cfg(any(not(windows), test))]
+mod ffmpeg;
 pub mod grid;
 mod image;
 pub mod similarity;
@@ -56,14 +59,16 @@ pub fn extract_frames_with_format(
     }
     #[cfg(not(windows))]
     {
-        let _ = (video, times_ms, format);
-        Err("frame extraction needs Windows Media Foundation".into())
+        if times_ms.is_empty() {
+            return Ok(Vec::new());
+        }
+        ffmpeg::extract(video, times_ms, format).map_err(|e| format!("frame extraction failed: {e}"))
     }
 }
 
 /// `map` of each frame on screen at the requested media times, decoded at
-/// full resolution, in request order. `map` runs on worker threads, so
-/// callers keep only what they need (a scaled copy, a fingerprint).
+/// full resolution, in request order. `map` may run on worker threads; use
+/// it to keep only what you need (a scaled copy, a fingerprint).
 pub fn decode_frames<T: Clone + Send>(
     video: &Path,
     times_ms: &[u64],
@@ -78,8 +83,10 @@ pub fn decode_frames<T: Clone + Send>(
     }
     #[cfg(not(windows))]
     {
-        let _ = (video, times_ms, map);
-        Err("frame extraction needs Windows Media Foundation".into())
+        if times_ms.is_empty() {
+            return Ok(Vec::new());
+        }
+        ffmpeg::decode(video, times_ms, map).map_err(|e| format!("frame extraction failed: {e}"))
     }
 }
 
@@ -91,7 +98,6 @@ pub fn encode_jpeg(image: &Image, quality: f32) -> Result<Vec<u8>, String> {
     }
     #[cfg(not(windows))]
     {
-        let _ = (image, quality);
-        Err("JPEG encoding needs Windows Imaging Component".into())
+        ffmpeg::encode_jpeg(image, quality).map_err(|e| format!("JPEG encoding failed: {e}"))
     }
 }
