@@ -47,7 +47,7 @@ fi
 target_dir="${CARGO_TARGET_DIR:-$repo/target}"
 [[ "$target_dir" = /* ]] || target_dir="$repo/$target_dir"
 release="$target_dir/release"
-version="$(sed -n 's/^version = "\([^"]*\)"$/\1/p' "$repo/crates/recorder-app/Cargo.toml" | head -n1)"
+version="$(tr -d '\r' < "$repo/crates/recorder-app/Cargo.toml" | sed -n 's/^version = "\([^"]*\)"$/\1/p' | head -n1)"
 version="${version:-0.0.0}"
 [[ "$version" =~ ^[0-9A-Za-z.+-]+$ ]] || { echo "Invalid package version: $version" >&2; exit 1; }
 
