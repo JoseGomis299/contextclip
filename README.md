@@ -2,7 +2,7 @@
 
 ContextClip is a screen recorder and local MCP server that turns screen activity into reviewable context for AI assistants: annotated captures, clips, frames, transcripts and screenshots.
 
-Record with the tray app, annotate while paused or frozen, and stop when the moment is over. Recordings are stored locally. Any connected MCP client can read recordings or start a capture without a confirmation prompt. Connect only clients you trust.
+Record with the tray app, annotate while paused or frozen, and stop when the moment is over. Recordings are stored locally. Connect only clients you trust.
 
 ## Quick start
 
