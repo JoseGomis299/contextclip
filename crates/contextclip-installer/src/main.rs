@@ -1,5 +1,5 @@
 use std::{env, fs, io::{self, IsTerminal}, path::{Path, PathBuf}, process::ExitCode};
-use contextclip_installer::{Plan, archive, clients, command, hardware, payload, ui, whisper};
+use contextclip_installer::{MCP_ACCESS_NOTICE, Plan, archive, clients, command, hardware, payload, ui, whisper};
 
 const HELP: &str = "ContextClip | Windows setup
 
@@ -14,7 +14,6 @@ Run without arguments for the interactive wizard. For automation choose one acti
   --dry-run               Show plan without changes
   --force                 Download and reapply the package even when already current
 
-Unattended capture consent can only be changed in the interactive wizard.
 The install and update actions expose `contextclip` on your user PATH for opening this wizard.
 Restart clients after installation. Close the recorder before updating.";
 const ASSET: &str = "contextclip-windows-x64.zip";
@@ -83,10 +82,13 @@ fn version(root: &Path) -> Result<String,String> {
 fn execute(plan: Plan, offline: Option<&Path>, dry: bool, force: bool) -> Result<(),String> {
     let root = &plan.root;
     payload::validate_destination(root)?;
+    let setup = matches!(plan.action.as_str(), "install" | "update");
     if dry {
-        println!("{}: {}\nMCP: {}\nPlugins: {}\nWhisper: {} ({})\nUnattended capture: unchanged", plan.action, root.display(), plan.clients.join(","), plan.plugins.join(","), plan.model.as_deref().unwrap_or("skip"), plan.backend);
+        println!("{}: {}\nMCP: {}\nPlugins: {}\nWhisper: {} ({})", plan.action, root.display(), plan.clients.join(","), plan.plugins.join(","), plan.model.as_deref().unwrap_or("skip"), plan.backend);
+        if setup { println!("{MCP_ACCESS_NOTICE}"); }
         return Ok(());
     }
+    if setup { println!("{MCP_ACCESS_NOTICE}"); }
     let remove = plan.action == "uninstall";
     if !remove {
         let plugin = !plan.plugins.is_empty();
@@ -113,11 +115,11 @@ fn execute(plan: Plan, offline: Option<&Path>, dry: bool, force: bool) -> Result
             payload::install(&package, root, plugin)?;
         }
     }
-    for line in clients::apply(root, &plan.clients, &plan.plugins, plan.capture, remove)? { println!("{line}"); }
+    for line in clients::apply(root, &plan.clients, &plan.plugins, remove)? { println!("{line}"); }
     if remove {
         payload::uninstall(root)?;
     } else {
-        if matches!(plan.action.as_str(), "install" | "update") {
+        if setup {
             let executable = std::env::current_exe().map_err(|error| error.to_string())?;
             for line in command::activate(root, &executable)? { println!("{line}"); }
         }
@@ -143,7 +145,7 @@ fn execute(plan: Plan, offline: Option<&Path>, dry: bool, force: bool) -> Result
 fn run() -> Result<(),String> {
     let mut args = env::args().skip(1);
     let action = args.next();
-    if matches!(action.as_deref(), Some("--help" | "-h")) { println!("{HELP}"); return Ok(()); }
+    if matches!(action.as_deref(), Some("--help" | "-h")) { println!("{HELP}\n\n{MCP_ACCESS_NOTICE}"); return Ok(()); }
     let mut plan = Plan {
         root: PathBuf::from(env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA missing")?).join("contextclip"),
         backend: "auto".into(), action: "install".into(), ..Plan::default()
@@ -159,7 +161,7 @@ fn run() -> Result<(),String> {
             let available = latest_version().ok()?;
             is_newer(&available, &installed).then_some(ui::UpdateOffer { installed, available })
         });
-        let choice = ui::wizard(plan, clients::CLIENTS, &plugins, clients::preference()?, &hardware, update.as_ref())?;
+        let choice = ui::wizard(plan, clients::CLIENTS, &plugins, &hardware, update.as_ref())?;
         return match choice { Some(plan) => execute(plan, None, false, false), None => Ok(()) };
     };
     if !matches!(action.as_str(), "--install"|"--update"|"--check"|"--uninstall") { return Err("Choose an action. See --help.".into()); }

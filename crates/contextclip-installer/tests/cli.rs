@@ -60,6 +60,40 @@ fn preview_does_not_modify_profiles() {
     let result = installer(home.path()).args(["--install", "--clients", "codex", "--plugins", "pi", "--model", "turbo", "--dry-run"]).output().unwrap();
     assert_eq!(result.status.code(), Some(0));
     assert!(result.stderr.is_empty());
-    assert_eq!(String::from_utf8(result.stdout).unwrap(), format!("install: {}\nMCP: codex\nPlugins: pi\nWhisper: turbo (auto)\nUnattended capture: unchanged\n",home.path().join("contextclip").display()));
+    assert_eq!(String::from_utf8(result.stdout).unwrap(), format!("install: {}\nMCP: codex\nPlugins: pi\nWhisper: turbo (auto)\nConnected local MCP clients can take screenshots, record the screen or microphone, and read any recording without confirmation.\n", home.path().join("contextclip").display()));
+    assert_eq!(fs::read_dir(home.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn update_preview_leaves_old_permission_and_other_preferences_untouched() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().join("contextclip");
+    fs::create_dir(&root).unwrap();
+    let config = root.join("config.toml");
+    let result_file_count = || fs::read_dir(&root).unwrap().count();
+    for original in [
+        "# User preferences\r\n[library]\r\nretention_days = 7\r\n[mcp]\r\nunattended_annotated_capture = false\r\n",
+        "[mcp]\nunattended_annotated_capture = 'invalid'\n",
+    ] {
+        fs::write(&config, original).unwrap();
+        let result = installer(home.path()).args(["--update", "--clients", "none", "--dry-run"]).output().unwrap();
+        assert_eq!(result.status.code(), Some(0));
+        assert!(result.stderr.is_empty());
+        assert_eq!(String::from_utf8(result.stdout).unwrap(), format!("update: {}\nMCP: \nPlugins: \nWhisper: skip (auto)\nConnected local MCP clients can take screenshots, record the screen or microphone, and read any recording without confirmation.\n", root.display()));
+        assert_eq!(fs::read(&config).unwrap(), original.as_bytes());
+        assert_eq!(result_file_count(), 1);
+        assert_eq!(fs::read_dir(home.path()).unwrap().count(), 1);
+    }
+}
+
+#[test]
+fn help_describes_mcp_access_without_a_permission_setting() {
+    let home = tempfile::tempdir().unwrap();
+    let result = installer(home.path()).arg("--help").output().unwrap();
+    assert_eq!(result.status.code(), Some(0));
+    assert!(result.stderr.is_empty());
+    let help = String::from_utf8(result.stdout).unwrap();
+    assert!(help.lines().any(|line| line == "Connected local MCP clients can take screenshots, record the screen or microphone, and read any recording without confirmation."), "{help}");
+    assert!(!help.contains("Unattended capture consent"), "{help}");
     assert_eq!(fs::read_dir(home.path()).unwrap().count(), 0);
 }

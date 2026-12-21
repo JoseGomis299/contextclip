@@ -2,7 +2,7 @@ use std::io::{self, IsTerminal};
 
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 
-use crate::{Plan, hardware::Hardware};
+use crate::{MCP_ACCESS_NOTICE, Plan, hardware::Hardware};
 
 mod terminal;
 
@@ -47,7 +47,6 @@ enum Step {
     Action,
     Clients,
     Plugins,
-    Capture,
     Model,
     Backend,
     Review,
@@ -59,7 +58,6 @@ impl Step {
             Self::Action => "Choose an action",
             Self::Clients => "AI client connections (MCP)",
             Self::Plugins => "Client plugins",
-            Self::Capture => "Unattended capture",
             Self::Model => "Whisper transcription",
             Self::Backend => "Whisper processor",
             Self::Review => "Review and confirm",
@@ -89,8 +87,7 @@ struct Session<'a> {
     clients: Vec<Item<'a>>,
     plugins: Vec<Item<'a>>,
     step: Step,
-    cursors: [usize; 7],
-    current_capture: bool,
+    cursors: [usize; 6],
     hardware_summary: String,
     cuda_note: &'static str,
     update: Option<UpdateOffer>,
@@ -101,7 +98,6 @@ impl<'a> Session<'a> {
         plan: Plan,
         available: &'a [&str],
         supported_plugins: &'a [String],
-        current_capture: bool,
         hardware: &Hardware,
         update: Option<UpdateOffer>,
     ) -> Self {
@@ -110,7 +106,7 @@ impl<'a> Session<'a> {
         };
         let mut plan = plan;
         if update.is_some() && plan.action == "install" { plan.action = "update".into(); }
-        let mut cursors = [0; 7];
+        let mut cursors = [0; 6];
         cursors[Step::Action as usize] = choice(&ACTIONS, plan.action.as_str());
         cursors[Step::Model as usize] = choice(&MODELS, plan.model.as_deref().unwrap_or("turbo"));
         cursors[Step::Backend as usize] = choice(&BACKENDS, plan.backend.as_str());
@@ -132,7 +128,6 @@ impl<'a> Session<'a> {
             plan,
             step: Step::Action,
             cursors,
-            current_capture,
             hardware_summary,
             cuda_note: if hardware.cuda() {
                 "An NVIDIA CUDA device was detected. Detection does not guarantee backend availability."
@@ -149,8 +144,8 @@ impl<'a> Session<'a> {
         match self.plan.action.as_str() {
             "check" => vec![Step::Action, Step::Review],
             "uninstall" => vec![Step::Action, Step::Clients, Step::Plugins, Step::Review],
-            _ if self.plan.model.is_none() => vec![Step::Action, Step::Clients, Step::Plugins, Step::Capture, Step::Model, Step::Review],
-            _ => vec![Step::Action, Step::Clients, Step::Plugins, Step::Capture, Step::Model, Step::Backend, Step::Review],
+            _ if self.plan.model.is_none() => vec![Step::Action, Step::Clients, Step::Plugins, Step::Model, Step::Review],
+            _ => vec![Step::Action, Step::Clients, Step::Plugins, Step::Model, Step::Backend, Step::Review],
         }
     }
 
@@ -178,7 +173,6 @@ impl<'a> Session<'a> {
             Step::Action => ACTIONS.len() - 1,
             Step::Clients => self.clients.len().saturating_sub(1),
             Step::Plugins => self.plugins.len().saturating_sub(1),
-            Step::Capture => 2,
             Step::Model => MODELS.len() - 1,
             Step::Backend => BACKENDS.len() - 1,
             Step::Review => review_limit,
@@ -208,7 +202,6 @@ impl<'a> Session<'a> {
         let index = self.cursor();
         match self.step {
             Step::Action => self.plan.action = ACTIONS[index].0.into(),
-            Step::Capture => self.plan.capture = [None, Some(true), Some(false)][index],
             Step::Model => self.plan.model = (!MODELS[index].0.is_empty()).then(|| MODELS[index].0.into()),
             Step::Backend => self.plan.backend = BACKENDS[index].0.into(),
             Step::Clients | Step::Plugins => {}
@@ -221,7 +214,6 @@ impl<'a> Session<'a> {
         self.plan.clients = Item::selected(&self.clients).map(str::to_owned).collect();
         self.plan.plugins = Item::selected(&self.plugins).map(str::to_owned).collect();
         if !self.setup() {
-            self.plan.capture = None;
             self.plan.model = None;
         }
         self.plan
@@ -233,10 +225,9 @@ impl<'a> Session<'a> {
         match self.step {
             Step::Action => vec![(Normal, "Record your screen, annotate it and share evidence with AI assistants."), (Normal, ACTIONS[index].2)],
             Step::Clients if self.plan.action == "uninstall" => vec![(Normal, "Choose which MCP registrations to remove.")],
-            Step::Clients => vec![(Normal, "Space toggles a connection. Discovered clients start selected.")],
+            Step::Clients => vec![(Normal, "Space toggles a connection. Discovered clients start selected."), (Warning, MCP_ACCESS_NOTICE)],
             Step::Plugins if self.plan.action == "uninstall" => vec![(Normal, "Remove plugins separately from MCP registrations.")],
             Step::Plugins => vec![(Normal, "Plugins are optional and independent of MCP registrations.")],
-            Step::Capture => vec![(Normal, "Approval is required by default when a client requests media."), (Warning, "Allowing this lets connected clients request a screenshot or recording without someone at the PC.")],
             Step::Model => vec![(Normal, &self.hardware_summary), (Normal, MODELS[index].2)],
             Step::Backend => vec![(Normal, BACKENDS[index].2), (Normal, self.cuda_note)],
             Step::Review => Vec::new(),
@@ -259,10 +250,8 @@ impl<'a> Session<'a> {
             Step::Clients => list(&self.clients, "No clients available."),
             Step::Plugins => list(&self.plugins, "No plugins available."),
             _ => {
-                let keep = if self.current_capture { "Keep current setting (enabled)" } else { "Keep current setting (disabled)" };
                 let labels: &[&str] = match self.step {
                     Step::Action => &ACTIONS.map(|(_, name, _)| name),
-                    Step::Capture => &[keep, "Enable unattended capture", "Disable unattended capture"],
                     Step::Model => &MODELS.map(|(_, name, _)| name),
                     Step::Backend => &BACKENDS.map(|(_, name, _)| name),
                     _ => &[],
@@ -290,24 +279,13 @@ impl<'a> Session<'a> {
             row("Plugins", &selected(&self.plugins), Tone::Normal);
         }
         if self.setup() {
-            let capture = match (self.plan.capture, self.current_capture) {
-                (None, false) => "Keep disabled (no change)",
-                (None, true) => "Keep enabled (no change)",
-                (Some(true), false) => "Enable (currently disabled)",
-                (Some(true), true) => "Enable (currently enabled)",
-                (Some(false), false) => "Disable (currently disabled)",
-                (Some(false), true) => "Disable (currently enabled)",
-            };
-            row("Capture", capture, Tone::Normal);
+            row("MCP access", MCP_ACCESS_NOTICE, Tone::Warning);
             match self.plan.model.as_deref() {
                 None => row("Whisper", "Do not install", Tone::Normal),
                 Some(model) => {
                     row("Whisper", model, Tone::Normal);
                     row("Processor", BACKENDS[self.cursors[Step::Backend as usize]].1, Tone::Normal);
                 }
-            }
-            if self.plan.capture == Some(true) {
-                row("Warning", "Connected clients can request unattended screenshots or recordings.", Tone::Warning);
             }
         }
         lines
@@ -483,7 +461,6 @@ pub fn wizard(
     plan: Plan,
     available: &[&str],
     supported_plugins: &[String],
-    current_capture: bool,
     hardware: &Hardware,
     update: Option<&UpdateOffer>,
 ) -> Result<Option<Plan>, String> {
@@ -493,7 +470,7 @@ pub fn wizard(
     }
     let mut terminal = terminal::Terminal::enter(stderr.lock())
         .map_err(|error| format!("Could not open the setup wizard: {error}"))?;
-    let session = Session::new(plan, available, supported_plugins, current_capture, hardware, update.cloned());
+    let session = Session::new(plan, available, supported_plugins, hardware, update.cloned());
     let result = run(session, event::read, |session| terminal.draw(session));
     let restore = terminal.restore();
     match (result, restore) {

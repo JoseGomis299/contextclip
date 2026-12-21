@@ -1,4 +1,4 @@
-//! Client selection, scoped registrations, and explicit capture consent.
+//! Client selection and scoped registrations.
 use std::{
     collections::HashSet,
     ffi::OsString,
@@ -6,7 +6,7 @@ use std::{
 };
 
 use serde_json::{Map, Value, json};
-use toml_edit::{DocumentMut, ImDocument, Item, Table, Value as TomlValue, value};
+use toml_edit::{DocumentMut, Item, Table, value};
 
 mod files;
 use files::{Config, Skill, checked};
@@ -17,7 +17,6 @@ mod tests;
 const SERVER: &str = "contextclip";
 const SKILL: &str = "interpret-recordings";
 const EXTENSION: &str = "pi-contextclip";
-const CONSENT: &str = "unattended_annotated_capture";
 
 /// Supported MCP client IDs, in display order.
 pub const CLIENTS: &[&str] = &["pi", "opencode", "codex", "antigravity", "claude"];
@@ -35,11 +34,6 @@ fn home() -> Result<PathBuf, String> {
     env("USERPROFILE").or_else(|| env("HOME")).map(PathBuf::from)
         .filter(|path| path.is_absolute())
         .ok_or_else(|| "No absolute user profile path (USERPROFILE or HOME)".into())
-}
-
-fn app_config() -> Result<PathBuf, String> {
-    env("APPDATA").map(|path| PathBuf::from(path).join(SERVER).join("config.toml"))
-        .ok_or_else(|| "APPDATA is not set".into())
 }
 
 fn same_path(left: &str, right: &str) -> bool {
@@ -124,75 +118,6 @@ pub fn plugins() -> Vec<String> {
 fn parse_toml(config: &Config) -> Result<DocumentMut, String> {
     config.old.as_deref().unwrap_or_default().parse()
         .map_err(|_| format!("Invalid TOML at {}", config.path.display()))
-}
-
-fn capture_doc(config: &Config) -> Result<ImDocument<&str>, String> {
-    ImDocument::parse(config.old.as_deref().unwrap_or_default())
-        .map_err(|_| format!("Invalid TOML at {}", config.path.display()))
-}
-
-fn capture_value(doc: &Table, path: &Path) -> Result<Option<bool>, String> {
-    let Some(item) = doc.get("mcp") else { return Ok(None) };
-    let invalid = || format!("Expected an [mcp] table at {}", path.display());
-    let setting = if let Some(table) = item.as_table().filter(|table| !table.is_dotted()) {
-        table.get(CONSENT).map(|setting| setting.as_bool())
-    } else if let Some(table) = item.as_value().and_then(TomlValue::as_inline_table) {
-        table.get(CONSENT).map(|setting| setting.as_bool())
-    } else {
-        return Err(invalid());
-    };
-    match setting {
-        None => Ok(None),
-        Some(Some(value)) => Ok(Some(value)),
-        Some(None) => Err(format!("Invalid capture preference at {}: expected a boolean", path.display())),
-    }
-}
-
-/// Current app-local capture consent; absence defaults to false. Malformed files are refused.
-pub fn preference() -> Result<bool, String> {
-    let config = Config::read(app_config()?)?;
-    let doc = capture_doc(&config)?;
-    Ok(capture_value(doc.as_table(), &config.path)?.unwrap_or(false))
-}
-
-fn preserve_newlines(old_text: &str, new: String) -> String {
-    if old_text.contains("\r\n") && old_text.matches('\n').count() == old_text.matches("\r\n").count() {
-        new.replace("\r\n", "\n").replace('\n', "\r\n")
-    } else {
-        new
-    }
-}
-
-fn plan_capture(choice: bool, plan: &mut Changes) -> Result<(), String> {
-    let config = Config::read(app_config()?)?;
-    let doc = capture_doc(&config)?;
-    let old_text = config.old.as_deref().unwrap_or_default();
-    if capture_value(doc.as_table(), &config.path)? == Some(choice) {
-        return Ok(());
-    }
-    // Existing boolean literals are replaced in place, preserving comments,
-    // whitespace, CRLF and whether the file uses a table or an inline table.
-    let literal_span = match doc.as_table().get("mcp") {
-        Some(Item::Table(table)) if !table.is_dotted() => table.get(CONSENT).and_then(Item::span),
-        Some(Item::Value(TomlValue::InlineTable(table))) => table.get(CONSENT).and_then(TomlValue::span),
-        None => None,
-        Some(_) => return Err(format!("Expected an [mcp] table at {}", config.path.display())),
-    };
-    let new = if let Some(span) = literal_span {
-        let mut new = old_text.to_owned();
-        new.replace_range(span, if choice { "true" } else { "false" });
-        new
-    } else {
-        let mut doc = doc.into_mut();
-        if let Some(Item::Value(TomlValue::InlineTable(table))) = doc.as_table_mut().get_mut("mcp") {
-            table.insert(CONSENT, TomlValue::from(choice));
-        } else {
-            doc["mcp"][CONSENT] = value(choice);
-        }
-        preserve_newlines(old_text, doc.to_string())
-    };
-    plan.operations.push(Operation::Write(config, new));
-    Ok(())
 }
 
 fn json_object(config: &Config) -> Result<Map<String, Value>, String> {
@@ -420,23 +345,16 @@ impl Changes {
     }
 }
 
-/// Apply selected MCP and plugin registrations independently. A `None` capture selection
-/// leaves the existing consent untouched; uninstall never changes consent.
-pub fn apply(root: &Path, clients: &[String], plugins: &[String], capture: Option<bool>, uninstall: bool) -> Result<Vec<String>, String> {
+/// Apply selected MCP and plugin registrations independently.
+pub fn apply(root: &Path, clients: &[String], plugins: &[String], uninstall: bool) -> Result<Vec<String>, String> {
     for id in clients {
         if !CLIENTS.contains(&id.as_str()) { return Err(format!("Unknown client: {id}")) }
     }
     for id in plugins {
         if !PLUGINS.contains(&id.as_str()) { return Err(format!("Unsupported plugin client: {id}")) }
     }
+    if clients.is_empty() && plugins.is_empty() { return Ok(Vec::new()); }
     let mut plan = Changes { uninstall, operations: Vec::new(), results: Vec::new() };
-    let capture = capture.filter(|_| !uninstall);
-    if clients.is_empty() && plugins.is_empty() {
-        if let Some(choice) = capture {
-            plan_capture(choice, &mut plan)?;
-        }
-        return plan.apply(Path::new(""), "");
-    }
     let home = home()?;
     checked(&home)?;
     let command = root.join("bin").join("contextclip-mcp.exe");
@@ -484,9 +402,6 @@ pub fn apply(root: &Path, clients: &[String], plugins: &[String], capture: Optio
         if selected && let Some(skill) = Skill::plan(&source, home.join(dir).join("skills").join(SKILL), backups.join(dir.trim_start_matches('.')), uninstall)? {
             plan.operations.push(Operation::Skill(skill));
         }
-    }
-    if let Some(choice) = capture {
-        plan_capture(choice, &mut plan)?;
     }
     plan.apply(&home, command)
 }

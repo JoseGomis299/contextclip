@@ -1,14 +1,15 @@
 # Installing ContextClip
 
+**Local MCP access:** Connected local MCP clients can take screenshots, record the screen or microphone, and read any recording without confirmation. Neither installer has a permission selector or reads or writes the recorder's `config.toml` for MCP permissions. ContextClip ignores the old `mcp.unattended_annotated_capture` setting and preserves other preferences.
+
 ## Native Windows installer
 
 Run `contextclip-installer.exe` from Windows Terminal. Use a release that includes the executable and its `.sha256` sidecar, or build it with `cargo build --locked --release -p contextclip-installer` and run `target\release\contextclip-installer.exe`. The Rust installer does not run the PowerShell installer. It downloads the latest Windows ZIP and checks its SHA-256 before extraction. A checksum detects corruption, not a compromised publisher.
 
 1. On entry the wizard checks the latest release. When an older version is installed it shows `Update available: installed -> available` and preselects Update. Choose Install, Update, Check, or Uninstall. Check compares versions without downloading the package or installing anything. Close the recording app before updating.
-2. Select MCP clients. Detected clients start selected. Plugins are separate: only Pi / Gentle Shell currently has one. Skipping a component does not remove a previous installation.
-3. Keep the current unattended capture setting, explicitly enable it, or disable it. New installations require approval by default. Enabling this permits connected clients to start annotated screenshots and video without a local prompt. Reading media still requires separate approval. Restart the recorder for a changed setting to take effect.
-4. Choose Turbo (~574 MB, first and recommended), Small (~190 MB), Tiny (~32 MB), or Do not install Whisper, plus CPU, CUDA, or Auto. Sizes exclude the runtime. The wizard reports lighter options when the PC has less RAM, CPU threads or CUDA VRAM, but Turbo is preselected for accuracy. Auto reuses an existing verified Whisper backend, then chooses CUDA when detected or CPU otherwise. Existing verified Whisper models, runtime and VAD are reused without downloading again.
-5. Review the plan. Press **Y** to apply or **Esc** to cancel. Restart affected clients. Uninstall removes the selected integrations and managed application files, not recordings or Whisper models.
+2. Select the MCP clients you want to connect. Detected clients start selected. Plugins are separate: only Pi / Gentle Shell currently has one. Skipping a component does not remove a previous installation.
+3. Choose Turbo (~574 MB, first and recommended), Small (~190 MB), Tiny (~32 MB), or Do not install Whisper, plus CPU, CUDA, or Auto. Sizes exclude the runtime. The wizard reports lighter options when the PC has less RAM, CPU threads or CUDA VRAM, but Turbo is preselected for accuracy. Auto reuses an existing verified Whisper backend, then chooses CUDA when detected or CPU otherwise. Existing verified Whisper models, runtime and VAD are reused without downloading again.
+4. Review the plan. Press **Y** to apply or **Esc** to cancel. Restart affected clients. Uninstall removes the selected integrations and managed application files, not recordings or Whisper models.
 
 For automation, run `contextclip-installer.exe --help`. Examples:
 
@@ -19,7 +20,7 @@ For automation, run `contextclip-installer.exe --help`. Examples:
 .\contextclip-installer.exe --uninstall --clients pi,codex --plugins pi
 ```
 
-`--release-dir` expects `contextclip-windows-x64.zip` and its `.sha256` alongside it. Whisper downloads are separate. No capture permission changes are made by these commands. Automation defaults to detected clients, no plugin and no Whisper download.
+`--release-dir` expects `contextclip-windows-x64.zip` and its `.sha256` alongside it. Whisper downloads are separate. Automation defaults to detected clients, no plugin and no Whisper download.
 
 With `--root PATH`, the installer puts Whisper in `PATH\whisper` beside `PATH\bin\contextclip.exe`. The recorder looks there first, then in `%LOCALAPPDATA%\contextclip\whisper` if required files are missing. Nonempty `CONTEXTCLIP_WHISPER_CLI`, `CONTEXTCLIP_WHISPER_MODEL`, and `CONTEXTCLIP_WHISPER_VAD_MODEL` values still override discovery.
 

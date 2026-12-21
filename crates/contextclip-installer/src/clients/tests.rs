@@ -47,9 +47,9 @@ impl Fixture {
         VARS.with_borrow_mut(|vars| vars.as_mut().unwrap().insert(key, path.into()));
     }
 
-    fn apply(&self, clients: &[&str], plugins: &[&str], capture: Option<bool>, remove: bool) -> Result<Vec<String>, String> {
+    fn apply(&self, clients: &[&str], plugins: &[&str], remove: bool) -> Result<Vec<String>, String> {
         let ids = |ids: &[&str]| ids.iter().map(|id| (*id).into()).collect::<Vec<_>>();
-        apply(&self.root, &ids(clients), &ids(plugins), capture, remove)
+        apply(&self.root, &ids(clients), &ids(plugins), remove)
     }
 
     fn command(&self) -> String {
@@ -87,13 +87,13 @@ fn gentle_shell_agent_is_detected_and_plugin_and_mcp_are_independent() {
     put(&settings, r#"{"theme":"dark","extensions":["user.ts"]}"#);
     assert_eq!(detected(), ["pi"]);
     assert_eq!(plugins(), ["pi"]);
-    f.apply(&[], &["pi"], None, false).unwrap();
+    f.apply(&[], &["pi"], false).unwrap();
     assert!(!mcp.exists());
     assert_eq!(json_at(&settings)["extensions"][1], f.root.join("extensions/pi-contextclip/index.ts").to_string_lossy().replace('\\', "/"));
     assert_eq!(json_at(&settings)["theme"], "dark");
-    f.apply(&["pi"], &[], None, false).unwrap();
+    f.apply(&["pi"], &[], false).unwrap();
     assert_eq!(json_at(&mcp)["mcpServers"][SERVER]["command"], f.command());
-    f.apply(&[], &["pi"], None, true).unwrap();
+    f.apply(&[], &["pi"], true).unwrap();
     assert_eq!(json_at(&settings)["extensions"], json!(["user.ts"]));
     assert!(mcp.exists());
     assert!(!f.home.join(".pi/agent").exists());
@@ -106,15 +106,15 @@ fn pi_registers_without_rewriting_on_rerun_and_removes_only_its_entry() {
     let mcp = agent.join("mcp.json");
     let original = r#"{"other":1,"mcpServers":{"mine":{"command":"custom"}}}"#;
     put(&mcp, original);
-    let first = f.apply(&["pi"], &[], None, false).unwrap();
+    let first = f.apply(&["pi"], &[], false).unwrap();
     let backup = first.iter().find_map(|s| s.strip_prefix("backup: ")).unwrap();
     assert_eq!(text(backup), original);
     let content = text(&mcp);
-    assert!(f.apply(&["pi"], &[], None, false).unwrap().is_empty());
+    assert!(f.apply(&["pi"], &[], false).unwrap().is_empty());
     assert_eq!(text(&mcp), content);
-    f.apply(&["pi"], &[], None, true).unwrap();
+    f.apply(&["pi"], &[], true).unwrap();
     assert_eq!(json_at(&mcp), serde_json::from_str::<Value>(original).unwrap());
-    assert!(f.apply(&["pi"], &[], None, true).unwrap().is_empty());
+    assert!(f.apply(&["pi"], &[], true).unwrap().is_empty());
     assert_eq!(fs::read_dir(agent).unwrap().count(), 2);
 }
 
@@ -131,7 +131,7 @@ fn opencode_v1_v2_and_codex_and_antigravity_keep_their_config_shapes() {
     put(&open, r#"{"mcp":{"servers":{"mine":{"type":"remote","url":"example"}}}}"#);
     put(&codex, "# Keep this\nmodel = 'my-model'\n\n[mcp_servers.mine]\ncommand = 'custom'\n");
     put(&agy, "{}");
-    f.apply(&["opencode", "codex", "antigravity"], &[], None, false).unwrap();
+    f.apply(&["opencode", "codex", "antigravity"], &[], false).unwrap();
     assert_eq!(json_at(&open)["mcp"]["servers"][SERVER], json!({"type":"local", "command":[f.command()]}));
     assert_eq!(json_at(&open)["mcp"]["servers"]["mine"]["type"], "remote");
     let doc = text(&codex).parse::<DocumentMut>().unwrap();
@@ -140,82 +140,27 @@ fn opencode_v1_v2_and_codex_and_antigravity_keep_their_config_shapes() {
     assert_eq!(doc["mcp_servers"]["mine"]["command"].as_str(), Some("custom"));
     assert_eq!(json_at(&agy)["mcpServers"][SERVER]["command"], f.command());
     put(&open, r#"{"mcp":{}}"#);
-    f.apply(&["opencode"], &[], None, false).unwrap();
+    f.apply(&["opencode"], &[], false).unwrap();
     assert_eq!(json_at(&open)["mcp"][SERVER], json!({"type":"local", "command":[f.command()], "enabled":true}));
 }
 
 #[test]
-fn capture_defaults_to_false_and_only_explicit_install_changes_it() {
+fn registrations_leave_app_preferences_and_legacy_permission_untouched() {
     let f = Fixture::new();
     let config = f.app.join("contextclip/config.toml");
-    assert!(!preference().unwrap());
-    assert!(f.apply(&[], &[], None, false).unwrap().is_empty());
-    assert!(!config.exists());
-    let original = "# Keep this comment\r\n[library]\r\nretention_days = 7\r\n\r\n[mcp]\r\nunattended_annotated_capture = true # Keep inline comment\r\n";
-    put(&config, original);
-    assert!(preference().unwrap());
-    assert!(f.apply(&[], &[], None, false).unwrap().is_empty());
-    assert!(f.apply(&[], &[], Some(false), true).unwrap().is_empty());
-    assert_eq!(text(&config), original);
-    let first = f.apply(&[], &[], Some(false), false).unwrap();
-    assert_eq!(text(first[0].strip_prefix("backup: ").unwrap()), original);
-    assert_eq!(text(&config), original.replace(" = true", " = false"));
-    assert!(!preference().unwrap());
-    assert!(f.apply(&[], &[], Some(false), false).unwrap().is_empty());
-    f.apply(&[], &[], Some(true), false).unwrap();
-    assert!(preference().unwrap());
-    assert_eq!(text(&config), original);
-}
-
-#[test]
-fn explicit_capture_can_add_a_setting_to_existing_toml() {
-    let f = Fixture::new();
-    let config = f.app.join("contextclip/config.toml");
-    let original = "[library]\r\nretention_days = 7 # keep\r\n\r\n[mcp]\r\n";
-    put(&config, original);
-    assert!(!preference().unwrap());
-    f.apply(&[], &[], Some(true), false).unwrap();
-    assert!(preference().unwrap());
-    assert_eq!(text(&config), format!("{original}{CONSENT} = true\r\n"));
-}
-
-#[test]
-fn inline_mcp_table_updates_consent_without_changing_other_settings() {
-    let f = Fixture::new();
-    let config = f.app.join("contextclip/config.toml");
-    let original = "# generated by the desktop app\r\nmcp = { unattended_annotated_capture = true } # keep\r\n";
-    put(&config, original);
-    assert!(preference().unwrap());
-    f.apply(&[], &[], Some(false), false).unwrap();
-    assert_eq!(text(&config), original.replace("= true", "= false"));
-    assert!(!preference().unwrap());
-    f.apply(&[], &[], Some(true), false).unwrap();
-    assert!(preference().unwrap());
-    assert_eq!(text(&config), original);
-}
-
-#[test]
-fn inline_table_gains_consent_without_losing_existing_keys() {
-    let f = Fixture::new();
-    let config = f.app.join("contextclip/config.toml");
-    put(&config, "library = 'recordings'\r\nmcp = { other = 7 }\r\n");
-    f.apply(&[], &[], Some(true), false).unwrap();
-    assert!(preference().unwrap());
-    let updated = text(&config);
-    assert!(updated.contains("mcp = {") && updated.contains("other = 7") && updated.contains("unattended_annotated_capture = true"), "{updated}");
-    assert!(updated.contains("\r\n"));
-}
-
-#[test]
-fn malformed_consent_is_reported_without_panic_or_changes() {
-    let f = Fixture::new();
-    let config = f.app.join("contextclip/config.toml");
-    for original in ["[broken", "mcp = 7", "[mcp]\nunattended_annotated_capture = 'true'"] {
+    let agent = f.home.join(".pi/agent");
+    let mcp = agent.join("mcp.json");
+    for original in [
+        "# Keep this comment\r\n[library]\r\nretention_days = 7\r\n\r\n[mcp]\r\nunattended_annotated_capture = false\r\n",
+        "[mcp]\nunattended_annotated_capture = 'invalid'\n",
+    ] {
         put(&config, original);
-        assert!(preference().is_err(), "{original}");
-        assert!(f.apply(&[], &[], Some(false), false).is_err());
-        assert_eq!(text(&config), original);
-        assert_eq!(fs::read_dir(config.parent().unwrap()).unwrap().count(), 1);
+        for remove in [false, true] {
+            f.apply(&["pi"], &[], remove).unwrap();
+            assert_eq!(json_at(&mcp)["mcpServers"][SERVER].is_object(), !remove);
+            assert_eq!(fs::read(&config).unwrap(), original.as_bytes());
+            assert_eq!(fs::read_dir(config.parent().unwrap()).unwrap().count(), 1);
+        }
     }
 }
 
@@ -228,7 +173,7 @@ fn malformed_client_shapes_fail_and_preflight_does_not_change_other_clients() {
     for original in ["", "{", "[]", r#"{"mcpServers":false}"#] {
         put(&agy, original);
         for remove in [false, true] {
-            assert!(f.apply(&["pi", "antigravity"], &[], None, remove).is_err(), "{original:?}");
+            assert!(f.apply(&["pi", "antigravity"], &[], remove).is_err(), "{original:?}");
             assert_eq!(text(&pi), "{}");
             assert_eq!(text(&agy), original);
             assert_eq!(fs::read_dir(agy.parent().unwrap()).unwrap().count(), 1);
@@ -245,7 +190,7 @@ fn foreign_mcp_entry_is_unchanged_and_reported_as_manual() {
     let original = r#"{"mcpServers":{"contextclip":{"command":"elsewhere.exe"}}}"#;
     put(&mcp, original);
     for remove in [false, true] {
-        let result = f.apply(&["pi"], &[], None, remove).unwrap();
+        let result = f.apply(&["pi"], &[], remove).unwrap();
         assert!(result.iter().any(|entry| entry.starts_with("manual: ")));
         assert_eq!(text(&mcp), original);
         assert_eq!(fs::read_dir(mcp.parent().unwrap()).unwrap().count(), 1);
@@ -258,15 +203,15 @@ fn shared_skill_is_fully_copied_backed_up_and_only_removed_if_unchanged() {
     let target = f.home.join(".agents/skills/interpret-recordings");
     put(target.join("SKILL.md"), "original");
     put(target.join("private.md"), "personal");
-    let result = f.apply(&["pi"], &[], None, false).unwrap();
+    let result = f.apply(&["pi"], &[], false).unwrap();
     let backup = result.iter().find_map(|s| s.strip_prefix("backup: ")).unwrap();
     assert_eq!(text(Path::new(backup).join("private.md")), "personal");
     assert_eq!(text(target.join("references/format.md")), "reference");
     put(target.join("references/format.md"), "edited");
-    f.apply(&["pi"], &[], None, true).unwrap();
+    f.apply(&["pi"], &[], true).unwrap();
     assert_eq!(text(target.join("references/format.md")), "edited");
     put(target.join("references/format.md"), "reference");
-    f.apply(&["pi"], &[], None, true).unwrap();
+    f.apply(&["pi"], &[], true).unwrap();
     assert!(!target.exists());
     assert!(target.parent().unwrap().is_dir());
 }
@@ -274,7 +219,7 @@ fn shared_skill_is_fully_copied_backed_up_and_only_removed_if_unchanged() {
 #[test]
 fn claude_without_cli_gives_user_scope_instructions_and_installs_only_its_skill() {
     let f = Fixture::new();
-    let result = f.apply(&["claude"], &[], None, false).unwrap();
+    let result = f.apply(&["claude"], &[], false).unwrap();
     assert_eq!(result[0], format!("manual: Claude Code CLI unavailable; run: claude mcp add --scope user {SERVER} -- \"{}\"", f.command()));
     assert_eq!(text(f.home.join(".claude/skills/interpret-recordings/SKILL.md")), "skill");
     assert!(!f.home.join(".agents").exists());
@@ -292,7 +237,7 @@ fn native_clis_are_used_only_for_needed_scoped_operations() {
     }
     let claude = f.home.join(".claude.json");
     put(&claude, r#"{"projects":{},"mcpServers":{}}"#);
-    let result = f.apply(&["claude", "codex", "antigravity"], &[], None, false).unwrap();
+    let result = f.apply(&["claude", "codex", "antigravity"], &[], false).unwrap();
     let cmd = f.command();
     let expected = [
         ("claude", vec!["mcp", "add", "--scope", "user", SERVER, "--", &cmd]),
@@ -303,9 +248,9 @@ fn native_clis_are_used_only_for_needed_scoped_operations() {
     let backup = result.iter().find_map(|s| s.strip_prefix("backup: ")).unwrap();
     assert_eq!(text(backup), text(&claude));
     put(&claude, &json!({"mcpServers": {SERVER: {"command": cmd}}}).to_string());
-    f.apply(&["claude"], &[], None, false).unwrap();
+    f.apply(&["claude"], &[], false).unwrap();
     assert!(CLI_CALLS.take().is_empty());
-    f.apply(&["claude"], &[], None, true).unwrap();
+    f.apply(&["claude"], &[], true).unwrap();
     assert_eq!(CLI_CALLS.take(), [(executable("claude"), ["mcp", "remove", SERVER, "--scope", "user"].map(str::to_owned).to_vec())]);
 }
 
@@ -333,7 +278,7 @@ fn linked_skill_folder_is_refused_before_any_client_config_is_created() {
     put(external.join("unchanged.md"), "not part of the skill");
     let link = source.join("linked-folder");
     link_dir(&link, &external);
-    let error = f.apply(&["pi"], &[], None, false).unwrap_err();
+    let error = f.apply(&["pi"], &[], false).unwrap_err();
     assert_eq!(error, format!("Refusing link at {}", link.display()));
     assert!(!f.home.join(".pi").exists());
     assert_eq!(text(external.join("unchanged.md")), "not part of the skill");
@@ -348,7 +293,7 @@ fn linked_client_config_parent_is_refused_for_install_and_uninstall() {
     fs::create_dir_all(link.parent().unwrap()).unwrap();
     link_dir(&link, &external);
     for remove in [false, true] {
-        let error = f.apply(&["pi"], &[], None, remove).unwrap_err();
+        let error = f.apply(&["pi"], &[], remove).unwrap_err();
         assert_eq!(error, format!("Refusing link at {}", link.display()));
         assert_eq!(text(external.join("mcp.json")), "{}");
         assert_eq!(fs::read_dir(&external).unwrap().count(), 1);
