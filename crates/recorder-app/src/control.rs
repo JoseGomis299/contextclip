@@ -8,6 +8,14 @@
 //! handles validated app requests.
 
 use std::io::{self, BufRead, BufReader, Read, Write};
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+#[cfg(unix)]
+use std::os::unix::net::{UnixListener, UnixStream};
+#[cfg(unix)]
+use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -16,6 +24,134 @@ use serde_json::{Map, Value};
 
 /// The pipe the MCP server opens (`recorder_mcp::control::PIPE_NAME`).
 pub const PIPE_NAME: &str = r"\\.\pipe\contextclip-control";
+
+#[cfg(unix)]
+#[path = "unix_endpoint.rs"]
+mod unix_endpoint;
+
+#[cfg(unix)]
+const SOCKET_IO_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The Unix control socket selected from this process's environment.
+#[cfg(unix)]
+pub fn control_socket_from_env() -> io::Result<PathBuf> {
+    unix_endpoint::resolve(
+        std::env::var_os("CONTEXTCLIP_CONTROL_SOCKET"),
+        std::env::var_os("XDG_RUNTIME_DIR"),
+    )
+}
+
+/// Why the Unix control socket could not be bound.
+#[cfg(unix)]
+#[derive(Debug)]
+pub enum ControlSocketBindError {
+    Occupied,
+    Os(io::Error),
+}
+
+#[cfg(unix)]
+impl std::fmt::Display for ControlSocketBindError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Occupied => f.write_str("the control socket path is already occupied"),
+            Self::Os(error) => write!(f, "cannot create the control socket: {error}"),
+        }
+    }
+}
+
+#[cfg(unix)]
+impl std::error::Error for ControlSocketBindError {}
+
+/// App-side Unix domain socket transport; protocol decisions stay in this module.
+#[cfg(unix)]
+pub struct ControlSocket {
+    listener: UnixListener,
+    path: PathBuf,
+    identity: (u64, u64),
+}
+
+#[cfg(unix)]
+impl ControlSocket {
+    /// Claims a private path exclusively. Never unlinks a preexisting entry.
+    pub fn bind(path: impl AsRef<Path>) -> Result<Self, ControlSocketBindError> {
+        use ControlSocketBindError::{Occupied, Os};
+        let path = path.as_ref();
+        unix_endpoint::check_parent(path).map_err(Os)?;
+        let listener = UnixListener::bind(path).map_err(|error| {
+            if error.kind() == io::ErrorKind::AddrInUse { Occupied } else { Os(error) }
+        })?;
+        let meta = unix_endpoint::socket_metadata(path, false).map_err(Os)?;
+        let socket = Self {
+            listener,
+            path: path.to_owned(),
+            identity: (meta.dev(), meta.ino()),
+        };
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(Os)?;
+        Ok(socket)
+    }
+
+    /// Accepts and answers one connection, for deterministic hosts and tests.
+    pub fn serve_next(&self, decider: &dyn Decider) -> io::Result<()> {
+        let (stream, _) = self.listener.accept()?;
+        serve_unix(&stream, decider)
+    }
+
+    /// Serves until accept fails; at most 16 client workers can be active.
+    pub fn run(&self, decider: impl Decider + 'static) -> io::Result<()> {
+        const MAX_CLIENTS: usize = 16;
+        use std::sync::Arc;
+        let decider = Arc::new(decider);
+        let active = Arc::new(AtomicUsize::new(0));
+        for incoming in self.listener.incoming() {
+            let stream = match incoming {
+                Ok(stream) => stream,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            };
+            if active.load(Ordering::Relaxed) >= MAX_CLIENTS {
+                continue;
+            }
+            active.fetch_add(1, Ordering::Relaxed);
+            let slot = ClientSlot(Arc::clone(&active));
+            let decider = Arc::clone(&decider);
+            std::thread::Builder::new().name("control-client".into()).spawn(move || {
+                let _slot = slot;
+                if let Err(error) = serve_unix(&stream, &*decider) {
+                    eprintln!("control socket: {error}");
+                }
+            })?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+struct ClientSlot(std::sync::Arc<AtomicUsize>);
+
+#[cfg(unix)]
+impl Drop for ClientSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+#[cfg(unix)]
+fn serve_unix(stream: &UnixStream, decider: &dyn Decider) -> io::Result<()> {
+    let io = || unix_endpoint::DeadlineIo::new(stream, SOCKET_IO_TIMEOUT, SOCKET_IO_TIMEOUT);
+    serve(io(), io(), decider)
+}
+
+#[cfg(unix)]
+impl Drop for ControlSocket {
+    fn drop(&mut self) {
+        if unix_endpoint::socket_metadata(&self.path, false)
+            .is_ok_and(|meta| (meta.dev(), meta.ino()) == self.identity)
+        {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
 /// Longest request line accepted, excluding the newline.
 pub const MAX_REQUEST_BYTES: usize = 64 * 1024;
 /// A question left unanswered this long is declined.
@@ -341,4 +477,25 @@ pub(crate) fn shown(text: &str, multiline: bool) -> String {
         .filter(|c| !matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
         .map(|c| if c.is_control() && !(multiline && c == '\n') { ' ' } else { c })
         .collect()
+}
+
+#[cfg(all(unix, test))]
+mod portability_tests {
+    use super::*;
+    use std::ffi::OsString;
+
+    #[test]
+    fn unix_control_endpoint_uses_override_then_runtime_dir_or_fails_closed() {
+        let resolve = unix_endpoint::resolve;
+        assert_eq!(
+            resolve(Some(OsString::from("/run/contextclip.sock")), Some(OsString::from("/ignored"))).unwrap(),
+            PathBuf::from("/run/contextclip.sock")
+        );
+        assert_eq!(
+            resolve(None, Some(OsString::from("/run/user/1000"))).unwrap(),
+            PathBuf::from("/run/user/1000/contextclip-control.sock")
+        );
+        assert!(resolve(None, None).is_err());
+        assert!(resolve(Some(OsString::new()), Some(OsString::new())).is_err());
+    }
 }

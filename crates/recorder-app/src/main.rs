@@ -58,8 +58,36 @@ fn main() {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 fn main() {
-    eprintln!("contextclip runs on Windows only");
+    use recorder_app::control::{ControlSocket, Decider, Decision, Question, control_socket_from_env};
+
+    struct NoDesktopBackend;
+    impl Decider for NoDesktopBackend {
+        fn decide(&self, _: &Question) -> Decision {
+            Decision::Failed("Linux desktop capture is not available yet".into())
+        }
+    }
+
+    if std::env::args_os().nth(1).is_some() {
+        eprintln!("contextclip: the Linux control host takes no arguments; desktop capture and dictation are not available yet");
+        std::process::exit(1);
+    }
+
+    let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+        let path = control_socket_from_env()?;
+        let socket = ControlSocket::bind(path)?;
+        socket.run(NoDesktopBackend)?;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        eprintln!("contextclip: {error}");
+        std::process::exit(1);
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn main() {
+    eprintln!("contextclip supports Windows and Linux only");
     std::process::exit(1);
 }

@@ -102,9 +102,31 @@ phrase; continuous speech is split after at most four seconds of audio. This
 is not a word-boundary guarantee.
 Pause drains frames already accepted from WASAPI, not unread device buffers.
 
+## Linux control host
+
+Run `contextclip` without arguments on Linux to serve the same JSON control
+protocol as Windows. The desktop backend is not available yet: recording,
+annotated capture and retention requests are refused without opening or
+changing the library. Windows capture and `--narrate-stdio` are unchanged.
+
+The socket is `$XDG_RUNTIME_DIR/contextclip-control.sock`, or the absolute
+path in `CONTEXTCLIP_CONTROL_SOCKET`. Its existing parent must be owned by
+the effective user with mode `0700` and must have trusted, non-symlink
+ancestors. The socket itself is mode `0600`. No shared `/tmp` socket is
+used. If no secure directory is available, startup fails. An occupied path
+is never removed at startup. After a crash, verify the old app has stopped
+before manually removing a leftover socket. Each request and reply has a
+five-second I/O deadline separate from the backend's decision.
+
+The Linux library path is `CONTEXTCLIP_LIBRARY` when set, otherwise
+`$XDG_DATA_HOME/contextclip/recordings` (default
+`$HOME/.local/share/contextclip/recordings`). The setup store uses
+`$XDG_CONFIG_HOME/contextclip/setup.json` (default
+`$HOME/.config/contextclip/setup.json`) when used by a desktop backend.
+
 ## AI control channel (MCP)
 
-The app serves `\\.\pipe\contextclip-control` for `contextclip-mcp`
+On Windows, the app serves `\\.\pipe\contextclip-control` for `contextclip-mcp`
 (wire format: `crates/recorder-mcp/README.md`, "App control channel"). The
 protocol lives in `src/control.rs` (platform-free, tested with a fake
 decider); the pipe and dialogs in `src/win/control.rs`.

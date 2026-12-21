@@ -360,6 +360,23 @@ fn setup_store_from_appdata_uses_contextclip_setup_json_and_handles_empty() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn setup_store_uses_absolute_xdg_config_then_home_config() {
+    let home = Some(OsString::from("/home/ana"));
+    for config in [None, Some(OsString::new()), Some(OsString::from("relative"))] {
+        assert_eq!(
+            SetupStore::from_xdg(config, home.clone()).path(),
+            Some(Path::new("/home/ana/.config/contextclip/setup.json")),
+        );
+    }
+    assert_eq!(
+        SetupStore::from_xdg(Some(OsString::from("/custom/config")), home).path(),
+        Some(Path::new("/custom/config/contextclip/setup.json")),
+    );
+    assert_eq!(SetupStore::from_xdg(None, None).path(), None);
+}
+
 #[test]
 fn setup_store_saves_and_reloads_atomically_for_all_target_kinds() {
     let dir = tempfile::tempdir().unwrap();

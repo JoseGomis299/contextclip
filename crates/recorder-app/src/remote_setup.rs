@@ -206,6 +206,15 @@ impl SetupStore {
         Self { path }
     }
 
+    /// `setup.json` under `$XDG_CONFIG_HOME/contextclip`, or `$HOME/.config/contextclip`.
+    #[cfg(unix)]
+    pub fn from_xdg(config_home: Option<OsString>, home: Option<OsString>) -> Self {
+        let root = config_home.filter(|value| Path::new(value).is_absolute())
+            .or_else(|| home.filter(|value| Path::new(value).is_absolute())
+                .map(|value| PathBuf::from(value).join(".config").into_os_string()));
+        Self::from_appdata(root)
+    }
+
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
     }

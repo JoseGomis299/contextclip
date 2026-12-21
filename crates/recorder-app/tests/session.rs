@@ -13,8 +13,10 @@ use recorder_app::config::{Config, VideoSettings};
 use recorder_app::control::{Decision, PruneResult};
 use recorder_app::session::{
     Frame, Media, MediaSession, Outcome, ProcessingStage, RecordingSession, Refusal, Request, SessionError,
-    StartPlan, StartRequest, Started, TranscriptOutcome, Transcriber, TranscriptionStep, library_root,
+    StartPlan, StartRequest, Started, TranscriptOutcome, Transcriber, TranscriptionStep,
 };
+#[cfg(windows)]
+use recorder_app::session::library_root;
 use recorder_app::sources::{AudioSettings, ScreenRect, Source, SourceKind};
 use recorder_app::transcription::WhisperTranscriber;
 use recorder_audio::CaptureSource;
@@ -986,6 +988,7 @@ fn a_failed_stop_is_reported_and_never_finalized() {
     }
 }
 
+#[cfg(windows)]
 #[test]
 fn library_root_is_the_environment_override_else_the_users_videos_folder() {
     use std::ffi::OsString;
@@ -994,6 +997,33 @@ fn library_root_is_the_environment_override_else_the_users_videos_folder() {
     assert_eq!(library_root(Some(OsString::from(r"D:\clips")), home.clone()), PathBuf::from(r"D:\clips"));
     assert_eq!(library_root(None, home.clone()), PathBuf::from(r"C:\Users\ana\Videos\ContextClip"));
     assert_eq!(library_root(Some(OsString::new()), home), PathBuf::from(r"C:\Users\ana\Videos\ContextClip"));
+}
+
+#[cfg(not(windows))]
+#[test]
+fn unix_library_root_prefers_the_override_then_xdg_data_home() {
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+    use recorder_app::session::library_root_with_xdg;
+
+    let home = Some(OsString::from("/home/ana"));
+    let xdg = Some(OsString::from("/run/user/1000/data"));
+    assert_eq!(
+        library_root_with_xdg(Some(OsString::from("/mnt/clips")), home.clone(), xdg.clone()),
+        PathBuf::from("/mnt/clips")
+    );
+    assert_eq!(
+        library_root_with_xdg(None, home.clone(), xdg),
+        PathBuf::from("/run/user/1000/data/contextclip/recordings")
+    );
+    assert_eq!(
+        library_root_with_xdg(None, home.clone(), None),
+        PathBuf::from("/home/ana/.local/share/contextclip/recordings")
+    );
+    assert_eq!(
+        library_root_with_xdg(None, home, Some(OsString::from("relative"))),
+        PathBuf::from("/home/ana/.local/share/contextclip/recordings")
+    );
 }
 
 #[test]

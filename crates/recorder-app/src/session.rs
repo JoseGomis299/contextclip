@@ -158,17 +158,41 @@ impl Default for StartPlan {
 }
 
 /// The library folder: `library` (`CONTEXTCLIP_LIBRARY`) when set, else
-/// `<home>\Videos\ContextClip` (`%USERPROFILE%`), as the MCP server does.
+/// `%USERPROFILE%\Videos\ContextClip` on Windows, or `contextclip/recordings`
+/// under XDG data (`$HOME/.local/share` by default) on Unix.
 pub fn library_root(library: Option<OsString>, home: Option<OsString>) -> PathBuf {
-    match library.filter(|root| !root.is_empty()) {
-        Some(root) => PathBuf::from(root),
-        None => PathBuf::from(home.unwrap_or_default()).join("Videos").join("ContextClip"),
+    library_root_with_xdg(library, home, std::env::var_os("XDG_DATA_HOME"))
+}
+
+/// Deterministic form of [`library_root`] with the XDG value supplied by the caller.
+pub fn library_root_with_xdg(
+    library: Option<OsString>,
+    home: Option<OsString>,
+    xdg_data_home: Option<OsString>,
+) -> PathBuf {
+    if let Some(root) = library.filter(|root| !root.is_empty()) {
+        return PathBuf::from(root);
+    }
+    #[cfg(windows)]
+    {
+        let _ = xdg_data_home;
+        PathBuf::from(home.unwrap_or_default()).join("Videos").join("ContextClip")
+    }
+    #[cfg(not(windows))]
+    {
+        xdg_data_home.map(PathBuf::from).filter(|root| root.is_absolute())
+            .unwrap_or_else(|| PathBuf::from(home.unwrap_or_default()).join(".local/share"))
+            .join("contextclip/recordings")
     }
 }
 
 /// [`library_root`] from this process's environment.
 pub fn library_root_from_env() -> PathBuf {
-    library_root(std::env::var_os("CONTEXTCLIP_LIBRARY"), std::env::var_os("USERPROFILE"))
+    #[cfg(windows)]
+    let home = std::env::var_os("USERPROFILE");
+    #[cfg(not(windows))]
+    let home = std::env::var_os("HOME");
+    library_root(std::env::var_os("CONTEXTCLIP_LIBRARY"), home)
 }
 
 /// What to start recording.
