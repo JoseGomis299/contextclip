@@ -67,10 +67,86 @@ pub fn extract(file:&Path,dest:&Path)->Result<(),String>{
     Ok(())
 }
 
+#[cfg(not(windows))]
+pub fn extract_tar_gz(file: &Path, dest: &Path) -> Result<(), String> {
+    use std::{os::unix::ffi::OsStrExt, process::Command};
+    let tar = ["/usr/bin/tar", "/bin/tar"].into_iter().find(|path| Path::new(path).is_file())
+        .ok_or("Cannot extract the Whisper archive: tar was not found")?;
+    fs::create_dir_all(dest).map_err(error)?;
+    if dest.is_symlink() || fs::read_dir(dest).map_err(error)?.next().is_some() {
+        return Err("Extraction requires an empty directory".into());
+    }
+    let status = Command::new(tar)
+        .args(["--no-same-owner", "--no-same-permissions", "-xzf"])
+        .arg(file).arg("-C").arg(dest).status().map_err(error)?;
+    if !status.success() { return Err(format!("Cannot extract the Whisper archive (tar exit {status})")); }
+    let root = fs::canonicalize(dest).map_err(error)?;
+    let mut pending = vec![dest.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        for entry in fs::read_dir(&directory).map_err(error)? {
+            let entry = entry.map_err(error)?;
+            let path = entry.path();
+            let mut info = fs::symlink_metadata(&path).map_err(error)?;
+            if info.file_type().is_symlink() {
+                let target = fs::canonicalize(&path).map_err(error)?;
+                if !target.starts_with(&root) || !target.is_file() {
+                    return Err(format!("Unsafe Whisper archive link '{}'", path.display()));
+                }
+                let permissions = fs::metadata(&target).map_err(error)?.permissions();
+                let bytes = fs::read(&target).map_err(error)?;
+                fs::remove_file(&path).map_err(error)?;
+                fs::write(&path, bytes).map_err(error)?;
+                fs::set_permissions(&path, permissions).map_err(error)?;
+                info = fs::symlink_metadata(&path).map_err(error)?;
+            }
+            if info.file_type().is_dir() { pending.push(path); continue; }
+            if !info.is_file() || path.components().any(|part| match part {
+                std::path::Component::Normal(name) => name.to_str().is_none_or(unsafe_component),
+                std::path::Component::RootDir | std::path::Component::CurDir => false,
+                _ => true,
+            }) || entry.file_name().as_bytes().contains(&b'\\')
+            {
+                return Err(format!("Unsafe Whisper archive entry '{}'", path.display()));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::{fs, io::Write};
+
+    #[cfg(unix)]
+    #[test]
+    fn tar_gz_materialises_internal_library_links_but_rejects_escaping_links() {
+        use std::{os::unix::fs::PermissionsExt, process::Command};
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("source");
+        fs::create_dir(&source).unwrap();
+        let cli = source.join("whisper-cli");
+        fs::write(&cli, b"cli").unwrap();
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(source.join("libwhisper.so.1"), b"library").unwrap();
+        std::os::unix::fs::symlink("libwhisper.so.1", source.join("libwhisper.so")).unwrap();
+        let archive = tmp.path().join("release.tar.gz");
+        assert!(Command::new("tar").args(["-czf"]).arg(&archive).arg("-C").arg(tmp.path()).arg("source").status().unwrap().success());
+        let out = tmp.path().join("out");
+        extract_tar_gz(&archive, &out).unwrap();
+        let link = out.join("source/libwhisper.so");
+        assert!(fs::symlink_metadata(&link).unwrap().is_file());
+        assert_eq!(fs::read(&link).unwrap(), b"library");
+        assert_eq!(fs::metadata(out.join("source/whisper-cli")).unwrap().permissions().mode() & 0o111, 0o111);
+
+        let outside = tmp.path().join("outside");
+        fs::write(&outside, b"private").unwrap();
+        std::os::unix::fs::symlink(&outside, source.join("libescape.so")).unwrap();
+        let unsafe_archive = tmp.path().join("unsafe.tar.gz");
+        assert!(Command::new("tar").args(["-czf"]).arg(&unsafe_archive).arg("-C").arg(tmp.path()).arg("source").status().unwrap().success());
+        let rejected = tmp.path().join("rejected");
+        assert!(extract_tar_gz(&unsafe_archive, &rejected).unwrap_err().contains("Unsafe Whisper archive link"));
+    }
 
     #[test]
     fn refuse_corrupt_release() {

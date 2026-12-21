@@ -17,7 +17,10 @@ use paths::{
 };
 
 const META: &str = "release.json";
+#[cfg(windows)]
 const BINARIES: [&str; 2] = ["bin/contextclip.exe", "bin/contextclip-mcp.exe"];
+#[cfg(not(windows))]
+const BINARIES: [&str; 2] = ["bin/contextclip", "bin/contextclip-mcp"];
 const SKILL: &str = "skills/interpret-recordings";
 const EXTENSION: &str = "extensions/pi-contextclip";
 const OPENCLAW_EXTENSION: &str = "extensions/openclaw-contextclip";
@@ -235,6 +238,16 @@ fn remove_file(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(not(windows))]
+fn set_executable(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let _guard = pin_directories(parent(path)?)?;
+    at(path, fs::set_permissions(path, fs::Permissions::from_mode(0o755)))
+}
+
+#[cfg(windows)]
+fn set_executable(_: &Path) -> Result<(), String> { Ok(()) }
+
 fn prune(root: &Path, files: &Files) -> Result<(), String> {
     let directories: BTreeSet<_> = files.iter().flat_map(|path| {
         path.ancestors().skip(1).take_while(|ancestor| !ancestor.as_os_str().is_empty())
@@ -290,6 +303,9 @@ pub fn install(source: &Path, root: &Path, plugins: &[String]) -> Result<(), Str
     for file in &desired {
         if file != Path::new(META) {
             copy_file(&source.join(file), &root.join(file))?;
+            if BINARIES.iter().any(|binary| Path::new(binary) == file) {
+                set_executable(&root.join(file))?;
+            }
         }
     }
     for file in &stale {

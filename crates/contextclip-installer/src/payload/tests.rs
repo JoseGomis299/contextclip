@@ -1,8 +1,14 @@
 use super::{install, is_complete, uninstall, validate};
 use std::{fs, path::Path};
 
+#[cfg(windows)]
 const RECORDER: &str = "bin/contextclip.exe";
+#[cfg(windows)]
 const MCP: &str = "bin/contextclip-mcp.exe";
+#[cfg(not(windows))]
+const RECORDER: &str = "bin/contextclip";
+#[cfg(not(windows))]
+const MCP: &str = "bin/contextclip-mcp";
 const EXTENSION: &str = "extensions/pi-contextclip/index.ts";
 const OPENCLAW_EXTENSION: &str = "extensions/openclaw-contextclip/index.ts";
 const SKILL: &str = "skills/interpret-recordings/SKILL.md";
@@ -54,6 +60,13 @@ fn install_updates_only_managed_files_and_uninstall_is_idempotent() {
     install(&source, &root, &["pi".into(), "openclaw".into()]).unwrap();
     for path in [RECORDER, MCP, EXTENSION, OPENCLAW_EXTENSION, SKILL, OLD, META] {
         assert_eq!(fs::read(root.join(path)).unwrap(), fs::read(source.join(path)).unwrap());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for name in [RECORDER, MCP] {
+            assert_eq!(fs::metadata(root.join(name)).unwrap().permissions().mode() & 0o777, 0o755);
+        }
     }
     assert!(!root.join("extensions/pi-contextclip/index.test.ts").exists());
     assert!(!root.join("extensions/openclaw-contextclip/extension.test.ts").exists());

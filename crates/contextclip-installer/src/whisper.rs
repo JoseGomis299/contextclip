@@ -18,7 +18,10 @@ use crate::archive;
 
 mod pins;
 
+#[cfg(windows)]
 const EXES: [&str; 2] = ["whisper-cli.exe", "whisper-server.exe"];
+#[cfg(not(windows))]
+const EXES: [&str; 2] = ["whisper-cli", "whisper-server"];
 const INSTALL_RECORD: &str = ".whisper-install.json";
 const LOCK: &str = ".whisper-install.lock";
 
@@ -43,8 +46,14 @@ struct Selection<'a> {
 /// installation fails. The destination is not changed until validation passes.
 pub fn install(dest: &Path, model: &str, backend: &str) -> Result<(), String> {
     let selection = pins::select(model, backend)?;
-    install_with(dest, &selection, archive::download, smoke_test)
+    install_with(dest, &selection, archive::download, extract_archive, smoke_test)
 }
+
+#[cfg(windows)]
+fn extract_archive(file: &Path, dest: &Path) -> Result<(), String> { archive::extract(file, dest) }
+
+#[cfg(not(windows))]
+fn extract_archive(file: &Path, dest: &Path) -> Result<(), String> { archive::extract_tar_gz(file, dest) }
 
 /// Checks an existing installation without executing it or downloading anything.
 pub fn is_installed(dest: &Path, model: &str, backend: &str) -> bool {
@@ -79,8 +88,8 @@ pub fn is_installed(dest: &Path, model: &str, backend: &str) -> bool {
     let Some(exe_hashes) = record["exeHashes"].as_object() else { return false };
     let Some(dll_hashes) = record["dllHashes"].as_object() else { return false };
     if EXES.iter().any(|exe| !exe_hashes.contains_key(*exe)) || dll_hashes.is_empty() { return false; }
-    exe_hashes.iter().map(|(name, hash)| (name.as_str(), hash, EXES.contains(&name.as_str()) || is_dll_name(name)))
-        .chain(dll_hashes.iter().map(|(name, hash)| (name.as_str(), hash, is_dll_name(name))))
+    exe_hashes.iter().map(|(name, hash)| (name.as_str(), hash, EXES.contains(&name.as_str()) || is_runtime_library(name)))
+        .chain(dll_hashes.iter().map(|(name, hash)| (name.as_str(), hash, is_runtime_library(name))))
         .all(|(name, hash, allowed)| {
             allowed && hash.as_str().is_some_and(|hash| {
                 let path = dest.join(name);
@@ -93,6 +102,7 @@ fn install_with(
     dest: &Path,
     selection: &Selection<'_>,
     mut download: impl FnMut(&str, &Path) -> Result<(), String>,
+    mut extract: impl FnMut(&Path, &Path) -> Result<(), String>,
     mut smoke: impl FnMut(&Path) -> Result<(), String>,
 ) -> Result<(), String> {
     let dest = std::path::absolute(dest).map_err(|error| error.to_string())?;
@@ -113,10 +123,10 @@ fn install_with(
     let binaries = {
         // Always stage from the pinned archive. A local record is not a trust anchor.
         let zip = fetch(&selection.binary, stage.path(), &mut download)?;
-        let extract = stage.path().join("extract");
-        archive::extract(&zip, &extract)
+        let extracted = stage.path().join("extract");
+        extract(&zip, &extracted)
             .map_err(|error| format!("{}: {error}", selection.binary.name))?;
-        let dir = binary_directory(&extract)?;
+        let dir = binary_directory(&extracted)?;
         let files = runtime_files(&dir)?;
         let record = stage.path().join(INSTALL_RECORD);
         write_record(selection, &files, &record)?;
@@ -216,22 +226,60 @@ fn runtime_files(dir: &Path) -> Result<BTreeMap<String, PathBuf>, String> {
     for entry in fs::read_dir(dir).map_err(|error| path_error(dir, error))? {
         let entry = entry.map_err(|error| path_error(dir, error))?;
         let Ok(name) = entry.file_name().into_string() else { continue };
-        if is_dll_name(&name) && regular_file(&entry.path())? {
+        if is_runtime_library(&name) && regular_file(&entry.path())? {
             files.insert(name, entry.path());
         }
     }
     Ok(files)
 }
 
+#[cfg(windows)]
+fn is_runtime_library(name: &str) -> bool { is_dll_name(name) }
+
+#[cfg(not(windows))]
+fn is_runtime_library(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("lib") && lower.contains(".so")
+        && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-_+.".contains(&byte))
+}
+
+#[cfg(windows)]
 fn is_dll_name(name: &str) -> bool {
     name.to_ascii_lowercase().ends_with(".dll")
         && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
         && name.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
 }
 
+#[cfg(windows)]
 fn is_legacy_runtime_dll(lower: &str) -> bool {
     lower.ends_with(".dll") && (matches!(lower, "whisper.dll" | "parakeet.dll" | "sdl2.dll")
         || ["ggml", "cublas", "cudart", "nvblas", "nvrtc"].iter().any(|prefix| lower.starts_with(prefix)))
+}
+
+#[cfg(not(windows))]
+fn is_legacy_runtime_dll(lower: &str) -> bool { is_runtime_library(lower) }
+
+#[cfg(all(test, not(windows)))]
+mod linux_tests {
+    use super::*;
+
+    #[test]
+    fn selects_pinned_linux_cpu_archive_and_rejects_cuda_downloads() {
+        let selection = pins::select("tiny", "cpu").unwrap();
+        assert_eq!(selection.binary.name, "whisper-bin-ubuntu-x64.tar.gz");
+        assert_eq!(selection.binary.sha256, "46811a3ecf584307480a220b9ef5ff81b7b22dc41577cbc274ce3afc61f753b1");
+        assert!(pins::select("tiny", "cuda").err().unwrap().contains("not available on Linux"));
+    }
+
+    #[test]
+    fn runtime_libraries_include_versioned_shared_objects_but_not_other_archives() {
+        for name in ["libwhisper.so", "libggml.so.0.18.1", "libggml-cpu-haswell.so"] {
+            assert!(is_runtime_library(name), "{name}");
+        }
+        for name in ["libwhisper.a", "whisper-cli", "libbad name.so"] {
+            assert!(!is_runtime_library(name), "{name}");
+        }
+    }
 }
 
 fn write_record(
@@ -246,7 +294,7 @@ fn write_record(
         let mut stream = File::open(file).map_err(|error| path_error(file, error))?;
         io::copy(&mut stream, &mut hash).map_err(|error| path_error(file, error))?;
         let digest = format!("{:x}", hash.finalize());
-        if is_dll_name(name) { dll_hashes.insert(name, digest); }
+        if is_runtime_library(name) { dll_hashes.insert(name, digest); }
         else { exe_hashes.insert(name, digest); }
     }
     let record = json!({
@@ -402,5 +450,5 @@ fn path_error(path: &Path, error: io::Error) -> String {
     format!("{}: {error}", path.display())
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests;

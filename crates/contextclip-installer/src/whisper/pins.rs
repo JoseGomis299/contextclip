@@ -3,10 +3,17 @@ use super::{Artifact, Selection};
 // Keep these in sync with Get-DefaultWhisperManifest in scripts/install-whisper.ps1.
 pub(super) const VERSION: &str = "v1.9.2";
 
+#[cfg(windows)]
 const CPU: Artifact<'static> = Artifact {
     name: "whisper-bin-x64.zip",
     url: "https://github.com/ggml-org/whisper.cpp/releases/download/v1.9.2/whisper-bin-x64.zip",
     sha256: "49dcc16de826f20bd53d44f947a1ae49dfa81f86cad67a64d80820cb192d674a",
+};
+#[cfg(not(windows))]
+const CPU: Artifact<'static> = Artifact {
+    name: "whisper-bin-ubuntu-x64.tar.gz",
+    url: "https://github.com/ggml-org/whisper.cpp/releases/download/v1.9.2/whisper-bin-ubuntu-x64.tar.gz",
+    sha256: "46811a3ecf584307480a220b9ef5ff81b7b22dc41577cbc274ce3afc61f753b1",
 };
 const CUDA: Artifact<'static> = Artifact {
     name: "whisper-cublas-12.4.0-bin-x64.zip",
@@ -35,6 +42,10 @@ const VAD: Artifact<'static> = Artifact {
 };
 
 pub(super) fn select(model: &str, backend: &str) -> Result<Selection<'static>, String> {
+    #[cfg(not(windows))]
+    if backend == "cuda" {
+        return Err("CUDA Whisper downloads are not available on Linux; use auto or cpu".into());
+    }
     let (backend, binary) = match backend {
         "cpu" => ("cpu", CPU),
         "cuda" => ("cuda", CUDA),

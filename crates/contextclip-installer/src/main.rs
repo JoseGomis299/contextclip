@@ -1,7 +1,7 @@
 use std::{env, fs, io::{self, IsTerminal}, path::{Path, PathBuf}, process::ExitCode};
 use contextclip_installer::{MCP_ACCESS_NOTICE, Plan, archive, clients, command, hardware, payload, ui, whisper};
 
-const HELP: &str = "ContextClip | Windows setup
+const HELP: &str = "ContextClip | Desktop setup
 
 Run without arguments for the interactive wizard. For automation choose one action:
   --install | --update | --check | --uninstall
@@ -10,14 +10,17 @@ Run without arguments for the interactive wizard. For automation choose one acti
                         Independent of MCP (default: none in automation)
   --model tiny|small|turbo|skip   Skip keeps an existing model
   --backend auto|cpu|cuda
-  --root PATH             Install directory (default: %LOCALAPPDATA%\\contextclip)
+  --root PATH             Install directory (default: %LOCALAPPDATA%\\contextclip on Windows; $XDG_DATA_HOME/contextclip or ~/.local/share/contextclip on Linux)
   --release-dir PATH      Offline release ZIP and .sha256 directory
   --dry-run               Show plan without changes
   --force                 Download and reapply the package even when already current
 
-The install and update actions expose `contextclip` on your user PATH for opening this wizard.
+The install and update actions expose `contextclip` for opening this wizard (user PATH on Windows; ~/.local/bin link on Linux).
 Restart clients after installation. Close the recorder before updating.";
+#[cfg(windows)]
 const ASSET: &str = "contextclip-windows-x64.zip";
+#[cfg(not(windows))]
+const ASSET: &str = "contextclip-linux-x64.zip";
 const BASE: &str = "https://github.com/JoseGomis299/contextclip/releases/latest/download";
 const LATEST_API: &str = "https://api.github.com/repos/JoseGomis299/contextclip/releases/latest";
 
@@ -82,8 +85,12 @@ fn version(root: &Path) -> Result<String,String> {
 
 fn execute(plan: Plan, offline: Option<&Path>, dry: bool, force: bool) -> Result<(),String> {
     let root = &plan.root;
-    payload::validate_destination(root)?;
     let setup = matches!(plan.action.as_str(), "install" | "update");
+    #[cfg(not(windows))]
+    if setup && plan.model.is_some() && plan.backend == "cuda" {
+        return Err("CUDA Whisper downloads are not available on Linux; use auto or cpu".into());
+    }
+    payload::validate_destination(root)?;
     if dry {
         println!("{}: {}\nMCP: {}\nPlugins: {}\nWhisper: {} ({})", plan.action, root.display(), plan.clients.join(","), plan.plugins.join(","), plan.model.as_deref().unwrap_or("skip"), plan.backend);
         if setup { println!("{MCP_ACCESS_NOTICE}"); }
@@ -127,7 +134,7 @@ fn execute(plan: Plan, offline: Option<&Path>, dry: bool, force: bool) -> Result
         let destination = root.join("whisper");
         let installed = ["cuda", "cpu"].into_iter().find(|backend| whisper::is_installed(&destination, &model, backend));
         let backend = match plan.backend.as_str() {
-            "auto" => installed.unwrap_or_else(|| if hardware::detect().cuda() { "cuda" } else { "cpu" }),
+            "auto" => installed.unwrap_or_else(|| if cfg!(windows) && hardware::detect().cuda() { "cuda" } else { "cpu" }),
             value => value,
         };
         if installed == Some(backend) {
@@ -142,12 +149,27 @@ fn execute(plan: Plan, offline: Option<&Path>, dry: bool, force: bool) -> Result
     Ok(())
 }
 
+fn default_root() -> Result<PathBuf, String> {
+    #[cfg(windows)]
+    {
+        return Ok(PathBuf::from(env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA missing")?).join("contextclip"));
+    }
+    #[cfg(not(windows))]
+    {
+        let home = env::var_os("HOME").filter(|value| !value.is_empty())
+            .map(PathBuf::from).filter(|path| path.is_absolute()).ok_or("HOME missing or not absolute")?;
+        let data = env::var_os("XDG_DATA_HOME").map(PathBuf::from)
+            .filter(|path| path.is_absolute()).unwrap_or_else(|| home.join(".local").join("share"));
+        Ok(data.join("contextclip"))
+    }
+}
+
 fn run() -> Result<(),String> {
     let mut args = env::args().skip(1);
     let action = args.next();
     if matches!(action.as_deref(), Some("--help" | "-h")) { println!("{HELP}\n\n{MCP_ACCESS_NOTICE}"); return Ok(()); }
     let mut plan = Plan {
-        root: PathBuf::from(env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA missing")?).join("contextclip"),
+        root: default_root()?,
         backend: "auto".into(), action: "install".into(), ..Plan::default()
     };
     let plugins = clients::plugins();

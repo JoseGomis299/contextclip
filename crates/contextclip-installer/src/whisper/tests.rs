@@ -70,6 +70,7 @@ impl Fixture {
                 let bytes = if url == "zip" { &self.zip } else { url.as_bytes() };
                 download(url, bytes, path)
             },
+            archive::extract,
             smoke,
         )
     }

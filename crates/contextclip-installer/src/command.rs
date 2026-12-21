@@ -2,7 +2,10 @@
 
 use std::{fs, path::{Path, PathBuf}};
 
+#[cfg(windows)]
 pub const EXE: &str = "contextclip.exe";
+#[cfg(not(windows))]
+pub const EXE: &str = "contextclip";
 pub const COMMAND_DIR: &str = "command";
 
 pub trait PathStore {
@@ -10,12 +13,14 @@ pub trait PathStore {
     fn write(&mut self, value: &str) -> Result<(), String>;
 }
 
+#[cfg(windows)]
 fn same_entry(entry: &str, wanted: &str) -> bool {
     let clean = |s: &str| s.trim().trim_matches('"').trim_end_matches(['\\', '/']).replace('/', "\\").to_ascii_lowercase();
     clean(entry) == clean(wanted)
 }
 
 /// Keep every existing PATH entry in order and add the command directory once.
+#[cfg(windows)]
 pub fn append_path(existing: Option<&str>, directory: &str) -> Option<String> {
     let current = existing.unwrap_or_default();
     if current.split(';').any(|entry| same_entry(entry, directory)) { return None; }
@@ -26,6 +31,7 @@ pub fn append_path(existing: Option<&str>, directory: &str) -> Option<String> {
 
 pub fn command_dir(root: &Path) -> PathBuf { root.join(COMMAND_DIR) }
 
+#[cfg(windows)]
 pub fn activate_with(root: &Path, executable: &Path, store: &mut dyn PathStore) -> Result<Vec<String>, String> {
     let dir = command_dir(root);
     fs::create_dir_all(&dir).map_err(|error| format!("{}: {error}", dir.display()))?;
@@ -112,13 +118,50 @@ mod registry {
 pub use registry::Environment;
 
 #[cfg(not(windows))]
-pub struct Environment;
-#[cfg(not(windows))]
-impl PathStore for Environment {
-    fn read(&mut self) -> Result<Option<String>, String> { Err("The Windows command installer is only available on Windows".into()) }
-    fn write(&mut self, _: &str) -> Result<(), String> { Err("The Windows command installer is only available on Windows".into()) }
+fn activate_linux_at(home: &Path, root: &Path, on_path: bool) -> Result<Vec<String>, String> {
+    let directory = home.join(".local").join("bin");
+    let executable = root.join("bin").join(EXE);
+    if !root.is_absolute() || !executable.is_file() {
+        return Err(format!("Installed command is missing: {}", executable.display()));
+    }
+    match fs::symlink_metadata(&directory) {
+        Ok(info) if !info.is_dir() || info.file_type().is_symlink() => {
+            return Err(format!("Refusing unsafe command directory '{}'", directory.display()));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(&directory).map_err(|error| format!("{}: {error}", directory.display()))?;
+        }
+        Err(error) => return Err(format!("{}: {error}", directory.display())),
+    }
+    let target = directory.join(EXE);
+    match fs::symlink_metadata(&target) {
+        Ok(info) if info.file_type().is_symlink() && fs::read_link(&target).ok().as_deref() == Some(executable.as_path()) => {}
+        Ok(_) => return Err(format!("Refusing to overwrite unrelated command '{}'", target.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            std::os::unix::fs::symlink(&executable, &target).map_err(|error| format!("{}: {error}", target.display()))?;
+        }
+        Err(error) => return Err(format!("{}: {error}", target.display())),
+    }
+    let mut messages = vec![format!("command: contextclip ({})", target.display())];
+    if on_path {
+        messages.push("PATH: command directory already available".into());
+    } else {
+        messages.push(format!("PATH: add {} to your PATH (not modified automatically)", directory.display()));
+    }
+    Ok(messages)
 }
 
+#[cfg(not(windows))]
+pub fn activate(root: &Path, _executable: &Path) -> Result<Vec<String>, String> {
+    let home = std::env::var_os("HOME").map(PathBuf::from)
+        .filter(|path| path.is_absolute()).ok_or("HOME missing or not absolute")?;
+    let directory = home.join(".local").join("bin");
+    let on_path = std::env::var_os("PATH").is_some_and(|value| std::env::split_paths(&value).any(|entry| entry == directory));
+    activate_linux_at(&home, root, on_path)
+}
+
+#[cfg(windows)]
 pub fn activate(root: &Path, executable: &Path) -> Result<Vec<String>, String> {
     activate_with(root, executable, &mut Environment)
 }
@@ -127,12 +170,15 @@ pub fn activate(root: &Path, executable: &Path) -> Result<Vec<String>, String> {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
     struct Memory(Option<String>, Option<String>);
+    #[cfg(windows)]
     impl PathStore for Memory {
         fn read(&mut self) -> Result<Option<String>, String> { Ok(self.0.clone()) }
         fn write(&mut self, value: &str) -> Result<(), String> { self.1 = Some(value.to_owned()); self.0 = Some(value.to_owned()); Ok(()) }
     }
 
+    #[cfg(windows)]
     #[test]
     fn path_addition_preserves_existing_entries_and_is_idempotent() {
         let dir = r"C:\Users\Demo\AppData\Local\contextclip\command";
@@ -143,6 +189,7 @@ mod tests {
         assert_eq!(append_path(Some(&format!("C:\\Tools;;{};", dir.to_ascii_uppercase())), dir), None);
     }
 
+    #[cfg(windows)]
     #[test]
     fn activation_copies_once_and_updates_path_once() {
         let tmp = tempfile::tempdir().unwrap();
@@ -164,10 +211,31 @@ mod tests {
         assert_eq!(fs::metadata(dir.join(EXE)).unwrap().modified().unwrap(), before);
     }
 
+    #[cfg(windows)]
     #[test]
     fn command_directory_is_separate_from_recorder_bin() {
         let root = Path::new("root");
         assert_eq!(EXE, "contextclip.exe");
         assert_ne!(command_dir(root), root.join("bin"));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn linux_links_the_installed_app_without_clobbering_an_unrelated_command() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let root = tmp.path().join("contextclip");
+        let app = root.join("bin/contextclip");
+        fs::create_dir_all(app.parent().unwrap()).unwrap();
+        fs::write(&app, b"app").unwrap();
+        let linked = home.join(".local/bin/contextclip");
+        let first = activate_linux_at(&home, &root, false).unwrap();
+        assert!(first.iter().any(|line| line.contains("not modified automatically")));
+        assert_eq!(fs::read_link(&linked).unwrap(), app);
+        activate_linux_at(&home, &root, true).unwrap();
+        fs::remove_file(&linked).unwrap();
+        fs::write(&linked, b"someone else's command").unwrap();
+        assert!(activate_linux_at(&home, &root, false).unwrap_err().contains("Refusing to overwrite"));
+        assert_eq!(fs::read(&linked).unwrap(), b"someone else's command");
     }
 }
