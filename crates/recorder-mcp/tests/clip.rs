@@ -1,12 +1,9 @@
 //! `get_clip` through the public JSON-RPC loop: a bounded, keyframe-aligned
-//! MP4 returned as an embedded `video/mp4` resource plus its disk path, with
-//! approval required before any bytes are produced.
+//! MP4 returned as an embedded `video/mp4` resource plus its disk path.
 
 use recorder_library::{AudioSource, Finalization, Library, NewRecording, RecordingId};
-use recorder_mcp::{AppControl, ControlRequest, Server, ShareContent};
+use recorder_mcp::{AppControl, ControlRequest, Server};
 use serde_json::{Value, json};
-use std::cell::RefCell;
-use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
@@ -37,25 +34,15 @@ impl Drop for TempRoot {
     }
 }
 
-struct Approvals {
-    answers: RefCell<VecDeque<Result<bool, String>>>,
-    requests: RefCell<Vec<ControlRequest>>,
-}
+struct NoApp;
 
-impl Approvals {
-    fn new(answers: Vec<Result<bool, String>>) -> Self {
-        Self { answers: RefCell::new(answers.into_iter().collect()), requests: RefCell::default() }
-    }
-}
-
-impl AppControl for Approvals {
+impl AppControl for NoApp {
     fn request(&self, request: &ControlRequest) -> Result<bool, String> {
-        self.requests.borrow_mut().push(request.clone());
-        self.answers.borrow_mut().pop_front().expect("unexpected approval prompt")
+        panic!("media tools must not call the app: {request:?}");
     }
 }
 
-fn calls(root: &Path, app: &Approvals, cases: &[(&str, Value)]) -> Vec<Value> {
+fn calls(root: &Path, cases: &[(&str, Value)]) -> Vec<Value> {
     let mut input = String::new();
     for (id, (name, args)) in cases.iter().enumerate() {
         let method = if *name == "" { "tools/list" } else { "tools/call" };
@@ -67,7 +54,7 @@ fn calls(root: &Path, app: &Approvals, cases: &[(&str, Value)]) -> Vec<Value> {
         })));
     }
     let mut output = Vec::new();
-    Server::new(root, app).serve(input.as_bytes(), &mut output).unwrap();
+    Server::new(root, NoApp).serve(input.as_bytes(), &mut output).unwrap();
     let replies: Vec<Value> = String::from_utf8(output)
         .unwrap()
         .lines()
@@ -377,12 +364,11 @@ fn synthetic_mp4() -> Vec<u8> {
 }
 
 #[test]
-fn approved_clip_returns_embedded_mp4_and_matching_disk_path() {
+fn clip_returns_embedded_mp4_and_matching_disk_path() {
     let root = TempRoot::new();
     let id = recording(&root, "Demo", "Monitor 1", "test", 12_000, Some(&synthetic_mp4()));
-    let app = Approvals::new(vec![Ok(true)]);
 
-    let replies = calls(root.path(), &app, &[(
+    let replies = calls(root.path(), &[(
         "get_clip",
         json!({"id": id, "from_ms": 1500, "to_ms": 3500}),
     )]);
@@ -416,27 +402,10 @@ fn approved_clip_returns_embedded_mp4_and_matching_disk_path() {
     assert_eq!(&blob[4..8], b"ftyp");
     assert_eq!(std::fs::read(path).unwrap(), blob);
     let _ = std::fs::remove_file(path);
-
-    let requests = app.requests.borrow();
-    assert_eq!(requests.len(), 1);
-    let ControlRequest::AuthorizeShare { client, recording_id, recording_title, content, detail } =
-        &requests[0]
-    else {
-        panic!("unexpected request: {:?}", requests[0]);
-    };
-    assert_eq!(client, "unknown client");
-    assert_eq!(recording_id, &id.to_string());
-    assert_eq!(recording_title, "Demo");
-    assert_eq!(*content, ShareContent::Video);
-    let kb = bytes.div_ceil(1024);
-    assert_eq!(
-        detail,
-        &format!("video clip of \"Demo\" from 00:01.000 to 00:03.500 (2500 ms, about {kb} KB, embedded MP4)")
-    );
 }
 
 #[test]
-fn invalid_clip_requests_fail_before_approval() {
+fn invalid_clip_requests_do_not_create_clips() {
     let root = TempRoot::new();
     let id = recording(&root, "Demo", "Monitor 1", "test", 12_000, Some(&synthetic_mp4()));
     let broken = recording(&root, "Broken", "Monitor 1", "test", 8_000, Some(b"not an mp4"));
@@ -449,7 +418,6 @@ fn invalid_clip_requests_fail_before_approval() {
         12_000,
         None,
     );
-    let app = Approvals::new(vec![]);
 
     let cases: Vec<(Value, String)> = vec![
         (json!({"id": id, "to_ms": 3000}), "missing required argument `from_ms`".into()),
@@ -495,59 +463,20 @@ fn invalid_clip_requests_fail_before_approval() {
     ];
     let prepared: Vec<(&str, Value)> =
         cases.iter().map(|(args, _)| ("get_clip", args.clone())).collect();
-    let replies = calls(root.path(), &app, &prepared);
+    let replies = calls(root.path(), &prepared);
     for ((args, expected), reply) in cases.iter().zip(&replies) {
         assert_eq!(reply["isError"], true, "{args}: {reply}");
         assert_eq!(text_of(reply), *expected, "{args}");
         assert!(reply.get("structuredContent").is_none(), "{args}: {reply}");
     }
-    assert!(app.requests.borrow().is_empty(), "invalid calls must not ask the user");
     assert!(!clip_path(&broken, 0, 1000).exists());
     assert!(!clip_path(&id, 0, 60_001).exists());
 }
 
 #[test]
-fn declined_or_unreachable_clip_discloses_nothing() {
-    let root = TempRoot::new();
-    let id = recording(&root, "Demo", "Monitor 1", "test", 12_000, Some(&synthetic_mp4()));
-
-    for (answer, prefix) in [
-        (Ok(false), "The user declined to share the "),
-        (Err("pipe not found".to_string()), "Could not ask the user to approve sharing the "),
-    ] {
-        let app = Approvals::new(vec![answer]);
-        let replies = calls(root.path(), &app, &[(
-            "get_clip",
-            json!({"id": id, "from_ms": 1500, "to_ms": 3500}),
-        )]);
-        let reply = &replies[0];
-        assert_eq!(reply["isError"], true, "{reply}");
-        assert!(reply.get("structuredContent").is_none(), "{reply}");
-        assert_eq!(reply["content"].as_array().unwrap().len(), 1, "{reply}");
-        assert_eq!(reply["content"][0]["type"], "text");
-        assert!(!reply.to_string().contains("blob"), "{reply}");
-        assert!(!reply.to_string().contains("contextclip-clips"), "{reply}");
-
-        let requests = app.requests.borrow();
-        let ControlRequest::AuthorizeShare { content, detail, .. } = &requests[0] else {
-            panic!("unexpected request: {:?}", requests[0]);
-        };
-        assert_eq!(*content, ShareContent::Video);
-        assert!(detail.starts_with("video clip of \"Demo\" from 00:01.000 to 00:03.500 ("), "{detail}");
-        let text = text_of(reply);
-        assert!(text.starts_with(prefix), "{text}");
-        assert!(text.contains(detail.as_str()), "{text}");
-        assert!(text.ends_with("Nothing was disclosed."), "{text}");
-    }
-    assert!(!clip_path(&id, 1500, 3500).exists());
-    assert!(!clip_path(&id, 1000, 3500).exists());
-}
-
-#[test]
 fn get_clip_is_advertised_with_the_contract_schema() {
     let root = TempRoot::new();
-    let app = Approvals::new(vec![]);
-    let replies = calls(root.path(), &app, &[("", json!({}))]);
+    let replies = calls(root.path(), &[("", json!({}))]);
     let tools = replies[0]["tools"].as_array().unwrap();
     let clip = tools.iter().find(|tool| tool["name"] == "get_clip").expect("get_clip listed");
     assert_eq!(clip["inputSchema"]["required"], json!(["id", "from_ms", "to_ms"]));
@@ -555,5 +484,4 @@ fn get_clip_is_advertised_with_the_contract_schema() {
     assert_eq!(clip["inputSchema"]["properties"]["from_ms"]["minimum"], 0);
     assert_eq!(clip["inputSchema"]["properties"]["to_ms"]["minimum"], 0);
     assert_eq!(clip["inputSchema"]["properties"]["id"]["type"], "string");
-    assert!(app.requests.borrow().is_empty());
 }

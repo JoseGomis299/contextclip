@@ -3,8 +3,8 @@
 //! One JSON-RPC message per line on stdin/stdout; logs go to stderr only.
 //! Dual-era: answers the legacy `initialize` handshake (2025-11-25 and
 //! earlier) and modern per-request `_meta` versions with `server/discover`
-//! (2026-07-28). Metadata is served directly; any recording content needs a
-//! per-call approval from the desktop app through [`AppControl`].
+//! (2026-07-28). The local library serves metadata and media directly;
+//! capture requests go to the desktop app through [`AppControl`].
 
 mod audio;
 mod clip;
@@ -13,7 +13,7 @@ mod frames;
 mod tools;
 
 pub use control::{
-    AnnotatedCaptureRequest, AnnotatedCaptureResult, AppControl, ControlRequest, PIPE_NAME, PipeControl, ShareContent,
+    AnnotatedCaptureRequest, AnnotatedCaptureResult, AppControl, ControlRequest, PIPE_NAME, PipeControl,
 };
 pub use frames::{FrameFormat, MAX_FRAME_WIDTH, MAX_FRAMES, extract_frames, extract_frames_with_format, plan_frames};
 

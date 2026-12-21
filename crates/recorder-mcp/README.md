@@ -1,14 +1,15 @@
 # recorder-mcp
 
 `contextclip-mcp` is a Model Context Protocol server over stdio for the local
-ContextClip recording library. An AI client can list and search recordings, read
-their metadata, ask the user to share content or start a capture, add marks during
-an approved annotated capture, and save a review.
+ContextClip recording library. A connected client can list and search recordings,
+read their metadata and media without prompting, request a regular or annotated
+capture, add marks during an active annotated capture, and save a review.
 
-Content (transcripts, events, screenshots, overview grids, frames, video clips,
-the video and audio files, inline audio clips) is disclosed **only after
-the user approves that one call in the desktop app**. The server never starts
-capture itself.
+The desktop app owns capture and starts valid MCP capture requests without a
+confirmation prompt. Connect only local MCP clients you trust: they can read
+recordings and request screen or microphone capture. The server opens no
+network endpoint. Deletion is not media access and still requires explicit
+confirmation in the app.
 
 ## Protocol
 
@@ -30,10 +31,9 @@ capture itself.
   `-32600` with a `null` id, and the server keeps reading the next line.
 - Tool failures are results with `isError: true` and a text explanation. They
   include a bad id, an undeclared argument (every `inputSchema` has
-  `additionalProperties: false`), an out-of-range value, a declined approval and an
-  unreachable app.
-- Arguments are validated before the app is asked. A recording id, range, `count`
-  or screenshot number that is invalid never produces an approval prompt. Ranges must
+  `additionalProperties: false`), an out-of-range value, and a failed capture
+  request to the app.
+- Invalid recording IDs, ranges, counts, or screenshot numbers are rejected. Ranges must
   lie within the recording: `from_ms` before the end, `to_ms` not after it, and
   `to_ms > from_ms`. Nothing is clamped silently. Frame requests accept 1–32 frames
   (1–8 with PNG or `detail: "high"`), and clips span at most 60,000 ms.
@@ -53,27 +53,28 @@ official Rust SDK (`rmcp`) needs Tokio for stdio. A loop over `serde_json` is ab
 
 ## Tools
 
-| Tool | Approval | Returns |
-| - | - | - |
-| `list_recordings` | no | finalized recordings, newest first |
-| `get_latest_recording` | no | the last *finalized* recording, or `null` |
-| `get_recording(id)` | no | one recording's metadata |
-| `search_recordings(query, limit?)` | no | hits: `recording_id`, `field` (`title`, `review_summary`, `key_moment`, `transcript`), `media_time_ms`. A `snippet` is included only for titles and reviews. |
-| `get_transcript(id, from_ms?, to_ms?)` | yes | segments overlapping `[from_ms, to_ms)`, ordered by start time, about 16 KB per page (see paging below) |
-| `get_screenshot(id, number)` | yes | an `image` block (base64 PNG) plus the media time and region |
-| `get_overview(id, page?)` | yes | page 1 default: one JPEG overview grid of up to 16 timestamped key moments, as an `image` block, with `structuredContent` `{page, pages, from_ms, to_ms, keyframes[{number, media_time_ms, reasons}], dropped_near_duplicates}`. One approval per page; unavailable until keyframe extraction is ready |
-| `get_frames(id, from_ms, to_ms, count?, format?, detail?)` | yes | up to 32 (default 4) frames at the centres of equal slices of the range, with near-duplicates dropped and reported as `dropped_near_duplicates`. Default JPEG (up to 768 px wide, also when `count > 8`). `detail: "high"` returns PNG up to 1280 px wide, at most 8 frames; explicit `format: "png"` also allows at most 8. Stored `keyframes/` are served directly when they cover the range |
-| `get_clip(id, from_ms, to_ms)` | yes | an MP4 clip of `[from_ms, to_ms)` (video recordings only): starts at the preceding keyframe and lasts at most 60 s. Returned as an embedded `resource` block (`video/mp4`, base64) plus a caption with the disk path; `structuredContent` gives `path`, keyframe-aligned `from_ms`/`to_ms`, `duration_ms` and `bytes`. Remuxed without re-encoding |
-| `get_video(id)` | yes | a `resource_link` to the `file:///…/video.mp4` URI, never base64 |
-| `get_audio(id, track?, from_ms?, to_ms?, delivery?)` | yes | `delivery: "link"` (default) or `"auto"`: a `resource_link` to `narration.wav` or `system.wav` (the whole track). `"inline"`: a caption plus an MCP `audio` block (`audio/wav`, 16 kHz mono 16-bit) of `[from_ms, to_ms)`, at most 60 s (see inline audio below) |
-| `start_recording(description)` | app confirmation | `{accepted}`; starts a regular recording only if the user accepts in the app |
-| `start_annotated_capture(kind, description)` | app confirmation by default | `{session_id}` when the app starts a `screenshot` or `video` session |
-| `add_capture_annotation(session_id, annotation)` | active approved session | `{}` after adding one mark to the held screenshot frame or live video |
-| `finish_annotated_capture(session_id)` | active approved session | `{recording_id, screenshot_number: 1}` for a screenshot or `{recording_id}` for a video |
-| `save_review(id, summary, key_moments?)` | no | appends one review (reviewer = client name) |
+| Tool | Returns |
+| - | - |
+| `list_recordings` | finalized recordings, newest first |
+| `get_latest_recording` | the last *finalized* recording, or `null` |
+| `get_recording(id)` | one recording's metadata |
+| `search_recordings(query, limit?)` | hits: `recording_id`, `field` (`title`, `review_summary`, `key_moment`, `transcript`), `media_time_ms`. A `snippet` is included only for titles and reviews. |
+| `get_transcript(id, from_ms?, to_ms?)` | segments overlapping `[from_ms, to_ms)`, ordered by start time, about 16 KB per page (see paging below) |
+| `get_events(id, from_ms?, to_ms?)` | click and keystroke events on the pause-excluded media timeline, paged with `next_from_ms` |
+| `get_screenshot(id, number)` | an `image` block (base64 PNG) plus the media time and region |
+| `get_overview(id, page?)` | page 1 default: one JPEG overview grid of up to 16 timestamped key moments, as an `image` block, with `structuredContent` `{page, pages, from_ms, to_ms, keyframes[{number, media_time_ms, reasons}], dropped_near_duplicates}`. Unavailable until keyframe extraction is ready |
+| `get_frames(id, from_ms, to_ms, count?, format?, detail?)` | up to 32 (default 4) frames at the centres of equal slices of the range, with near-duplicates dropped and reported as `dropped_near_duplicates`. Default JPEG (up to 768 px wide, also when `count > 8`). `detail: "high"` returns PNG up to 1280 px wide, at most 8 frames; explicit `format: "png"` also allows at most 8. Stored `keyframes/` are served directly when they cover the range |
+| `get_clip(id, from_ms, to_ms)` | an MP4 clip of `[from_ms, to_ms)` (video recordings only): starts at the preceding keyframe and lasts at most 60 s. Returned as an embedded `resource` block (`video/mp4`, base64) plus a caption with the disk path; `structuredContent` gives `path`, keyframe-aligned `from_ms`/`to_ms`, `duration_ms` and `bytes`. Remuxed without re-encoding |
+| `get_video(id)` | a `resource_link` to the `file:///…/video.mp4` URI, never base64 |
+| `get_audio(id, track?, from_ms?, to_ms?, delivery?)` | `delivery: "link"` (default) or `"auto"`: a `resource_link` to `narration.wav` or `system.wav` (the whole track). `"inline"`: a caption plus an MCP `audio` block (`audio/wav`, 16 kHz mono 16-bit) of `[from_ms, to_ms)`, at most 60 s (see inline audio below) |
+| `start_recording(description)` | `{accepted}`; requests a regular recording from the app |
+| `start_annotated_capture(kind, description)` | `{session_id}` when the app starts a `screenshot` or `video` session |
+| `add_capture_annotation(session_id, annotation)` | `{}` after adding one mark to the held screenshot frame or live video |
+| `finish_annotated_capture(session_id)` | `{recording_id, screenshot_number: 1}` for a screenshot or `{recording_id}` for a video |
+| `save_review(id, summary, key_moments?)` | appends one review (reviewer = client name) |
 
 For an annotated capture, choose a display or window in the Windows app's
-**Source** menu. The app asks for approval unless [unattended annotated capture](#unattended-annotated-capture) is enabled.
+**Source** menu.
 The description must be nonblank, at most 500 characters, and contain no control
 characters. A screenshot holds one frame for annotation before saving a PNG.
 A video starts without audio and includes marks added while it records. Marks
@@ -82,8 +83,8 @@ are part of the output, not drawn on the desktop.
 Use the `session_id` issued by the app. It is a 32-character lowercase
 hexadecimal capability, not a recording ID or client name. Treat it as private.
 The session ends when it is finished, when the user stops the video or discards
-an unfinished screenshot in the tray menu, or when the app quits. If the user
-declines or the session is unavailable, the tool returns an error.
+an unfinished screenshot in the tray menu, or when the app quits. If the app
+refuses the request or the session is unavailable, the tool returns an error.
 
 | Annotation | Shape | Constraints |
 | - | - | - |
@@ -98,8 +99,7 @@ or automation actions are not supported.
 
 All three tools return metadata only, never an image, video, file path or
 resource link. Use `get_screenshot(id, number)` or `get_video(id)` with the saved
-`recording_id` (and `screenshot_number` for a screenshot); reading that media
-requires its own approval in the app.
+`recording_id` (and `screenshot_number` for a screenshot). Media reads do not call the app.
 
 Transcript paging works as follows:
 
@@ -129,9 +129,7 @@ Inline audio (`get_audio` with `delivery`):
   `(to_ms - from_ms) * 16` samples; time past the end of the file is silence.
   Supported tracks are 16-bit PCM and 32-bit float WAV.
 - A clip longer than 60,000 ms, a bad range, an unsupported WAV or an unknown
-  `delivery` fails before the app is asked. The approval detail names the track,
-  range and approximate size, for example
-  `microphone audio clip of "Demo" from 00:01.000 to 00:03.000 (about 63 KB, inline 16 kHz mono WAV)`.
+  `delivery` is rejected.
 - `auto` is kept as an alias for `link` and always returns the whole-track link,
   even when a range of at most 60 s is supplied. Audio capability is never
   inferred from the client name or from `clientCapabilities`; the model requests
@@ -147,26 +145,11 @@ Reading never creates a review. `save_review` is the only path to
 `Library::append_review`. The reviewer is `clientInfo.name` from `initialize`, or
 from the modern per-request `_meta` clientInfo.
 
-## Unattended annotated capture
+## Local capture
 
-On the Windows PC that runs the desktop app and MCP server, add this to
-`%APPDATA%\contextclip\config.toml` and restart the app:
-
-```toml
-[mcp]
-unattended_annotated_capture = true
-```
-
-This applies to every MCP client that can reach the app's local user-only pipe.
-Enable it only if you trust the clients connected to that PC. The setting does
-not open a network endpoint. A remote agent needs an existing connection to
-the MCP server running on the Windows PC.
-
-Only annotated capture skips confirmation. It uses the source selected in the
-app, which starts on the primary display by default. The agent cannot pick a
-source with these tools. Regular `start_recording` and media reads still require
-their usual approvals. Set the value to `false` or remove it and restart the
-app to restore the dialog.
+Capture uses the source selected in the app, which starts on the primary display
+by default. The agent cannot pick a source with these tools. A remote agent needs
+an existing connection to the local MCP server on the Windows PC.
 
 Example: ask the agent, "Take a screenshot to document the checkout error" or
 "Record a short video showing how to check out." You do not need to specify an
@@ -181,46 +164,37 @@ saves the output on the Windows PC and returns the recording ID, not the file.
 ## App control channel (for the desktop app)
 
 The app serves a named pipe `\\.\pipe\contextclip-control` (byte or message
-mode). For each question the server:
+mode). Media reads do not use the pipe. For each capture operation the server:
 
 1. Opens the pipe. If the pipe does not exist, it launches the app once and retries
    every 200 ms for up to 10 s. A busy pipe (`ERROR_PIPE_BUSY`) is also retried.
 2. Writes one UTF-8 JSON object followed by `\n`.
 3. Reads one line back and closes the pipe.
 
-Requests:
+Regular recording request:
 
 ```json
-{"id": "4242-1", "type": "authorize_share", "client": "pi",
- "recording_id": "0123456789abcdef0123456789abcdef", "recording_title": "Checkout bug",
- "content": "transcript", "detail": "transcript of \"Checkout bug\" from 00:00.000 to the end"}
 {"id": "4242-2", "type": "request_recording", "client": "pi",
  "description": "the checkout bug"}
 ```
 
-`content` is one of `transcript`, `events`, `screenshot`, `frames`, `video` or `audio`.
-Show `detail` in the confirmation.
-
 Response:
 
 ```json
-{"id": "4242-1", "approved": true}
-{"id": "4242-2", "approved": false, "error": "optional reason"}
+{"id": "4242-2", "approved": true}
 ```
 
-Fail-closed rules: the server treats the answer as a refusal and discloses nothing
-when:
+Fail-closed rules: the server does not report capture success when:
 
 - the response has an `error` key, with any value, including `null`;
 - the response `id` does not match the request;
 - `approved` is not a boolean;
 - the line is malformed or longer than 64 KiB;
 - the pipe cannot be reached;
-- no answer arrives within 130 s, which is longer than the app's 120 s
-  auto-decline.
+- no answer arrives within 130 s.
 
-For `request_recording`, `approved: true` means the user accepted the local
-confirmation and the app started capture. This legacy request does not accept annotations.
+For `request_recording`, `approved: true` reports that the app started capture.
+This request does not accept annotations.
 
 Annotated capture uses these requests on the same pipe:
 
@@ -243,17 +217,15 @@ For video, omit `screenshot_number` (do not send `null`). A refusal has
 `approved: false` and no `result`. Extra fields in these replies or their result
 objects are rejected; any `error` field still fails closed, including `error: null`.
 
-The app should auto-decline a confirmation that the user leaves unanswered, for
-example after 120 s, so the MCP call does not hang. The trait is
-`recorder_mcp::AppControl`. `PipeControl` is the real client, and the tests use a
+The control trait is `recorder_mcp::AppControl`. `PipeControl` is the real client, and the tests use a
 fake.
 
 ## Register in Pi / Gentle Shell
 
 Pi reads user servers from `~/.pi/agent/mcp.json`. Project servers in
 `.pi/mcp.json` are read only in trusted projects. `command` is a single
-executable, not a shell string. Raise `timeout` (default 60 s) so there is time to
-answer approvals:
+executable, not a shell string. Raise `timeout` (default 60 s) if needed for
+media processing or app control:
 
 ```json
 {
@@ -262,7 +234,7 @@ answer approvals:
       "command": "C:\\Program Files\\ContextClip\\contextclip-mcp.exe",
       "env": { "CONTEXTCLIP_LIBRARY": "${USERPROFILE}\\Videos\\ContextClip" },
       "timeout": 300,
-      "description": "Local screen recordings: list, search, share with approval, start recording, save reviews"
+      "description": "Local recordings: list, search, read media, start capture, save reviews"
     }
   }
 }

@@ -1,9 +1,8 @@
 //! Bounded inline audio clips for `get_audio`: one range of a recorded WAV
 //! track, downmixed to mono and resampled to 16 kHz 16-bit PCM.
 //!
-//! The header is read before the user is asked, so an unreadable or
-//! unsupported track fails without an approval prompt; only the frames that
-//! cover the range are read afterwards. Downmixing and resampling are
+//! The header is validated before reading samples; only the frames that
+//! cover the range are read. Downmixing and resampling are
 //! `recorder-transcribe`'s (the band-limited filter used for Whisper input).
 //! Frames outside the file read as silence, matching the recorder's
 //! media-time WAV offsets.
@@ -22,7 +21,7 @@ const SAMPLES_PER_MS: u64 = CLIP_SAMPLE_RATE as u64 / 1000;
 const HEADER_LEN: u64 = 44;
 
 /// Size in bytes of the WAV for a clip of `ms` milliseconds.
-pub fn clip_wav_len(ms: u64) -> u64 {
+fn clip_wav_len(ms: u64) -> u64 {
     HEADER_LEN + ms * SAMPLES_PER_MS * 2
 }
 

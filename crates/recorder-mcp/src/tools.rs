@@ -3,10 +3,9 @@
 mod annotated;
 
 use crate::RpcError;
-use crate::audio::{MAX_INLINE_AUDIO_MS, TrackError, WavTrack, clip_wav_len};
+use crate::audio::{MAX_INLINE_AUDIO_MS, TrackError, WavTrack};
 use crate::clip::{ClipPlan, MAX_CLIP_MS};
-use crate::control::AppControl;
-use crate::control::{ControlRequest, ShareContent};
+use crate::control::{AppControl, ControlRequest};
 use crate::frames::{FrameFormat, MAX_FRAMES, MAX_HIGH_FRAMES, MAX_LOW_FRAME_WIDTH, plan_frames, sample_frames};
 use recorder_library::{
     HitKind, InvalidRecordingId, KEYFRAMES_VERSION, KeyMoment, KeyframesState, Library, LibraryError, NewReview,
@@ -72,19 +71,19 @@ pub(crate) fn definitions() -> Value {
     let ms = |what: &str| json!({"type": "integer", "minimum": 0, "description": what});
     let [start_annotated, add_annotation, finish_annotated] = annotated::definitions();
     json!([
-        tool("list_recordings", "List finalized recordings, newest first: id, title, target, times, duration, screenshots (media time and region), transcript/events status and review count. Metadata only; no approval needed.", json!({}), &[]),
+        tool("list_recordings", "List finalized recordings, newest first: id, title, target, times, duration, screenshots (media time and region), transcript/events status and review count. Metadata only.", json!({}), &[]),
         tool("get_latest_recording", "Metadata of the most recently finalized recording (never one still recording).", json!({}), &[]),
         tool("get_recording", "Metadata of one recording. Reading never creates a review.", json!({"id": id}), &["id"]),
         tool("search_recordings", "Search titles, saved reviews and transcripts. Hits give recording id, field and media time; snippets are returned only for titles and reviews (use get_transcript for spoken text).", json!({"query": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": 100, "description": "Default 20"}}), &["query"]),
-        tool("get_transcript", "Transcript segments overlapping [from_ms, to_ms). Needs the user's approval in the app for each call. Long ranges are cut; page with next_from_ms.", json!({"id": id, "from_ms": ms("Start, default 0"), "to_ms": ms("End (exclusive), default end of recording")}), &["id"]),
-        tool("get_events", "Structured mouse clicks (button, x, y in source pixels) and pressed keys/shortcuts recorded during [from_ms, to_ms) on the pause-excluded media timeline (only recorded while input overlay is enabled; may omit intervals hidden for privacy). Needs the user's approval in the app for each call; page with next_from_ms.", json!({"id": id, "from_ms": ms("Start, default 0"), "to_ms": ms("End (exclusive), default end of recording")}), &["id"]),
-        tool("get_screenshot", "One saved screenshot as a PNG image. Needs the user's approval in the app.", json!({"id": id, "number": {"type": "integer", "minimum": 1}}), &["id", "number"]),
-        tool("get_overview", "One JPEG overview grid of up to 16 timestamped key moments, with the grid's media range and moment metadata. Page 1 by default. Needs the user's approval in the app for each page.", json!({"id": id, "page": {"type": "integer", "minimum": 1, "description": "Default 1"}}), &["id"]),
-        tool("get_frames", "Up to 32 still frames over [from_ms, to_ms), with near-duplicates dropped. Defaults to JPEG (up to 768 px wide). Use detail=\"high\" only when you need to read detail; it returns PNG (up to 1280 px wide, max 8 frames). Explicit format=\"png\" and format=\"jpeg\" remain supported. Visual cues: coloured rings = mouse clicks, bottom chips = keys, yellow line = cursor trail, static base + marks = frozen canvas. Needs the user's approval in the app.", json!({"id": id, "from_ms": ms("Start"), "to_ms": ms("End (exclusive)"), "count": {"type": "integer", "minimum": 1, "maximum": MAX_FRAMES, "description": "Default 4; maximum 8 with PNG or high detail"}, "format": {"type": "string", "enum": ["png", "jpeg"], "description": "Output format, defaults to jpeg unless detail is high"}, "detail": {"type": "string", "enum": ["high"], "description": "PNG at up to 1280 px wide, maximum 8 frames"}}), &["id", "from_ms", "to_ms"]),
-        tool("get_clip", "An MP4 clip of [from_ms, to_ms) as an embedded video/mp4 resource (MCP resource block) plus its disk path. Starts at the preceding keyframe and lasts at most 60 s. For models that accept video input; otherwise use get_frames. Needs the user's approval in the app.", json!({"id": id, "from_ms": ms("Start; the clip starts at the preceding keyframe"), "to_ms": ms("End (exclusive); at most 60000 ms after from_ms")}), &["id", "from_ms", "to_ms"]),
-        tool("get_video", "A file link to the recording's video.mp4 (never inline; unavailable for audio-only recordings). Needs the user's approval in the app.", json!({"id": id}), &["id"]),
-        tool("get_audio", "A recording's WAV audio track (narration.wav for microphone or system.wav for system capture). delivery=\"link\" (default) or \"auto\" returns a file link to the whole track. delivery=\"inline\" returns [from_ms, to_ms) as a 16 kHz mono 16-bit WAV MCP audio block (at most 60 s per call); request inline only if you can listen to audio input, otherwise use get_transcript. Needs the user's approval in the app.", json!({"id": id, "track": {"type": "string", "enum": ["microphone", "system"], "description": "Optional track to open; defaults to microphone (narration.wav) if present, else system (system.wav)"}, "from_ms": ms("Clip start for inline delivery, default 0"), "to_ms": ms("Clip end (exclusive) for inline delivery, default end of recording; at most 60000 ms after from_ms"), "delivery": {"type": "string", "enum": ["link", "inline", "auto"], "description": "\"link\" (default) or \"auto\": file link to the whole track. \"inline\": base64 16 kHz mono WAV clip of the range, only if you can listen to audio."}}), &["id"]),
-        tool("start_recording", "Ask the user, in the app, to start a new recording. Returns whether they accepted; capture never starts without their confirmation.", json!({"description": {"type": "string", "description": "What to record and why, shown to the user"}}), &["description"]),
+        tool("get_transcript", "Transcript segments overlapping [from_ms, to_ms). Long ranges are cut; page with next_from_ms.", json!({"id": id, "from_ms": ms("Start, default 0"), "to_ms": ms("End (exclusive), default end of recording")}), &["id"]),
+        tool("get_events", "Structured mouse clicks (button, x, y in source pixels) and pressed keys/shortcuts recorded during [from_ms, to_ms) on the pause-excluded media timeline (only recorded while input overlay is enabled; may omit intervals hidden for privacy). Page with next_from_ms.", json!({"id": id, "from_ms": ms("Start, default 0"), "to_ms": ms("End (exclusive), default end of recording")}), &["id"]),
+        tool("get_screenshot", "One saved screenshot as a PNG image.", json!({"id": id, "number": {"type": "integer", "minimum": 1}}), &["id", "number"]),
+        tool("get_overview", "One JPEG overview grid of up to 16 timestamped key moments, with the grid's media range and moment metadata. Page 1 by default.", json!({"id": id, "page": {"type": "integer", "minimum": 1, "description": "Default 1"}}), &["id"]),
+        tool("get_frames", "Up to 32 still frames over [from_ms, to_ms), with near-duplicates dropped. Defaults to JPEG (up to 768 px wide). Use detail=\"high\" only when you need to read detail; it returns PNG (up to 1280 px wide, max 8 frames). Explicit format=\"png\" and format=\"jpeg\" remain supported. Visual cues: coloured rings = mouse clicks, bottom chips = keys, yellow line = cursor trail, static base + marks = frozen canvas.", json!({"id": id, "from_ms": ms("Start"), "to_ms": ms("End (exclusive)"), "count": {"type": "integer", "minimum": 1, "maximum": MAX_FRAMES, "description": "Default 4; maximum 8 with PNG or high detail"}, "format": {"type": "string", "enum": ["png", "jpeg"], "description": "Output format, defaults to jpeg unless detail is high"}, "detail": {"type": "string", "enum": ["high"], "description": "PNG at up to 1280 px wide, maximum 8 frames"}}), &["id", "from_ms", "to_ms"]),
+        tool("get_clip", "An MP4 clip of [from_ms, to_ms) as an embedded video/mp4 resource (MCP resource block) plus its disk path. Starts at the preceding keyframe and lasts at most 60 s. For models that accept video input; otherwise use get_frames.", json!({"id": id, "from_ms": ms("Start; the clip starts at the preceding keyframe"), "to_ms": ms("End (exclusive); at most 60000 ms after from_ms")}), &["id", "from_ms", "to_ms"]),
+        tool("get_video", "A file link to the recording's video.mp4 (never inline; unavailable for audio-only recordings).", json!({"id": id}), &["id"]),
+        tool("get_audio", "A recording's WAV audio track (narration.wav for microphone or system.wav for system capture). delivery=\"link\" (default) or \"auto\" returns a file link to the whole track. delivery=\"inline\" returns [from_ms, to_ms) as a 16 kHz mono 16-bit WAV MCP audio block (at most 60 s per call); request inline only if you can listen to audio input, otherwise use get_transcript.", json!({"id": id, "track": {"type": "string", "enum": ["microphone", "system"], "description": "Optional track to open; defaults to microphone (narration.wav) if present, else system (system.wav)"}, "from_ms": ms("Clip start for inline delivery, default 0"), "to_ms": ms("Clip end (exclusive) for inline delivery, default end of recording; at most 60000 ms after from_ms"), "delivery": {"type": "string", "enum": ["link", "inline", "auto"], "description": "\"link\" (default) or \"auto\": file link to the whole track. \"inline\": base64 16 kHz mono WAV clip of the range, only if you can listen to audio."}}), &["id"]),
+        tool("start_recording", "Request a regular recording from the Windows app without a confirmation prompt. Returns whether the app started recording.", json!({"description": {"type": "string", "description": "What to record and why"}}), &["description"]),
         start_annotated,
         add_annotation,
         finish_annotated,
@@ -333,28 +332,6 @@ fn search_recordings<C>(cx: &Context<C>, args: &Value) -> Outcome {
     Ok(structured(json!({"hits": hits})))
 }
 
-/// Asks the user, through the app, to approve this one disclosure. Anything
-/// but an explicit approval is an error and nothing is disclosed.
-fn authorize<C: AppControl>(cx: &Context<C>, details: &RecordingDetails, content: ShareContent, detail: String) -> Result<(), String> {
-    let request = ControlRequest::AuthorizeShare {
-        client: cx.client.to_owned(),
-        recording_id: details.metadata.id.to_string(),
-        recording_title: details.metadata.title.clone(),
-        content,
-        detail: detail.clone(),
-    };
-    match cx.control.request(&request) {
-        Ok(true) => Ok(()),
-        Ok(false) => Err(format!("The user declined to share the {detail}. Nothing was disclosed.")),
-        Err(error) => {
-            eprintln!("contextclip-mcp: approval request failed: {error}");
-            Err(format!(
-                "Could not ask the user to approve sharing the {detail}: {APP_UNREACHABLE}. Nothing was disclosed."
-            ))
-        }
-    }
-}
-
 /// Control-channel failures can name local paths; they are logged instead.
 const APP_UNREACHABLE: &str = "the ContextClip app could not be reached (details are in the server log)";
 
@@ -367,7 +344,7 @@ fn details<C>(cx: &Context<C>, id: RecordingId) -> Result<(Library, RecordingDet
 /// Transcript JSON per call stays well under Pi's 20 KB text cut.
 const TRANSCRIPT_BUDGET: usize = 16 * 1024;
 
-fn get_transcript<C: AppControl>(cx: &Context<C>, args: &Value) -> Outcome {
+fn get_transcript<C>(cx: &Context<C>, args: &Value) -> Outcome {
     let id = recording_id(args)?;
     let from = optional_ms(args, "from_ms")?.unwrap_or(0);
     let to = optional_ms(args, "to_ms")?;
@@ -381,11 +358,6 @@ fn get_transcript<C: AppControl>(cx: &Context<C>, args: &Value) -> Outcome {
     if !details.transcript_available {
         return Err(format!("Recording {id} has no transcript yet."));
     }
-    let range = match to {
-        Some(to) => format!("from {} to {}", clock(from), clock(to)),
-        None => format!("from {} to the end", clock(from)),
-    };
-    authorize(cx, &details, ShareContent::Transcript, format!("transcript of \"{}\" {range}", details.metadata.title))?;
     let transcript = library
         .transcript(id)
         .map_err(library_error)?
@@ -454,7 +426,7 @@ fn get_transcript<C: AppControl>(cx: &Context<C>, args: &Value) -> Outcome {
     Ok(content_result(vec![text(body.to_string())]))
 }
 
-fn get_events<C: AppControl>(cx: &Context<C>, args: &Value) -> Outcome {
+fn get_events<C>(cx: &Context<C>, args: &Value) -> Outcome {
     let id = recording_id(args)?;
     let from = optional_ms(args, "from_ms")?.unwrap_or(0);
     let to = optional_ms(args, "to_ms")?;
@@ -468,16 +440,6 @@ fn get_events<C: AppControl>(cx: &Context<C>, args: &Value) -> Outcome {
     if !details.events_available {
         return Err(format!("Recording {id} has no recorded click/keystroke events."));
     }
-    let range = match to {
-        Some(to) => format!("from {} to {}", clock(from), clock(to)),
-        None => format!("from {} to the end", clock(from)),
-    };
-    authorize(
-        cx,
-        &details,
-        ShareContent::Events,
-        format!("click and keystroke events of \"{}\" {range}", details.metadata.title),
-    )?;
     let log = library
         .events(id)
         .map_err(library_error)?
@@ -560,7 +522,7 @@ fn shorten(text: &str, room: usize) -> &str {
     text
 }
 
-fn get_screenshot<C: AppControl>(cx: &Context<C>, args: &Value) -> Outcome {
+fn get_screenshot<C>(cx: &Context<C>, args: &Value) -> Outcome {
     let id = recording_id(args)?;
     let number = args
         .get("number")
@@ -573,7 +535,6 @@ fn get_screenshot<C: AppControl>(cx: &Context<C>, args: &Value) -> Outcome {
         .find(|s| u64::from(s.number) == number)
         .ok_or_else(|| format!("Recording {id} has no screenshot {number} (it has {}).", details.screenshots.len()))?;
     let at = clock(shot.media_time_ms);
-    authorize(cx, &details, ShareContent::Screenshot, format!("screenshot {number} (at {at}) of \"{}\"", details.metadata.title))?;
     let png = fs::read(&shot.image).map_err(|e| {
         eprintln!("contextclip-mcp: cannot read {}: {e}", shot.image.display());
         format!("screenshot {number} could not be read; details are in the server log")
@@ -588,7 +549,7 @@ fn get_screenshot<C: AppControl>(cx: &Context<C>, args: &Value) -> Outcome {
     ]))
 }
 
-fn get_overview<C: AppControl>(cx: &Context<C>, args: &Value) -> Outcome {
+fn get_overview<C>(cx: &Context<C>, args: &Value) -> Outcome {
     let id = recording_id(args)?;
     let page = match args.get("page") {
         None => 1,
@@ -604,7 +565,6 @@ fn get_overview<C: AppControl>(cx: &Context<C>, args: &Value) -> Outcome {
         .filter(|index| index.version == KEYFRAMES_VERSION).ok_or_else(unavailable)?;
     let grid = index.pages.iter().find(|grid| grid.page == page && (1..=16).contains(&grid.keyframes.len()))
         .ok_or_else(unavailable)?;
-    authorize(cx, &details, ShareContent::Frames, format!("overview page {page} of \"{}\"", details.metadata.title))?;
 
     let frames = library.keyframes(id).map_err(library_error)?
         .filter(|index| index.version == KEYFRAMES_VERSION).ok_or_else(unavailable)?;
@@ -626,7 +586,7 @@ fn keyframes_ready(details: &RecordingDetails) -> bool {
     details.metadata.keyframes.as_ref().is_some_and(|k| k.status == KeyframesState::Ready)
 }
 
-fn get_frames<C: AppControl>(cx: &Context<C>, args: &Value) -> Outcome {
+fn get_frames<C>(cx: &Context<C>, args: &Value) -> Outcome {
     let id = recording_id(args)?;
     let (from, to) = (required_ms(args, "from_ms")?, required_ms(args, "to_ms")?);
     let count = match args.get("count") {
@@ -663,8 +623,6 @@ fn get_frames<C: AppControl>(cx: &Context<C>, args: &Value) -> Outcome {
         return Err(format!("`count` must be from 1 to {MAX_HIGH_FRAMES} with {option}"));
     }
 
-    let scope = format!("{count} frame(s) between {} and {}", clock(from), clock(to));
-    authorize(cx, &details, ShareContent::Frames, format!("{scope} of \"{}\"", details.metadata.title))?;
     let mut frames = Vec::new();
     let mut dropped = 0;
     let mut persisted = false;
@@ -713,7 +671,7 @@ fn get_frames<C: AppControl>(cx: &Context<C>, args: &Value) -> Outcome {
     Ok(result)
 }
 
-fn get_clip<C: AppControl>(cx: &Context<C>, args: &Value) -> Outcome {
+fn get_clip<C>(cx: &Context<C>, args: &Value) -> Outcome {
     let id = recording_id(args)?;
     let (from, to) = (required_ms(args, "from_ms")?, required_ms(args, "to_ms")?);
     if to <= from {
@@ -744,16 +702,6 @@ fn get_clip<C: AppControl>(cx: &Context<C>, args: &Value) -> Outcome {
     })?;
     let title = &details.metadata.title;
     let range = format!("from {} to {}", clock(plan.from_ms), clock(plan.to_ms));
-    let kb = plan.bytes.div_ceil(1024);
-    authorize(
-        cx,
-        &details,
-        ShareContent::Video,
-        format!(
-            "video clip of \"{title}\" {range} ({} ms, about {kb} KB, embedded MP4)",
-            plan.duration_ms
-        ),
-    )?;
     let mp4 = plan.build().map_err(|error| {
         eprintln!("contextclip-mcp: cannot build a clip of {id}: {error}");
         "The video clip could not be extracted; details are in the server log.".to_string()
@@ -792,7 +740,7 @@ fn get_clip<C: AppControl>(cx: &Context<C>, args: &Value) -> Outcome {
     Ok(result)
 }
 
-fn get_video<C: AppControl>(cx: &Context<C>, args: &Value) -> Outcome {
+fn get_video<C>(cx: &Context<C>, args: &Value) -> Outcome {
     let id = recording_id(args)?;
     let (_, details) = details(cx, id)?;
     if !details.has_video {
@@ -808,7 +756,6 @@ fn get_video<C: AppControl>(cx: &Context<C>, args: &Value) -> Outcome {
         .ok_or_else(|| format!("Recording {id} has no video file."))?
         .len();
     let title = &details.metadata.title;
-    authorize(cx, &details, ShareContent::Video, format!("video file of \"{title}\""))?;
     let uri = file_uri(&details.video);
     let duration = clock(details.metadata.duration_ms.unwrap_or(0));
     Ok(content_result(vec![
@@ -825,7 +772,7 @@ fn get_video<C: AppControl>(cx: &Context<C>, args: &Value) -> Outcome {
     ]))
 }
 
-fn get_audio<C: AppControl>(cx: &Context<C>, args: &Value) -> Outcome {
+fn get_audio<C>(cx: &Context<C>, args: &Value) -> Outcome {
     let id = recording_id(args)?;
     let track = match args.get("track") {
         None | Some(Value::Null) => None,
@@ -876,9 +823,8 @@ fn get_audio<C: AppControl>(cx: &Context<C>, args: &Value) -> Outcome {
         check_range(from.unwrap_or(0), to, duration)?;
     }
     if inline {
-        return inline_audio(cx, &details, label, path, from.unwrap_or(0), to);
+        return inline_audio(&details, label, path, from.unwrap_or(0), to);
     }
-    authorize(cx, &details, ShareContent::Audio, format!("{label} audio file of \"{title}\""))?;
     let uri = file_uri(path);
     let duration = clock(details.metadata.duration_ms.unwrap_or(0));
     let mut caption = format!("Audio ({label}) of \"{title}\" ({duration}, {size} bytes): {uri}");
@@ -903,10 +849,9 @@ fn get_audio<C: AppControl>(cx: &Context<C>, args: &Value) -> Outcome {
     ]))
 }
 
-/// One bounded range of a track as an MCP `audio` block. Header/range checks
-/// precede approval; sample reads and resampling happen only after approval.
-fn inline_audio<C: AppControl>(
-    cx: &Context<C>,
+/// One bounded range of a track as an MCP `audio` block. Validate the header
+/// and range before reading and resampling the samples.
+fn inline_audio(
     details: &RecordingDetails,
     label: &str,
     path: &Path,
@@ -935,14 +880,8 @@ fn inline_audio<C: AppControl>(
             clock(to)
         ));
     }
-    let (title, bytes) = (&details.metadata.title, clip_wav_len(ms));
+    let title = &details.metadata.title;
     let range = format!("from {} to {}", clock(from), clock(to));
-    authorize(
-        cx,
-        details,
-        ShareContent::Audio,
-        format!("{label} audio clip of \"{title}\" {range} (about {} KB, inline 16 kHz mono WAV)", bytes.div_ceil(1024)),
-    )?;
     let wav = track.clip(from, to).map_err(|error| {
         eprintln!("contextclip-mcp: cannot read {error}");
         format!("the {label} audio file could not be read; details are in the server log")
@@ -968,12 +907,12 @@ fn start_recording<C: AppControl>(cx: &Context<C>, args: &Value) -> Outcome {
     match cx.control.request(&request) {
         Ok(true) => Ok(structured(json!({
             "accepted": true,
-            "message": "The user accepted; the app is recording. Once it is stopped, use get_latest_recording.",
+            "message": "The app is recording. Once it is stopped, use get_latest_recording.",
         }))),
-        Ok(false) => Ok(structured(json!({"accepted": false, "message": "The user declined; no recording was started."}))),
+        Ok(false) => Ok(structured(json!({"accepted": false, "message": "The app did not start a recording."}))),
         Err(error) => {
             eprintln!("contextclip-mcp: recording request failed: {error}");
-            Err(format!("Could not ask the user to start a recording: {APP_UNREACHABLE}. No recording was started."))
+            Err(format!("Could not request a recording: {APP_UNREACHABLE}. No recording was started."))
         }
     }
 }

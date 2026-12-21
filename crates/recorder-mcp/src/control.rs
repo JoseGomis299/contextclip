@@ -1,4 +1,4 @@
-//! Control channel to the desktop app, which owns every user confirmation.
+//! Control channel to the desktop app, which owns capture.
 //!
 //! Wire format (see README): newline-delimited JSON over a named pipe. The
 //! server writes one request object and reads one response line
@@ -21,37 +21,14 @@ use std::time::{Duration, Instant};
 pub const PIPE_NAME: &str = r"\\.\pipe\contextclip-control";
 const ERROR_PIPE_BUSY: i32 = 231;
 
-/// What an `authorize_share` request would disclose.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ShareContent {
-    Transcript,
-    Events,
-    Screenshot,
-    Frames,
-    Video,
-    Audio,
-}
-
-/// A question for the user, asked locally by the app.
+/// A request to start a regular recording in the app.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ControlRequest {
-    /// May `client` receive `content` of this recording? `detail` is the
-    /// human-readable scope shown in the confirmation.
-    AuthorizeShare {
-        client: String,
-        recording_id: String,
-        recording_title: String,
-        content: ShareContent,
-        detail: String,
-    },
-    /// Open the local start-recording confirmation; never starts capture
-    /// without the user accepting there.
     RequestRecording { client: String, description: String },
 }
 
-/// Requests for a separately consented capture session. Only Start carries
+/// Requests for an annotated capture session. Only Start carries
 /// client identity; the other operations require the app-issued capability.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(tag = "type")]
@@ -74,12 +51,12 @@ pub enum AnnotatedCaptureResult {
 }
 
 pub trait AppControl {
-    /// `Ok(true)` only when the user approved; `Err` when the app could not be
-    /// asked (callers must fail closed).
+    /// `Ok(true)` only when the app reports capture started; `Err` for
+    /// control-channel failures (callers must fail closed).
     fn request(&self, request: &ControlRequest) -> Result<bool, String>;
 
-    /// `Ok(None)` for an explicit refusal; legacy controls cannot approve
-    /// annotated capture and reject it by default.
+    /// `Ok(None)` for an explicit refusal. Controls without annotated capture
+    /// support return an error by default.
     fn request_annotated(&self, _: &AnnotatedCaptureRequest) -> Result<Option<AnnotatedCaptureResult>, String> {
         Err("annotated capture is not supported by this app control".into())
     }
@@ -178,7 +155,7 @@ fn parse_annotated_response(
     }
 }
 
-/// Longer than the app's 120 s auto-decline, so the app normally answers first.
+/// Longer than the app's 120 s request deadline, so the app normally answers first.
 const REPLY_DEADLINE: Duration = Duration::from_secs(130);
 const MAX_REPLY_BYTES: u64 = 64 * 1024;
 

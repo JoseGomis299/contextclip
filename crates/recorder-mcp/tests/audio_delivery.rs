@@ -1,9 +1,8 @@
 //! `get_audio` delivery modes, driven through the public JSON-RPC loop.
 
 use recorder_library::{AudioSource, Finalization, Library, NewRecording};
-use recorder_mcp::{AppControl, ControlRequest, Server, ShareContent};
+use recorder_mcp::{AppControl, ControlRequest, Server};
 use serde_json::{Value, json};
-use std::cell::RefCell;
 use std::f32::consts::PI;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -38,21 +37,11 @@ impl Drop for TempRoot {
     }
 }
 
-struct FakeApp {
-    answer: Result<bool, String>,
-    requests: RefCell<Vec<ControlRequest>>,
-}
-
-impl FakeApp {
-    fn answering(answer: Result<bool, String>) -> Self {
-        Self { answer, requests: RefCell::new(Vec::new()) }
-    }
-}
+struct FakeApp;
 
 impl AppControl for FakeApp {
     fn request(&self, request: &ControlRequest) -> Result<bool, String> {
-        self.requests.borrow_mut().push(request.clone());
-        self.answer.clone()
+        panic!("media tools must not call the app: {request:?}");
     }
 }
 
@@ -252,7 +241,7 @@ fn tone(t: f32) -> f32 {
 #[test]
 fn get_audio_schema_advertises_range_and_delivery() {
     let root = TempRoot::new();
-    let app = FakeApp::answering(Ok(true));
+    let app = FakeApp;
     let replies = exchange(root.path(), &app, &[
         json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}),
     ]);
@@ -292,19 +281,11 @@ fn link_stays_the_default_and_is_unchanged() {
         ],
         "isError": false,
     });
-    let app = FakeApp::answering(Ok(true));
+    let app = FakeApp;
     let default = call(root.path(), &app, json!({"id": id}));
     assert_eq!(default.to_string(), expected.to_string());
     let explicit = call(root.path(), &app, json!({"id": id, "delivery": "link"}));
     assert_eq!(explicit.to_string(), expected.to_string());
-    let approval = ControlRequest::AuthorizeShare {
-        client: "pi".into(),
-        recording_id: id.clone(),
-        recording_title: "Voice note".into(),
-        content: ShareContent::Audio,
-        detail: "microphone audio file of \"Voice note\"".into(),
-    };
-    assert_eq!(*app.requests.borrow(), vec![approval.clone(), approval]);
 }
 
 #[test]
@@ -314,7 +295,7 @@ fn inline_returns_an_exact_16khz_mono_clip_of_the_range() {
     let signal = |t: f32| if t < 2.0 { 0.0 } else { tone(t) };
     let narration = pcm16_wav(48_000, 2, &samples(48_000, 2, 5.0, signal));
     let id = audio_recording(root.path(), 5, Some(&narration), None);
-    let app = FakeApp::answering(Ok(true));
+    let app = FakeApp;
 
     let result = call(root.path(), &app, json!({"id": id, "from_ms": 1_000, "to_ms": 3_000, "delivery": "inline"}));
     let clip = inline_samples(&result);
@@ -332,14 +313,6 @@ fn inline_returns_an_exact_16khz_mono_clip_of_the_range() {
              16 kHz mono 16-bit WAV, {bytes} bytes."
         )
     );
-    assert_eq!(*app.requests.borrow(), vec![ControlRequest::AuthorizeShare {
-        client: "pi".into(),
-        recording_id: id.clone(),
-        recording_title: "Voice note".into(),
-        content: ShareContent::Audio,
-        detail: "microphone audio clip of \"Voice note\" from 00:01.000 to 00:03.000 (about 63 KB, inline 16 kHz mono WAV)"
-            .into(),
-    }]);
 }
 
 #[test]
@@ -347,7 +320,7 @@ fn inline_reads_float_tracks_at_other_rates_and_defaults_to_the_whole_short_reco
     let root = TempRoot::new();
     let system = float_wav(44_100, 1, &samples(44_100, 1, 1.5, |t| 0.5 * tone(t)));
     let id = audio_recording(root.path(), 1, None, Some(&system));
-    let app = FakeApp::answering(Ok(true));
+    let app = FakeApp;
 
     // Recording duration is 1 s: the default range is [0, 1000).
     let result = call(root.path(), &app, json!({"id": id, "track": "system", "delivery": "inline"}));
@@ -360,11 +333,11 @@ fn inline_reads_float_tracks_at_other_rates_and_defaults_to_the_whole_short_reco
 }
 
 #[test]
-fn inline_cap_and_bad_ranges_fail_before_approval() {
+fn inline_cap_and_bad_ranges_fail() {
     let root = TempRoot::new();
     let narration = pcm16_wav(16_000, 1, &samples(16_000, 1, 1.0, tone));
     let id = audio_recording(root.path(), 90, Some(&narration), None);
-    let app = FakeApp::answering(Ok(true));
+    let app = FakeApp;
     let cases = [
         (
             json!({"id": id, "delivery": "inline", "from_ms": 0, "to_ms": 60_001}),
@@ -393,23 +366,21 @@ fn inline_cap_and_bad_ranges_fail_before_approval() {
     // Exactly 60 s is allowed.
     let ok = call(root.path(), &app, json!({"id": id, "delivery": "inline", "from_ms": 30_000, "to_ms": 90_000}));
     assert_eq!(inline_samples(&ok).len(), 960_000);
-    assert_eq!(app.requests.borrow().len(), 1, "only the valid call asked the user");
 }
 
 #[test]
-fn inline_rejects_an_unsupported_wav_before_approval() {
+fn inline_rejects_an_unsupported_wav() {
     let root = TempRoot::new();
     let mut narration = wav_header(1, 1, 16_000, 24, 300);
     narration.extend(std::iter::repeat_n(0u8, 300));
     let id = audio_recording(root.path(), 1, Some(&narration), None);
-    let app = FakeApp::answering(Ok(true));
+    let app = FakeApp;
     let result = call(root.path(), &app, json!({"id": id, "delivery": "inline"}));
     assert_eq!(result["isError"], true, "{result}");
     assert_eq!(
         text_of(&result),
         "The microphone audio track is not a WAV this server can cut (16-bit PCM or 32-bit float)."
     );
-    assert!(app.requests.borrow().is_empty());
 }
 
 #[test]
@@ -418,7 +389,7 @@ fn auto_never_infers_audio_capability_from_client_identity() {
     let narration = pcm16_wav(48_000, 2, &samples(48_000, 2, 3.0, tone));
     let id = audio_recording(root.path(), 3, Some(&narration), None);
     let args = json!({"id": id, "from_ms": 500, "to_ms": 1_500, "delivery": "auto"});
-    let app = FakeApp::answering(Ok(true));
+    let app = FakeApp;
 
     let gemini = call_as(root.path(), &app, GEMINI_CLI, "get_audio", args.clone());
     let other = call_as(root.path(), &app, "pi", "get_audio", args.clone());
@@ -441,17 +412,6 @@ fn auto_never_infers_audio_capability_from_client_identity() {
         "id": id, "from_ms": 500, "to_ms": 1_500, "delivery": "inline"
     }));
     assert_eq!(inline_samples(&inline).len(), 16_000);
-    let details: Vec<String> = app.requests.borrow().iter().map(|r| match r {
-        ControlRequest::AuthorizeShare { content: ShareContent::Audio, detail, .. } => detail.clone(),
-        other => panic!("{other:?}"),
-    }).collect();
-    assert_eq!(details, [
-        "microphone audio file of \"Voice note\"",
-        "microphone audio file of \"Voice note\"",
-        "microphone audio file of \"Voice note\"",
-        "microphone audio file of \"Voice note\"",
-        "microphone audio clip of \"Voice note\" from 00:00.500 to 00:01.500 (about 32 KB, inline 16 kHz mono WAV)",
-    ]);
 }
 
 #[test]
@@ -477,7 +437,7 @@ fn auto_falls_back_to_the_link_without_a_range_or_over_the_cap() {
         .to_string()
     };
     let base = format!("Audio (microphone) of \"Voice note\" (01:30.000, {size} bytes): {uri}");
-    let app = FakeApp::answering(Ok(true));
+    let app = FakeApp;
 
     let missing = call_as(root.path(), &app, GEMINI_CLI, "get_audio", json!({"id": id, "delivery": "auto"}));
     assert_eq!(missing.to_string(), link(base.clone()));
@@ -500,43 +460,8 @@ fn auto_falls_back_to_the_link_without_a_range_or_over_the_cap() {
     let result = call_as(short_root.path(), &app, GEMINI_CLI, "get_audio", json!({"id": short, "delivery": "auto"}));
     assert_eq!(kinds(&result), vec!["text", "resource_link"], "{result}");
 
-    // Every fallback asked for the link, never for a clip.
-    let details: Vec<String> = app
-        .requests
-        .borrow()
-        .iter()
-        .map(|r| match r {
-            ControlRequest::AuthorizeShare { content: ShareContent::Audio, detail, .. } => detail.clone(),
-            other => panic!("{other:?}"),
-        })
-        .collect();
-    assert_eq!(details, vec!["microphone audio file of \"Voice note\""; 4]);
-
     // Explicit inline stays strict.
-    let strict = FakeApp::answering(Ok(true));
-    let result = call_as(root.path(), &strict, GEMINI_CLI, "get_audio", json!({"id": id, "delivery": "inline"}));
+    let result = call_as(root.path(), &app, GEMINI_CLI, "get_audio", json!({"id": id, "delivery": "inline"}));
     assert_eq!(result["isError"], true, "{result}");
     assert!(text_of(&result).starts_with("Inline audio is limited to 60000 ms per call"), "{result}");
-    assert!(strict.requests.borrow().is_empty());
-}
-
-#[test]
-fn declined_inline_audio_discloses_nothing() {
-    let root = TempRoot::new();
-    let narration = pcm16_wav(48_000, 2, &samples(48_000, 2, 2.0, tone));
-    let id = audio_recording(root.path(), 2, Some(&narration), None);
-    for answer in [Ok(false), Err("pipe not found".to_string())] {
-        let app = FakeApp::answering(answer);
-        let result = call_as(root.path(), &app, GEMINI_CLI, "get_audio", json!({"id": id, "delivery": "inline", "to_ms": 1_000}));
-        assert_eq!(result["isError"], true, "{result}");
-        assert_eq!(kinds(&result), vec!["text"], "{result}");
-        assert!(!result.to_string().contains("\"data\""), "{result}");
-        assert!(!result.to_string().contains("narration.wav"), "{result}");
-        assert!(text_of(&result).contains("Nothing was disclosed."), "{result}");
-        assert_eq!(app.requests.borrow().len(), 1);
-        assert!(matches!(
-            &app.requests.borrow()[0],
-            ControlRequest::AuthorizeShare { content: ShareContent::Audio, client, .. } if client == GEMINI_CLI
-        ));
-    }
 }

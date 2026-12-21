@@ -3,7 +3,7 @@ name = "recorder-mcp"
 version = "0.4.0"
 edition = "2024"
 publish = false
-description = "MCP stdio server exposing the local ContextClip recording library with per-call user approval"
+description = "MCP stdio server exposing the local ContextClip recording library over local stdio"
 
 [[bin]]
 name = "contextclip-mcp"

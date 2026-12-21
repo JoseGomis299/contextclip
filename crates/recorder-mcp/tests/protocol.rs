@@ -379,7 +379,7 @@ fn list_and_latest_describe_finalized_recordings_newest_first() {
     assert_eq!(latest["structuredContent"]["recording"]["id"], newer.to_string());
     let one = call(root.path(), &app, "get_recording", json!({"id": demo.to_string()}));
     assert_eq!(one["structuredContent"]["recording"]["title"], "Checkout walkthrough");
-    assert!(app.requests.borrow().is_empty(), "metadata needs no approval");
+    assert!(app.requests.borrow().is_empty(), "metadata needs no app control");
 }
 
 #[test]
@@ -448,37 +448,10 @@ fn invalid_or_path_like_ids_are_tool_errors_that_touch_nothing() {
 }
 
 #[test]
-fn declined_or_unreachable_approval_discloses_no_transcript_text() {
+fn transcript_returns_without_app_control_and_filters_to_the_range() {
     let root = TempRoot::new();
     let (_library, id) = demo_library(root.path());
-    let declined = FakeApp::answering(Ok(false));
-    let result = call(root.path(), &declined, "get_transcript", json!({"id": id.to_string()}));
-    assert_eq!(result["isError"], true);
-    assert!(text_of(&result).contains("declined"), "{result}");
-    for spoken in ["BANANA", "cart", "payment"] {
-        assert!(!result.to_string().contains(spoken), "leaked {spoken}: {result}");
-    }
-    let asked = declined.requests.borrow();
-    assert_eq!(asked.len(), 1);
-    let ControlRequest::AuthorizeShare { client, recording_id, content, .. } = &asked[0] else {
-        panic!("{:?}", asked[0]);
-    };
-    assert_eq!((client.as_str(), recording_id.as_str()), ("pi", id.to_string().as_str()));
-    assert_eq!(*content, recorder_mcp::ShareContent::Transcript);
-
-    let offline = FakeApp::answering(Err("pipe not found".to_string()));
-    let result = call(root.path(), &offline, "get_transcript", json!({"id": id.to_string()}));
-    assert_eq!(result["isError"], true);
-    assert!(text_of(&result).contains("could not be reached"), "{result}");
-    assert!(!text_of(&result).contains("pipe not found"), "control details stay in the log: {result}");
-    assert!(!result.to_string().contains("BANANA"), "{result}");
-}
-
-#[test]
-fn approved_transcript_returns_only_segments_overlapping_the_range() {
-    let root = TempRoot::new();
-    let (_library, id) = demo_library(root.path());
-    let app = FakeApp::answering(Ok(true));
+    let app = FakeApp::answering(Err("pipe unavailable".into()));
     let ranged = call(root.path(), &app, "get_transcript", json!({"id": id.to_string(), "from_ms": 8_000, "to_ms": 13_000}));
     assert_eq!(ranged["isError"], false, "{ranged}");
     let body: Value = serde_json::from_str(&text_of(&ranged)).unwrap();
@@ -494,11 +467,11 @@ fn approved_transcript_returns_only_segments_overlapping_the_range() {
 
     let backwards = call(root.path(), &app, "get_transcript", json!({"id": id.to_string(), "from_ms": 5_000, "to_ms": 5_000}));
     assert_eq!(backwards["isError"], true);
-    assert_eq!(app.requests.borrow().len(), 2, "invalid ranges are rejected before asking");
+    assert!(app.requests.borrow().is_empty());
 }
 
 #[test]
-fn approved_transcript_skips_invalid_intervals_without_changing_the_archive() {
+fn transcript_skips_invalid_intervals_without_changing_the_archive() {
     let root = TempRoot::new();
     let library = Library::open(root.path()).unwrap();
     let id = finalized(&library, "Range controls", 5);
@@ -532,17 +505,7 @@ fn approved_transcript_skips_invalid_intervals_without_changing_the_archive() {
             "isError": false,
         }));
     }
-    let approvals: Vec<_> = ["from 00:01.000 to 00:03.000", "from 00:01.000 to the end"]
-        .into_iter()
-        .map(|range| ControlRequest::AuthorizeShare {
-            client: "pi".into(),
-            recording_id: id.to_string(),
-            recording_title: "Range controls".into(),
-            content: recorder_mcp::ShareContent::Transcript,
-            detail: format!("transcript of \"Range controls\" {range}"),
-        })
-        .collect();
-    assert_eq!(*app.requests.borrow(), approvals);
+    assert!(app.requests.borrow().is_empty());
     assert_eq!(library.transcript(id).unwrap(), Some(transcript));
 }
 
@@ -605,30 +568,16 @@ fn transcript_pages_return_every_overlapping_segment_exactly_once() {
         .map(|s| (s.start_ms, source(s), s.text.split(' ').take(2).collect::<Vec<_>>().join(" ")))
         .collect();
     assert_eq!(seen, wanted);
-    assert_eq!(app.requests.borrow().len(), next_pages.len());
+    assert!(app.requests.borrow().is_empty());
 }
 
 #[test]
-fn screenshots_and_video_are_shared_only_when_approved() {
+fn screenshots_and_video_are_available_without_app_control() {
     let root = TempRoot::new();
     let (_library, id) = demo_library(root.path());
     std::fs::write(recorder_library::RecordingPackage::new(root.path(), id).video(), b"mp4").unwrap();
 
-    let declined = FakeApp::answering(Ok(false));
-    for (tool, args) in [
-        ("get_screenshot", json!({"id": id.to_string(), "number": 1})),
-        ("get_video", json!({"id": id.to_string()})),
-        ("get_frames", json!({"id": id.to_string(), "from_ms": 0, "to_ms": 10_000, "count": 2})),
-    ] {
-        let result = call(root.path(), &declined, tool, args);
-        assert_eq!(result["isError"], true, "{tool}: {result}");
-        let kinds: Vec<&str> = result["content"].as_array().unwrap().iter().map(|c| c["type"].as_str().unwrap()).collect();
-        assert_eq!(kinds, vec!["text"], "{tool}: {result}");
-        assert!(!result.to_string().contains("video.mp4"), "{tool}: {result}");
-    }
-    assert_eq!(declined.requests.borrow().len(), 3);
-
-    let app = FakeApp::answering(Ok(true));
+    let app = FakeApp::answering(Err("pipe unavailable".into()));
     let shot = call(root.path(), &app, "get_screenshot", json!({"id": id.to_string(), "number": 1}));
     let image = shot["content"].as_array().unwrap().iter().find(|c| c["type"] == "image").unwrap().clone();
     assert_eq!(image["mimeType"], "image/png");
@@ -645,16 +594,19 @@ fn screenshots_and_video_are_shared_only_when_approved() {
 
     let too_many = call(root.path(), &app, "get_frames", json!({"id": id.to_string(), "from_ms": 0, "to_ms": 10_000, "count": 33}));
     assert_eq!(too_many["isError"], true);
-    assert_eq!(app.requests.borrow().len(), 2, "count is validated before asking");
+    assert!(app.requests.borrow().is_empty());
 }
 
 #[test]
-fn start_recording_reports_the_users_answer_and_fails_closed() {
+fn start_recording_reports_the_apps_answer_and_fails_closed() {
     let root = TempRoot::new();
     let accepted = FakeApp::answering(Ok(true));
     let result = call(root.path(), &accepted, "start_recording", json!({"description": "the checkout bug"}));
     assert_eq!(result["isError"], false);
-    assert_eq!(result["structuredContent"]["accepted"], true);
+    assert_eq!(result["structuredContent"], json!({
+        "accepted": true,
+        "message": "The app is recording. Once it is stopped, use get_latest_recording.",
+    }));
     assert_eq!(*accepted.requests.borrow(), vec![ControlRequest::RequestRecording {
         client: "pi".to_string(),
         description: "the checkout bug".to_string(),
@@ -663,12 +615,18 @@ fn start_recording_reports_the_users_answer_and_fails_closed() {
     let declined = FakeApp::answering(Ok(false));
     let result = call(root.path(), &declined, "start_recording", json!({"description": "x"}));
     assert_eq!(result["isError"], false);
-    assert_eq!(result["structuredContent"]["accepted"], false);
+    assert_eq!(result["structuredContent"], json!({
+        "accepted": false,
+        "message": "The app did not start a recording.",
+    }));
 
     let offline = FakeApp::answering(Err("app not found".to_string()));
     let result = call(root.path(), &offline, "start_recording", json!({"description": "x"}));
     assert_eq!(result["isError"], true);
-    assert!(text_of(&result).contains("could not be reached"), "{result}");
+    assert_eq!(
+        text_of(&result),
+        "Could not request a recording: the ContextClip app could not be reached (details are in the server log). No recording was started."
+    );
     assert!(!text_of(&result).contains("app not found"), "control details stay in the log: {result}");
 }
 
@@ -1012,7 +970,7 @@ fn prompts_list_and_get_expose_self_contained_review_guide() {
 }
 
 #[test]
-fn get_events_requires_approval_validates_before_asking_and_pages_cleanly() {
+fn get_events_validates_and_pages_without_app_control() {
     use recorder_library::{InputEvent, InputEventKind, InputLog, MouseButtonKind};
 
     let root = TempRoot::new();
@@ -1034,23 +992,12 @@ fn get_events_requires_approval_validates_before_asking_and_pages_cleanly() {
     let meta = call(root.path(), &FakeApp::answering(Ok(false)), "get_recording", json!({"id": id.to_string()}));
     assert_eq!(meta["structuredContent"]["recording"]["events"], "available");
 
-    // Bad range fails before asking the user.
-    let declined = FakeApp::answering(Ok(false));
-    let bad = call(root.path(), &declined, "get_events", json!({"id": id.to_string(), "from_ms": 99_999}));
+    let app = FakeApp::answering(Err("pipe unavailable".into()));
+    let bad = call(root.path(), &app, "get_events", json!({"id": id.to_string(), "from_ms": 99_999}));
     assert_eq!(bad["isError"], true);
-    assert!(declined.requests.borrow().is_empty());
+    assert!(app.requests.borrow().is_empty());
 
-    // Declined approval discloses nothing.
-    let refused = call(root.path(), &declined, "get_events", json!({"id": id.to_string()}));
-    assert_eq!(refused["isError"], true);
-    assert_eq!(declined.requests.borrow().len(), 1);
-    assert!(matches!(
-        &declined.requests.borrow()[0],
-        ControlRequest::AuthorizeShare { content: recorder_mcp::ShareContent::Events, .. }
-    ));
-
-    // Approved paging returns every event in range and clears cursor after the last page.
-    let app = FakeApp::answering(Ok(true));
+    // Paging returns every event in range and clears the cursor after the last page.
     let mut server = Server::new(root.path(), &app);
     let mut run_call = |args: Value| -> Value {
         let line = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "get_events", "arguments": args}});
@@ -1075,6 +1022,7 @@ fn get_events_requires_approval_validates_before_asking_and_pages_cleanly() {
     // Re-reading from 0 after finishing starts cleanly from the beginning (cursor cleared).
     let fresh = run_call(json!({"id": id.to_string(), "from_ms": 0}));
     assert_eq!(fresh["events"][0]["at_ms"], 0);
+    assert!(app.requests.borrow().is_empty());
 }
 
 #[test]
@@ -1149,34 +1097,24 @@ fn audio_only_recording_reports_audio_media_serves_get_audio_and_refuses_video_t
     assert_eq!(meta["structuredContent"]["recording"]["media"], "audio");
     assert_eq!(meta["structuredContent"]["recording"]["audio_files"], json!(["narration.wav", "system.wav"]));
 
-    // Video tools fail before asking approval on audio-only recordings.
-    let declined = FakeApp::answering(Ok(false));
-    let no_vid = call(root.path(), &declined, "get_video", json!({"id": id}));
+    // Video tools fail on audio-only recordings.
+    let app = FakeApp::answering(Err("pipe unavailable".into()));
+    let no_vid = call(root.path(), &app, "get_video", json!({"id": id}));
     assert_eq!(no_vid["isError"], true);
     assert!(text_of(&no_vid).contains("audio-only"));
-    let no_frames = call(root.path(), &declined, "get_frames", json!({"id": id, "from_ms": 0, "to_ms": 5000}));
+    let no_frames = call(root.path(), &app, "get_frames", json!({"id": id, "from_ms": 0, "to_ms": 5000}));
     assert_eq!(no_frames["isError"], true);
     assert!(text_of(&no_frames).contains("audio-only"));
-    assert!(declined.requests.borrow().is_empty(), "video tools must fail before approval");
-
-    // get_audio requires approval and returns resource_link for narration.wav / system.wav.
-    let refused = call(root.path(), &declined, "get_audio", json!({"id": id}));
-    assert_eq!(refused["isError"], true);
-    assert!(matches!(
-        &declined.requests.borrow()[0],
-        ControlRequest::AuthorizeShare { content: recorder_mcp::ShareContent::Audio, .. }
-    ));
-
-    let approved = FakeApp::answering(Ok(true));
-    let mic = call(root.path(), &approved, "get_audio", json!({"id": id}));
+    let mic = call(root.path(), &app, "get_audio", json!({"id": id}));
     let link = mic["content"].as_array().unwrap().iter().find(|c| c["type"] == "resource_link").unwrap();
     assert_eq!(link["name"], "narration.wav");
     assert_eq!(link["mimeType"], "audio/wav");
 
-    let sys = call(root.path(), &approved, "get_audio", json!({"id": id, "track": "system"}));
+    let sys = call(root.path(), &app, "get_audio", json!({"id": id, "track": "system"}));
     let sys_link = sys["content"].as_array().unwrap().iter().find(|c| c["type"] == "resource_link").unwrap();
     assert_eq!(sys_link["name"], "system.wav");
     assert_eq!(sys_link["mimeType"], "audio/wav");
+    assert!(app.requests.borrow().is_empty());
 }
 
 #[test]
@@ -1218,7 +1156,7 @@ fn missing_video_file_on_video_recording_is_not_mislabeled_as_audio_only() {
 }
 
 #[test]
-fn get_frames_rejects_invalid_format_before_approval_and_advertises_format_schema() {
+fn get_frames_rejects_invalid_format_and_advertises_format_schema() {
     let root = TempRoot::new();
     let (_library, id) = demo_library(root.path());
     std::fs::write(recorder_library::RecordingPackage::new(root.path(), id).video(), b"mp4").unwrap();
@@ -1248,7 +1186,7 @@ fn get_frames_rejects_invalid_format_before_approval_and_advertises_format_schem
         assert_eq!(res["isError"], true, "format={bad}: {res}");
         assert_eq!(text_of(&res), "`format` must be \"png\" or \"jpeg\"");
     }
-    assert!(app.requests.borrow().is_empty(), "invalid format must fail before approval");
+    assert!(app.requests.borrow().is_empty(), "invalid format must not dispatch to app control");
 }
 
 #[cfg(windows)]

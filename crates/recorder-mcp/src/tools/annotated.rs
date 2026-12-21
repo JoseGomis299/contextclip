@@ -34,16 +34,16 @@ pub(super) fn definitions() -> [Value; 3] {
     });
     [
         tool("start_annotated_capture",
-            "Start an annotated screenshot or live video. The Windows app asks for approval unless unattended annotated capture is enabled on that PC. Returns a session_id if capture starts.",
+            "Start an annotated screenshot or live video in the Windows app without a confirmation prompt. Returns a session_id if capture starts.",
             json!({"kind": {"type": "string", "enum": ["screenshot", "video"]}, "description": {
                 "type": "string", "minLength": 1, "maxLength": 500,
-                "description": "Nonblank purpose shown to the user; no control characters.",
+                "description": "Nonblank purpose of the capture; no control characters.",
             }}), &["kind", "description"]),
         tool("add_capture_annotation",
-            "Add a stroke, arrow or text to an approved capture before saving a screenshot or while recording video.",
+            "Add a stroke, arrow or text to an active capture before saving a screenshot or while recording video.",
             json!({"session_id": session_id, "annotation": annotation}), &["session_id", "annotation"]),
         tool("finish_annotated_capture",
-            "Save the approved annotated capture. Returns only recording metadata; get_screenshot or get_video requires separate approval.",
+            "Save the active annotated capture. Returns only recording metadata; use get_screenshot or get_video to read the saved media.",
             json!({"session_id": session_id}), &["session_id"]),
     ]
 }

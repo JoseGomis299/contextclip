@@ -49,27 +49,21 @@ fn call(s:&mut Server<impl AppControl>, name:&str,args:Value)->Value { exchange(
 fn text(v:&Value)->&str { v["content"][0]["text"].as_str().unwrap() }
 fn error_message(v:&Value)->&str { assert_eq!(v["isError"],true,"{v}"); text(v) }
 fn no_library_disclosure(v:&Value) { let rendered=v.to_string(); for bad in [SENTINEL,"video.mp4","transcript.json","file:","resource_link","\"type\":\"image\"","verifier-t5-"] { assert!(!rendered.contains(bad), "leaked {bad}: {rendered}"); } }
-fn content_cases(f:&Fixture)->[(&'static str,Value);4] { let id=f.id.to_string(); [ ("get_transcript",f.args()), ("get_screenshot",json!({"id":id,"number":1})), ("get_frames",json!({"id":id,"from_ms":0,"to_ms":10_000,"count":8})), ("get_video",f.args()) ] }
-
 #[test]
-fn denied_content_and_review_invariants() {
+fn local_media_and_review_invariants() {
     let f=Fixture::new("gate");
     let beyond=f.lib.create_recording(NewRecording { title:"NOT FINALIZED".into(), source:"Window".into(), audio:vec![] }).unwrap();
     let app=App::new(false);
     let mut s=Server::new(&f.root,&app);
     let before=f.state();
-    for (name,args) in content_cases(&f) {
-        let r=call(&mut s,name,args); eprintln!("{name} declined: {}",error_message(&r));
-        assert!(text(&r).contains("The user declined to share")); no_library_disclosure(&r); assert_eq!(before,f.state());
-    }
     let r=call(&mut s,"start_recording",json!({"description":"Do not start this"}));
     assert_eq!(r["structuredContent"]["accepted"],false); assert_eq!(before,f.state());
-    assert_eq!(app.calls.borrow().len(),5);
+    assert_eq!(app.calls.borrow().len(),1);
     let list=call(&mut s,"list_recordings",json!({})); no_library_disclosure(&list); assert_eq!(list["structuredContent"]["recordings"].as_array().unwrap().len(),1); assert_eq!(before,f.state());
     let latest=call(&mut s,"get_latest_recording",json!({})); no_library_disclosure(&latest); assert_eq!(latest["structuredContent"]["recording"]["id"],f.id.to_string()); assert_ne!(f.id,beyond.id()); assert_eq!(before,f.state());
     let one=call(&mut s,"get_recording",f.args()); no_library_disclosure(&one); assert_eq!(one["structuredContent"]["recording"]["screenshots"][0],json!({"number":1,"media_time_ms":15000,"region":{"x":4,"y":7,"width":120,"height":80}})); assert_eq!(before,f.state());
     let hit=call(&mut s,"search_recordings",json!({"query":SENTINEL})); no_library_disclosure(&hit); assert_eq!(hit["structuredContent"]["hits"][0]["field"],"transcript"); assert_eq!(hit["structuredContent"]["hits"][0]["media_time_ms"],9000); assert_eq!(before,f.state());
-    assert_eq!(app.calls.borrow().len(),5);
+    assert_eq!(app.calls.borrow().len(),1);
     let id=f.id.to_string();
     let rejected=call(&mut s,"save_review",json!({"id":id,"summary":"bad","key_moments":[{"at_ms":30001,"note":"past end"}]})); assert_eq!(error_message(&rejected),"key moment at 30001 ms is after the end of the recording (30000 ms)"); assert_eq!(before,f.state());
     for idx in 1..=2 {
@@ -80,11 +74,10 @@ fn denied_content_and_review_invariants() {
         assert!(saved["structuredContent"]["created_at_ms"].as_u64().unwrap()>0);
     }
     let before=f.state(); let found=call(&mut s,"search_recordings",json!({"query":"saved summary 2"})); assert_eq!(found["structuredContent"]["hits"][0]["snippet"],"saved summary 2"); assert_eq!(before,f.state());
-    let approved=App::new(true); let mut a=Server::new(&f.root,&approved);
-    let shot=call(&mut a,"get_screenshot",json!({"id":id,"number":1})); assert_eq!(shot["content"][1]["type"],"image"); assert!(text(&shot).contains("00:15.000 (15000 ms); region x=4 y=7 120x80")); assert_eq!(before,f.state());
-    let video=call(&mut a,"get_video",f.args()); assert!(video["content"][1]["uri"].as_str().unwrap().ends_with(&format!("/{id}/video.mp4"))); assert_eq!(before,f.state());
-    let transcript=call(&mut a,"get_transcript",f.args()); assert!(text(&transcript).contains(SENTINEL)); assert_eq!(before,f.state());
-    assert_eq!(approved.calls.borrow().len(),3);
+    let shot=call(&mut s,"get_screenshot",json!({"id":id,"number":1})); assert_eq!(shot["content"][1]["type"],"image"); assert!(text(&shot).contains("00:15.000 (15000 ms); region x=4 y=7 120x80")); assert_eq!(before,f.state());
+    let video=call(&mut s,"get_video",f.args()); assert!(video["content"][1]["uri"].as_str().unwrap().ends_with(&format!("/{id}/video.mp4"))); assert_eq!(before,f.state());
+    let transcript=call(&mut s,"get_transcript",f.args()); assert!(text(&transcript).contains(SENTINEL)); assert_eq!(before,f.state());
+    assert_eq!(app.calls.borrow().len(),1);
 }
 #[test]
 fn unavailable_control_errors_do_not_disclose_a_local_path() {
@@ -92,14 +85,13 @@ fn unavailable_control_errors_do_not_disclose_a_local_path() {
     let absent_app=f.root.join("ABSENT-APP-FIXTURE.exe");
     let pipe=PipeControl::new(f.root.join("ABSENT-PIPE-FIXTURE").to_string_lossy(),Some(absent_app));
     let mut s=Server::new(&f.root,pipe);
-    let mut leaked=Vec::new();
-    for (name,args) in content_cases(&f).into_iter().chain([("start_recording",json!({"description":"do not record"}))]) {
-        let r=call(&mut s,name,args); let msg=error_message(&r); eprintln!("{name} offline: {msg}");
-        assert!(!r.to_string().contains(SENTINEL) && !r.to_string().contains("resource_link") && !r.to_string().contains("\"type\":\"image\""));
-        assert_eq!(f.state(),before);
-        if msg.contains("ABSENT-APP-FIXTURE.exe") || msg.contains("ABSENT-PIPE-FIXTURE") { leaked.push(name); }
+    let r=call(&mut s,"start_recording",json!({"description":"do not record"}));
+    let msg=error_message(&r);
+    no_library_disclosure(&r);
+    for marker in ["ABSENT-APP-FIXTURE.exe", "ABSENT-PIPE-FIXTURE"] {
+        assert!(!msg.contains(marker), "control path leaked: {msg}");
     }
-    assert!(leaked.is_empty(),"local path exposed by {leaked:?}");
+    assert_eq!(f.state(),before);
 }
 
 #[test]
@@ -112,7 +104,7 @@ fn damaged_metadata_errors_do_not_disclose_a_local_path() {
 }
 
 #[test]
-fn invalid_inputs_fail_before_approval_or_storage() {
+fn invalid_inputs_fail_without_control_or_storage() {
     let f=Fixture::new("validation"); let before=f.state(); let app=App::new(true); let mut s=Server::new(&f.root,&app);
     let id=f.id.to_string();
     let id_cases=[("get_recording",json!({"id":"../outside"})),("get_transcript",json!({"id":""})),("get_video",json!({"id":"abcdef"})),("get_screenshot",json!({"id":"folder/outside","number":1})),("get_frames",json!({"id":"../outside","from_ms":0,"to_ms":10})),("save_review",json!({"id":"../outside","summary":"no"}))];
@@ -133,12 +125,12 @@ fn invalid_inputs_fail_before_approval_or_storage() {
 }
 
 #[test]
-fn huge_ranges_are_rejected_before_authorization() {
+fn huge_ranges_are_rejected_without_control() {
     let f=Fixture::new("ranges"); let before=f.state(); let app=App::new(false); let mut s=Server::new(&f.root,&app); let id=f.id.to_string();
     let t=call(&mut s,"get_transcript",json!({"id":id,"from_ms":0,"to_ms":u64::MAX})); assert_eq!(before,f.state());
     let v=call(&mut s,"get_frames",json!({"id":id,"from_ms":0,"to_ms":u64::MAX,"count":1})); assert_eq!(before,f.state());
     eprintln!("oversized transcript and frame responses: {t} | {v}");
-    assert!(app.calls.borrow().is_empty(),"out-of-domain ranges went to approval: {:?}",app.calls.borrow());
+    assert!(app.calls.borrow().is_empty(),"out-of-domain ranges went to app control: {:?}",app.calls.borrow());
 }
 
 #[test]
@@ -185,7 +177,7 @@ fn transcript_equal_time_paging_makes_progress() {
     assert_eq!(first["truncated"],true); assert_eq!(first["segments"][0]["source"],"microphone");
     let next=call(&mut s,"get_transcript",json!({"id":f.id.to_string(),"from_ms":first["next_from_ms"]})); let next:Value=serde_json::from_str(text(&next)).unwrap();
     eprintln!("cursor={} then {}, sources={} then {}",first["next_from_ms"],next["next_from_ms"],first["segments"][0]["source"],next["segments"][0]["source"]);
-    assert_eq!(before,f.state()); assert_eq!(app.calls.borrow().len(),2);
+    assert_eq!(before,f.state()); assert!(app.calls.borrow().is_empty());
     assert_eq!(next["segments"][0]["source"],"application","next page repeated a previously emitted segment");
 }
 
