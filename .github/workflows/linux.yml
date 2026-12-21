@@ -1,0 +1,40 @@
+name: Linux
+
+on:
+  push:
+    branches: [main, feat/linux-openclaw]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  linux-x64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Install media tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes ffmpeg
+      - name: Check shell syntax
+        run: |
+          bash -n scripts/install.sh
+          bash -n scripts/package-release.sh
+          bash -n scripts/install.test.sh
+          bash -n scripts/package-release.test.sh
+      - name: Rust workspace tests
+        run: cargo test --locked --workspace -- --skip offline_install_update_and_remove_in_a_disposable_profile
+      - name: Extension tests
+        run: node --test extensions/*/extension.test.ts
+      - name: npm launcher tests
+        run: npm test --prefix packages/npm
+      - name: Packaging smoke tests
+        run: bash scripts/package-release.test.sh
+      - name: Installer bootstrap smoke tests
+        run: bash scripts/install.test.sh

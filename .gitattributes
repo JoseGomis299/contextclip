@@ -1,2 +1,4 @@
-# Auto detect text files and perform LF normalization
+# Keep shell scripts, workflow files and their tests on LF on every checkout.
 * text=auto
+*.sh text eol=lf
+*.yml text eol=lf

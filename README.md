@@ -1,12 +1,12 @@
 # ContextClip
 
-ContextClip is a Windows screen recorder and local MCP server that turns screen activity into reviewable context for AI assistants: annotated captures, clips, frames, transcripts and screenshots.
+ContextClip is a screen recorder and local MCP server that turns screen activity into reviewable context for AI assistants: annotated captures, clips, frames, transcripts and screenshots.
 
 Record with the tray app, annotate while paused or frozen, and stop when the moment is over. Recordings are stored locally. Any connected MCP client can read recordings or start a capture without a confirmation prompt. Connect only clients you trust.
 
 ## Quick start
 
-Requires Windows 11.
+Requires Windows 11 or Linux x64.
 
 ### npm
 
@@ -23,7 +23,17 @@ npm install -g @jose299/contextclip
 contextclip
 ```
 
-The launcher downloads the latest installer from GitHub, verifies its SHA-256 and opens the setup wizard. After installation, `contextclip` is added to your user `PATH` for new terminals.
+The launcher downloads the latest platform installer from GitHub, verifies its SHA-256 and opens the setup wizard. On Windows, `contextclip` is added to your user `PATH` for new terminals. On Linux, the installer links `~/.local/bin/contextclip`; add `~/.local/bin` to your `PATH` if it is not already there.
+
+### Linux bootstrap
+
+Download, verify and run the native Linux installer with explicit unattended flags:
+
+```sh
+curl -fsSL https://github.com/JoseGomis299/contextclip/releases/latest/download/install.sh | bash -s -- --install --clients auto --plugins pi,openclaw --model tiny
+```
+
+Omit `--model` to skip Whisper, or use `--model tiny`, `small`, or `turbo`; Linux downloads use the pinned CPU runtime. The installer supports the same flags as Windows. `scripts/install.sh` requires `curl` or `wget`, `sha256sum`, and `mktemp`. From a terminal, run `bash scripts/install.sh --install --dry-run` to preview with the repository bootstrap script.
 
 ### PowerShell
 
@@ -71,8 +81,8 @@ An agent can install ContextClip without the wizard. Download `contextclip-insta
 
 - `--clients auto` registers the MCP server for the clients detected on the PC. Use an explicit list such as `--clients pi,codex,openclaw` or `--clients none` instead.
 - `--plugins pi` adds the Pi / Gentle Shell extension; `--plugins openclaw` adds the OpenClaw extension. Automation installs no plugin unless asked: request each plugin explicitly, otherwise use `--plugins none` or omit it.
-- `--model turbo` installs Whisper Turbo (`ggml-large-v3-turbo-q5_0.bin`, ~574 MB) with its runtime under `%LOCALAPPDATA%\contextclip\whisper`. `--backend auto` selects CUDA when detected and CPU otherwise; `--model skip` keeps an existing model.
-- `--root PATH` installs under `PATH` instead. `--release-dir PATH` installs from a local `contextclip-windows-x64.zip` and its `.sha256`.
+- `--model turbo` installs Whisper Turbo (`ggml-large-v3-turbo-q5_0.bin`, ~574 MB) with its runtime under `%LOCALAPPDATA%\contextclip\whisper` on Windows or `$XDG_DATA_HOME/contextclip/whisper` (default `~/.local/share/contextclip/whisper`) on Linux. `--backend auto` selects CUDA when detected on Windows and CPU elsewhere; `--model skip` keeps an existing model.
+- `--root PATH` installs under `PATH` instead. `--release-dir PATH` installs from a local `contextclip-windows-x64.zip` or `contextclip-linux-x64.zip` and its `.sha256`.
 
 The installer no longer offers a capture-permission setting. The app ignores the old permission setting and still honors unrelated preferences.
 
@@ -229,7 +239,7 @@ Release executables are `target\release\contextclip.exe` and `target\release\con
 powershell -ExecutionPolicy Bypass -File scripts\package-release.ps1
 ```
 
-The package contains `contextclip-windows-x64.zip`, its `.sha256`, `contextclip-installer.exe` and its `.sha256`. The ZIP includes both Pi and OpenClaw extensions, excluding extension tests.
+On Windows the package contains `contextclip-windows-x64.zip`, its `.sha256`, `contextclip-installer.exe` and its `.sha256`. On Linux, run `bash scripts/package-release.sh`; it writes the equivalent `contextclip-linux-x64.zip`, `contextclip-installer-linux-x64`, their `.sha256` sidecars, and `install.sh`. Both ZIPs include the Pi and OpenClaw extensions, excluding extension tests.
 
 Hardware and OS integration tests are ignored by default:
 

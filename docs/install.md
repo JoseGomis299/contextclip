@@ -28,6 +28,16 @@ With `--root PATH`, the installer puts Whisper in `PATH\whisper` beside `PATH\bi
 
 After an install or update, open a new terminal and run `contextclip` with no arguments to open the same wizard from any working directory. The installer manages its own copy under `%LOCALAPPDATA%\contextclip\command\contextclip.exe` and adds only that directory to the current user's `PATH`, preserving existing entries. This command directory is separate from the recorder executable in `bin`, so the names do not compete. The command opens the installer wizard; it does not start or control a recording. Uninstalling the application keeps the command available for reinstalling or updating; remove the `command` directory and its `PATH` entry manually if you no longer want it.
 
+## Native Linux installer
+
+Download and verify `contextclip-installer-linux-x64` and its `.sha256`, or build it with `cargo build --locked --release -p contextclip-installer`. It uses the same actions, client and plugin flags, release directory, checks, and uninstall behavior as the Windows installer.
+
+- The default root is `$XDG_DATA_HOME/contextclip` when `XDG_DATA_HOME` is absolute, otherwise `~/.local/share/contextclip`. The release asset is `contextclip-linux-x64.zip` and contains `bin/contextclip` and `bin/contextclip-mcp` (mode 0755) plus the Pi and OpenClaw extensions, the shared skill, and `release.json`.
+- `--model tiny|small|turbo` installs the pinned Whisper CPU archive from whisper.cpp v1.9.2, its matching model and Silero VAD under `<root>/whisper`. `--backend auto` chooses CPU on Linux. Automatic CUDA downloads are not provided on Linux; requesting `--backend cuda` fails before installation. Archive extraction needs `/usr/bin/tar` (or `/bin/tar`) and verifies the pinned SHA-256 first. `--model skip` or omitting `--model` skips Whisper.
+- After an install or update, the installer links `~/.local/bin/contextclip` to `<root>/bin/contextclip`. It refuses to overwrite an unrelated command or unsafe directory. It does not edit shell profiles; if `~/.local/bin` is not already on `PATH`, add it there. The link starts the same installed application as Windows' `contextclip` command.
+- `scripts/install.sh` is the checksum-verifying bootstrap. It downloads the standalone Linux installer into `$XDG_CACHE_HOME/contextclip/npm-cache` (default `~/.cache/contextclip/npm-cache`), restricts the cache and executable to the current user, rejects links at the cached path, verifies SHA-256 before execution, and forwards arguments and exit status unchanged. `CONTEXTCLIP_CACHE_DIR` must be an absolute path. `CONTEXTCLIP_RELEASE_BASE_URL` must be HTTPS, or loopback HTTP for local tests.
+- `bash scripts/package-release.sh [--no-build] [--output DIR]` writes `contextclip-linux-x64.zip`, `contextclip-installer-linux-x64`, both `.sha256` files, and `install.sh` into `target/package` by default. It never publishes. The Linux CI workflow runs the Rust workspace, Node extension and npm tests, FFmpeg-backed frame tests, package smoke tests, and installer bootstrap smoke tests on Ubuntu.
+
 ## Legacy PowerShell installer
 
 `scripts/install.ps1` installs ContextClip for the current Windows user and registers it with the AI clients it finds. It runs on Windows PowerShell 5.1 and PowerShell 7+.
@@ -153,6 +163,16 @@ gh release create v0.1.0 target\package\contextclip-windows-x64.zip target\packa
 The installer's default `-Version latest` and the one-command URL both read from `releases/latest/download/`.
 
 ## Tests
+
+On Ubuntu or WSL with Rust, FFmpeg, Node.js, Python 3 and Bash:
+
+```sh
+bash scripts/package-release.test.sh
+bash scripts/install.test.sh
+```
+
+Both shell suites use temporary directories, a temporary loopback fixture server, and synthetic executables; neither downloads a real release or modifies a real profile.
+
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.test.ps1
