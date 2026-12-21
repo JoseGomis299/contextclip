@@ -1,17 +1,17 @@
-//! Windows screen recorder: Windows.Graphics.Capture source frames, overlay
-//! composition and Media Foundation H.264/AAC MP4 encoding. Also keeps the
-//! original single-frame PNG probe. On other platforms, capture requests
-//! return an unsupported error; composition and media types remain usable.
+//! Screen recorder backend: Windows Graphics Capture/Media Foundation,
+//! Linux X11 capture/FFmpeg, and portable overlay composition and media types.
 
 #[cfg_attr(not(windows), allow(dead_code))]
 mod compose;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod media;
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg(windows)]
 mod recorder;
 #[cfg(windows)]
 mod targets;
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(target_os = "linux")))]
 mod unsupported;
 #[cfg(windows)]
 mod writer;
@@ -26,7 +26,13 @@ pub use recorder::{
 pub use recorder_session::RecordingState;
 #[cfg(windows)]
 pub use targets::{monitors, top_level_windows, window_bounds, MonitorInfo, ScreenBounds, WindowInfo};
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub use linux::{
+    monitors, pick_first_frame, pick_target, top_level_windows, window_bounds, CaptureTarget, EncoderInfo,
+    EncoderKind, MonitorInfo, Recorder, RecorderError, RecordingOptions, RecordingReport, ScreenBounds, TrackId,
+    WindowInfo, MAX_VIDEO_BITRATE_BPS, MAX_VIDEO_DIMENSION, MIN_VIDEO_BITRATE_BPS,
+};
+#[cfg(all(not(windows), not(target_os = "linux")))]
 pub use unsupported::{
     monitors, pick_first_frame, pick_target, top_level_windows, window_bounds, CaptureTarget, EncoderInfo,
     EncoderKind, MonitorInfo, Recorder, RecorderError, RecordingOptions, RecordingReport, ScreenBounds, TrackId,

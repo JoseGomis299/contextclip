@@ -3,14 +3,19 @@
 use std::{fs, path::PathBuf, process::Command};
 
 #[test]
-fn probe_and_record_fail_without_reporting_success_or_creating_a_recording() {
+fn missing_x11_display_fails_without_creating_a_recording() {
     let scratch = Command::new("mktemp").arg("-d").output().expect("run mktemp");
     assert!(scratch.status.success());
     let scratch = PathBuf::from(String::from_utf8(scratch.stdout).unwrap().trim_end());
     let output_path = scratch.join("recording.mp4");
     let binary = env!("CARGO_BIN_EXE_recorder-capture");
-    let probe = Command::new(binary).output().expect("run recorder probe");
-    let record = Command::new(binary)
+    let isolated = || {
+        let mut command = Command::new(binary);
+        command.env_remove("DISPLAY").env_remove("WAYLAND_DISPLAY").env_remove("CONTEXTCLIP_FFMPEG");
+        command
+    };
+    let probe = isolated().output().expect("run recorder probe");
+    let record = isolated()
         .arg("record")
         .arg(&output_path)
         .arg("0")
@@ -19,11 +24,12 @@ fn probe_and_record_fail_without_reporting_success_or_creating_a_recording() {
     let files = fs::read_dir(&scratch).unwrap().count();
     fs::remove_dir_all(&scratch).expect("remove test scratch");
 
+    let expected = b"Error: Backend(\"X11 capture requires DISPLAY; Wayland portal capture is not available yet\")\n";
     assert_eq!(files, 0);
     assert_eq!(probe.status.code(), Some(1));
     assert!(probe.stdout.is_empty());
-    assert_eq!(probe.stderr, b"Error: \"screen capture is not available on this platform\"\n");
+    assert_eq!(probe.stderr, expected);
     assert_eq!(record.status.code(), Some(1));
     assert!(record.stdout.is_empty());
-    assert_eq!(record.stderr, b"Error: Unsupported(\"screen capture is not available on this platform\")\n");
+    assert_eq!(record.stderr, expected);
 }

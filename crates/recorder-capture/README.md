@@ -1,4 +1,4 @@
-# recorder-capture: Windows screen recorder
+# recorder-capture: Windows and Linux screen recorder
 
 Standalone crate (own `[workspace]` and `Cargo.lock`) until the parent folds it
 into the root workspace. Windows 10 1903+ with Rust MSVC, Visual Studio C++
@@ -14,6 +14,18 @@ cargo run --manifest-path crates/recorder-capture/Cargo.toml -- record out.mp4 5
 ```
 
 Set `RECORDER_CAPTURE_KEEP=1` to keep the hardware test's MP4 (path printed).
+
+## Linux backend (Wayland and X11)
+
+Linux keeps the same `CaptureTarget`, `Recorder`, overlay, pause/freeze and audio-track API. It needs FFmpeg with `libx264`; X11 also needs `xrandr` and `xwininfo` from the desktop packages.
+
+- **X11** uses FFmpeg `x11grab` as a raw BGRA frame source. `primary_monitor`, `monitors`, `top_level_windows`, `window_bounds`, `for_window`, `for_monitor` and Linux-only `for_region(x, y, width, height)` are supported. A window is captured as its current on-screen rectangle; moving it or covering it changes what is recorded. The rectangle is fixed at start.
+- **Wayland** uses the official `org.freedesktop.portal.ScreenCast` portal and `OpenPipeWireRemote` over the session D-Bus. It needs `python3` with PyGObject (`python3-gi`) and GStreamer's `gst-launch-1.0` with `pipewiresrc` (Ubuntu packages `gir1.2-glib-2.0`, `gstreamer1.0-tools`, `gstreamer1.0-plugins-base`, `gstreamer1.0-plugins-good`, `gstreamer1.0-pipewire`). The portal prompts the user to choose a monitor or window; capture can start only after the compositor authorizes the stream. `for_region` and arbitrary window handles are not available without a portal selection.
+- Selection follows `XDG_SESSION_TYPE=wayland` or a Wayland-only session. Set `CONTEXTCLIP_CAPTURE_BACKEND=x11` to force X11 (including XWayland) or `wayland` to force the portal.
+- `CONTEXTCLIP_FFMPEG` overrides the FFmpeg executable for X11 capture, encoding, muxing and PNG probes. `CONTEXTCLIP_PYTHON` overrides `python3` for the Wayland helper.
+- Captured frames are composed and paced in Rust on the pause-free media clock, then written to a second FFmpeg process (`libx264`, `yuv420p`) through stdin. Audio tracks are written as aligned raw PCM in a private temporary directory beside the output and muxed to AAC at stop. Temporary media is removed on success, error and drop.
+- Frames skipped because encoding was late are filled by repeating the previous frame, preserving media time; `frames_dropped` counts them. Paused intervals emit no frames, and freeze/overlay changes apply to the next encoded frame after resume.
+- Linux records nothing if the first frame is not delivered within 10 seconds. Missing compositor permission, portal denial, FFmpeg/GStreamer failure, or missing dependencies return an explicit error.
 
 ## API
 
