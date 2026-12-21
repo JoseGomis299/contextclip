@@ -1,6 +1,6 @@
 {
   "name": "@jose299/contextclip",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "Setup wizard for ContextClip on Windows and Linux, exposed as the contextclip command.",
   "bin": {
     "contextclip": "bin/contextclip.js"
