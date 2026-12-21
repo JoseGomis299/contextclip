@@ -10,7 +10,7 @@ import test, { type TestContext } from "node:test";
 import { createContextClipExtension } from "./index.ts";
 import { listFinalizedIds, loadRecording, resolveLibraryRoot, waitForNewRecording, waitForTranscript } from "./library.ts";
 import { readAppStatus, waitForProcessing } from "./status.ts";
-import { requestPrune, requestRecording, resolveAppExecutable, type RequestRecordingOptions } from "./pipe.ts";
+import { requestPrune, requestRecording, resolveAppExecutable, resolveControlEndpoint, type RequestRecordingOptions } from "./pipe.ts";
 import {
 	buildStagedRecording,
 	editorPrefillFor,
@@ -34,15 +34,55 @@ test("/rec finds finalized recordings in the recorder's legacy library without m
 	const env = { USERPROFILE: home };
 	const current = path.join(home, "Videos", "ContextClip");
 	const legacy = path.join(home, "Videos", "VideoPrompting");
-	assert.equal(resolveLibraryRoot(env), current);
+	assert.equal(resolveLibraryRoot(env, "win32"), current);
 	const id = "a".repeat(32);
 	writeRecording(legacy, id, { video: true, state: "finalized" });
-	assert.deepEqual(listFinalizedIds(resolveLibraryRoot(env)).map((rec) => rec.id), [id]);
+	assert.deepEqual(listFinalizedIds(resolveLibraryRoot(env, "win32")).map((rec) => rec.id), [id]);
 	assert.equal(fs.existsSync(current), false);
-	assert.equal(resolveLibraryRoot({ ...env, CONTEXTCLIP_LIBRARY: current }), current);
+	assert.equal(resolveLibraryRoot({ ...env, CONTEXTCLIP_LIBRARY: current }, "win32"), current);
 	fs.mkdirSync(current);
-	assert.equal(resolveLibraryRoot(env), current);
+	assert.equal(resolveLibraryRoot(env, "win32"), current);
 	assert.deepEqual(listFinalizedIds(legacy).map((rec) => rec.id), [id]);
+});
+
+test("Windows and POSIX library paths honor explicit and platform defaults", () => {
+	assert.equal(resolveLibraryRoot({ CONTEXTCLIP_LIBRARY: "D:\\recordings" }, "win32"), "D:\\recordings");
+	assert.equal(
+		resolveLibraryRoot({ USERPROFILE: "C:\\Users\\alice" }, "win32"),
+		path.join("C:\\Users\\alice", "Videos", "ContextClip"),
+	);
+	assert.equal(
+		resolveLibraryRoot({ XDG_DATA_HOME: "/run/user/1000/data", HOME: "/home/alice" }, "linux"),
+		path.join("/run/user/1000/data", "contextclip", "recordings"),
+	);
+	assert.equal(resolveLibraryRoot({ HOME: "/home/alice", XDG_DATA_HOME: "relative" }, "linux"), path.join("/home/alice", ".local", "share", "contextclip", "recordings"));
+});
+
+test("IPC selects the Windows named pipe or POSIX Unix socket in contract order", () => {
+	assert.equal(resolveControlEndpoint({}, "win32"), String.raw`\\.\pipe\contextclip-control`);
+	assert.equal(
+		resolveControlEndpoint({ CONTEXTCLIP_CONTROL_SOCKET: "/run/contextclip.sock", XDG_RUNTIME_DIR: "/ignored" }, "linux"),
+		"/run/contextclip.sock",
+	);
+	assert.equal(
+		resolveControlEndpoint({ XDG_RUNTIME_DIR: "/run/user/1000" }, "linux"),
+		path.join("/run/user/1000", "contextclip-control.sock"),
+	);
+	assert.equal(resolveControlEndpoint({}, "linux"), undefined);
+	assert.equal(resolveControlEndpoint({ XDG_RUNTIME_DIR: "relative" }, "linux"), undefined);
+	assert.equal(resolveControlEndpoint({ CONTEXTCLIP_CONTROL_SOCKET: "relative", XDG_RUNTIME_DIR: "/safe" }, "linux"), undefined);
+});
+
+test("executable lookup uses contextclip.exe on Windows and contextclip on POSIX", (t) => {
+	for (const platform of ["win32", "linux"] as const) {
+		const root = makeTempRoot();
+		t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+		const extDir = path.join(root, "extensions", "pi-contextclip");
+		const executable = path.join(root, "target", "release", platform === "win32" ? "contextclip.exe" : "contextclip");
+		fs.mkdirSync(path.dirname(executable), { recursive: true });
+		fs.writeFileSync(executable, "binary");
+		assert.equal(resolveAppExecutable({}, extDir, platform), executable);
+	}
 });
 
 function writeRecording(
@@ -314,11 +354,13 @@ test("bare /rec stages a desktop recording without sending, attaches on Enter, a
 	}
 });
 
-test("requestRecording sends newline-framed JSON with mode over a named pipe and validates reply id", async () => {
+test("requestRecording sends newline-framed JSON with mode over a named pipe and validates reply id", async (t) => {
+	const root = makeTempRoot();
+	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
 	const pipeName =
 		process.platform === "win32"
 			? `\\\\.\\pipe\\vp-pi-ext-test-${process.pid}-${Date.now()}`
-			: path.join(os.tmpdir(), `vp-pi-ext-test-${process.pid}-${Date.now()}.sock`);
+			: path.join(root, "control.sock");
 	const received: Array<Record<string, unknown>> = [];
 
 	const server = net.createServer((socket) => {
@@ -343,6 +385,7 @@ test("requestRecording sends newline-framed JSON with mode over a named pipe and
 	});
 
 	try {
+		if (process.platform !== "win32") fs.chmodSync(pipeName, 0o600);
 		const ok = await requestRecording({
 			pipeName,
 			description: "Voice prompt",
@@ -429,6 +472,7 @@ test("prune sends only id and type to the running app and validates the reply", 
 		server.once("error", reject);
 		server.listen(pipeName, resolve);
 	});
+	if (process.platform !== "win32") fs.chmodSync(pipeName, 0o600);
 	try {
 		const valid = await requestPrune({ pipeName, replyTimeoutMs: 1_000 });
 		assert.deepEqual(valid, { id: valid.id, approved: true, prune: { removed: 1, skipped: 0, failed: 0 } });
@@ -1554,18 +1598,18 @@ test("app lookup falls back to the installed %LOCALAPPDATA% copy after the env v
 	};
 	fs.mkdirSync(extDir, { recursive: true });
 
-	assert.equal(resolveAppExecutable({ LOCALAPPDATA: localAppData }, extDir), undefined);
+	assert.equal(resolveAppExecutable({ LOCALAPPDATA: localAppData }, extDir, "win32"), undefined);
 	touch(installed);
-	assert.equal(resolveAppExecutable({ LOCALAPPDATA: localAppData }, extDir), installed);
-	assert.equal(resolveAppExecutable({}, extDir), undefined);
+	assert.equal(resolveAppExecutable({ LOCALAPPDATA: localAppData }, extDir, "win32"), installed);
+	assert.equal(resolveAppExecutable({}, extDir, "win32"), undefined);
 
 	const repoDebug = path.join(root, "repo", "target", "debug", "contextclip.exe");
 	touch(repoDebug);
-	assert.equal(resolveAppExecutable({ LOCALAPPDATA: localAppData }, extDir), repoDebug);
+	assert.equal(resolveAppExecutable({ LOCALAPPDATA: localAppData }, extDir, "win32"), repoDebug);
 	const configured = path.join(root, "custom", "contextclip.exe");
 	touch(configured);
 	assert.equal(
-		resolveAppExecutable({ LOCALAPPDATA: localAppData, CONTEXTCLIP_APP: configured }, extDir),
+		resolveAppExecutable({ LOCALAPPDATA: localAppData, CONTEXTCLIP_APP: configured }, extDir, "win32"),
 		configured,
 	);
 });
@@ -1584,10 +1628,10 @@ test("app lookup finds the binary next to an extension installed under a custom 
 	};
 	fs.mkdirSync(extDir, { recursive: true });
 	touch(sibling);
-	assert.equal(resolveAppExecutable({ LOCALAPPDATA: localAppData }, extDir), sibling);
+	assert.equal(resolveAppExecutable({ LOCALAPPDATA: localAppData }, extDir, "win32"), sibling);
 	touch(defaultInstall);
-	assert.equal(resolveAppExecutable({ LOCALAPPDATA: localAppData }, extDir), sibling);
+	assert.equal(resolveAppExecutable({ LOCALAPPDATA: localAppData }, extDir, "win32"), sibling);
 	const repoRelease = path.join(installDir, "target", "release", "contextclip.exe");
 	touch(repoRelease);
-	assert.equal(resolveAppExecutable({ LOCALAPPDATA: localAppData }, extDir), repoRelease);
+	assert.equal(resolveAppExecutable({ LOCALAPPDATA: localAppData }, extDir, "win32"), repoRelease);
 });

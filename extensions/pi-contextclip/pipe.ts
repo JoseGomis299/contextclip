@@ -6,6 +6,52 @@ import { fileURLToPath } from "node:url";
 
 export const PIPE_NAME = String.raw`\\.\pipe\contextclip-control`;
 
+const MISSING_ENDPOINT = "Set XDG_RUNTIME_DIR or CONTEXTCLIP_CONTROL_SOCKET to use the Linux control socket.";
+const MAX_LINE_BYTES = 64 * 1024;
+
+function isSocketPath(endpoint: string): boolean {
+	return path.posix.isAbsolute(endpoint) && !endpoint.split("/").includes("..") &&
+		!endpoint.includes("\0") && Buffer.byteLength(endpoint) <= 107;
+}
+
+export function resolveControlEndpoint(
+	env: NodeJS.ProcessEnv = process.env,
+	platform: NodeJS.Platform = process.platform,
+): string | undefined {
+	if (platform === "win32") return PIPE_NAME;
+	const configured = env.CONTEXTCLIP_CONTROL_SOCKET;
+	if (configured) return isSocketPath(configured) ? configured : undefined;
+	const runtime = env.XDG_RUNTIME_DIR;
+	if (!runtime || !isSocketPath(runtime)) return undefined;
+	const endpoint = `${runtime.replace(/\/+$/, "")}/contextclip-control.sock`;
+	return isSocketPath(endpoint) ? path.join(runtime, "contextclip-control.sock") : undefined;
+}
+
+function checkUnixEndpoint(endpoint: string): void {
+	const uid = process.geteuid?.();
+	const unsafeParent = () => new Error("ContextClip control socket requires a user-owned 0700 parent directory with trusted ancestors.");
+	if (uid === undefined || !isSocketPath(endpoint)) throw unsafeParent();
+	const parent = path.dirname(endpoint);
+	const ancestors = [parent];
+	while (ancestors.at(-1) !== "/") ancestors.push(path.dirname(ancestors.at(-1)!));
+	for (let i = ancestors.length - 1; i >= 0; i--) {
+		let metadata: fs.Stats;
+		try {
+			metadata = fs.lstatSync(ancestors[i]);
+		} catch {
+			// A missing runtime directory is not an absent app; do not launch.
+			throw unsafeParent();
+		}
+		if (!metadata.isDirectory() || (metadata.uid !== uid && metadata.uid !== 0) ||
+			((metadata.mode & 0o022) !== 0 && (metadata.mode & 0o1000) === 0) ||
+			(i === 0 && (metadata.uid !== uid || (metadata.mode & 0o777) !== 0o700))) throw unsafeParent();
+	}
+	const socket = fs.lstatSync(endpoint);
+	if (!socket.isSocket() || socket.uid !== uid || (socket.mode & 0o077) !== 0) {
+		throw new Error("ContextClip control endpoint is not a private, user-owned socket.");
+	}
+}
+
 export type RecordingMode = "setup" | "selected" | "audio_mic" | "audio_mic_and_system" | "audio_system";
 
 export interface ControlReply {
@@ -15,6 +61,7 @@ export interface ControlReply {
 }
 
 export interface RequestRecordingOptions {
+	/** Named pipe on Windows or Unix domain socket path on POSIX. */
 	pipeName?: string;
 	appExe?: string;
 	client?: string;
@@ -27,28 +74,43 @@ export interface RequestRecordingOptions {
 export function resolveAppExecutable(
 	env: NodeJS.ProcessEnv = process.env,
 	extDir: string = path.dirname(fileURLToPath(import.meta.url)),
+	platform: NodeJS.Platform = process.platform,
 ): string | undefined {
 	const configured = env.CONTEXTCLIP_APP?.trim();
 	if (configured && fs.existsSync(configured)) return configured;
-	// Repo fallback: extensions/pi-contextclip/ -> ../../target/release/contextclip.exe
+	const executable = platform === "win32" ? "contextclip.exe" : "contextclip";
 	const candidates = [
-		path.resolve(extDir, "..", "..", "target", "release", "contextclip.exe"),
-		path.resolve(extDir, "..", "..", "target", "debug", "contextclip.exe"),
+		path.resolve(extDir, "..", "..", "target", "release", executable),
+		path.resolve(extDir, "..", "..", "target", "debug", executable),
+		path.resolve(extDir, "..", "..", "bin", executable),
 	];
-	// Installed copy from scripts/install.ps1: <InstallDir>\bin next to <InstallDir>\extensions\pi-contextclip
-	candidates.push(path.resolve(extDir, "..", "..", "bin", "contextclip.exe"));
-	// Default install dir when the extension lives somewhere else: %LOCALAPPDATA%\contextclip\bin\contextclip.exe
-	const localAppData = env.LOCALAPPDATA?.trim();
-	if (localAppData) candidates.push(path.join(localAppData, "contextclip", "bin", "contextclip.exe"));
-	return candidates.find((p) => fs.existsSync(p));
+	if (platform === "win32") {
+		// Default install dir when the extension lives somewhere else.
+		const localAppData = env.LOCALAPPDATA?.trim();
+		if (localAppData) candidates.push(path.join(localAppData, "contextclip", "bin", executable));
+	} else {
+		const dataHome = env.XDG_DATA_HOME;
+		if (dataHome && path.posix.isAbsolute(dataHome)) candidates.push(path.join(dataHome, "contextclip", "bin", executable));
+		const home = env.HOME?.trim();
+		if (home) {
+			candidates.push(path.join(home, ".local", "share", "contextclip", "bin", executable));
+			candidates.push(path.join(home, ".local", "bin", executable));
+		}
+	}
+	return candidates.find((candidate) => fs.existsSync(candidate));
 }
 
-function sendLine(pipeName: string, payload: string, timeoutMs: number): Promise<string> {
+function sendLine(endpoint: string, payload: string, timeoutMs: number): Promise<string> {
 	return new Promise((resolve, reject) => {
-		const socket = net.createConnection(pipeName);
-		let buffer = "";
+		const unix = process.platform !== "win32";
+		if (unix) {
+			checkUnixEndpoint(endpoint);
+			if (Buffer.byteLength(payload) > MAX_LINE_BYTES) throw new Error("ContextClip control request is too large.");
+		}
+		const socket = net.createConnection(endpoint);
+		const chunks: Buffer[] = [];
+		let size = 0;
 		let settled = false;
-
 		const finish = (fn: () => void) => {
 			if (settled) return;
 			settled = true;
@@ -56,30 +118,28 @@ function sendLine(pipeName: string, payload: string, timeoutMs: number): Promise
 			socket.destroy();
 			fn();
 		};
-
 		const timer = setTimeout(() => {
 			finish(() => reject(new Error(`No response from ContextClip within ${Math.round(timeoutMs / 1000)}s`)));
 		}, timeoutMs);
-
-		socket.on("connect", () => {
-			socket.write(`${payload}\n`, "utf8");
-		});
-		socket.on("data", (chunk) => {
-			buffer += chunk.toString("utf8");
-			const nl = buffer.indexOf("\n");
-			if (nl !== -1) {
-				const line = buffer.slice(0, nl);
-				finish(() => resolve(line));
+		socket.on("connect", () => socket.write(`${payload}\n`, "utf8"));
+		socket.on("data", (chunk: Buffer) => {
+			const newline = chunk.indexOf(0x0a);
+			const part = newline < 0 ? chunk : chunk.subarray(0, newline);
+			size += part.length;
+			if (unix && size > MAX_LINE_BYTES) {
+				finish(() => reject(new Error("ContextClip control reply is too large.")));
+				return;
 			}
+			chunks.push(part);
+			if (newline >= 0) finish(() => resolve(Buffer.concat(chunks, size).toString("utf8")));
 		});
-		socket.on("error", (err) => {
-			finish(() => reject(err));
-		});
+		socket.on("error", (error) => finish(() => reject(error)));
 		socket.on("end", () => {
-			if (!settled) {
-				const line = buffer.trim();
-				finish(() => (line ? resolve(line) : reject(new Error("Control pipe closed without a reply"))));
-			}
+			finish(() => {
+				const line = unix ? "" : Buffer.concat(chunks, size).toString("utf8").trim();
+				if (line) resolve(line);
+				else reject(new Error("Control pipe closed without a reply"));
+			});
 		});
 	});
 }
@@ -96,13 +156,15 @@ export interface PruneReply extends ControlReply {
 
 /** One request to the running app. Never launch, retry, or supply deletion scope or approval. */
 export async function requestPrune(
-	{ pipeName = PIPE_NAME, replyTimeoutMs = 155_000 }: { pipeName?: string; replyTimeoutMs?: number } = {},
+	{ pipeName, replyTimeoutMs = 155_000 }: { pipeName?: string; replyTimeoutMs?: number } = {},
 ): Promise<PruneReply> {
+	const endpoint = pipeName ?? resolveControlEndpoint();
 	const id = `pi-prune-${process.pid}-${Date.now()}`;
+	if (!endpoint) return { id, approved: false, error: MISSING_ENDPOINT };
 	const invalid = { id, approved: false, error: "Invalid prune reply. Check ContextClip before retrying." };
 	let raw: string;
 	try {
-		raw = await sendLine(pipeName, JSON.stringify({ id, type: "request_prune" }), replyTimeoutMs);
+		raw = await sendLine(endpoint, JSON.stringify({ id, type: "request_prune" }), replyTimeoutMs);
 	} catch (error) {
 		const code = (error as NodeJS.ErrnoException)?.code;
 		return {
@@ -148,8 +210,9 @@ function sleep(ms: number): Promise<void> {
  * Setup requires a local Start action; direct modes start without confirmation.
  */
 export async function requestRecording(options: RequestRecordingOptions): Promise<ControlReply> {
-	const pipeName = options.pipeName ?? PIPE_NAME;
+	const endpoint = options.pipeName ?? resolveControlEndpoint();
 	const id = `pi-${process.pid}-${Date.now()}`;
+	if (!endpoint) return { id, approved: false, error: MISSING_ENDPOINT };
 	const payload = JSON.stringify({
 		id,
 		type: "request_recording",
@@ -164,7 +227,7 @@ export async function requestRecording(options: RequestRecordingOptions): Promis
 	const deadline = Date.now() + launchWaitMs;
 	for (;;) {
 		try {
-			const raw = await sendLine(pipeName, payload, replyTimeoutMs);
+			const raw = await sendLine(endpoint, payload, replyTimeoutMs);
 			const parsed = JSON.parse(raw) as ControlReply;
 			if (parsed.id !== id || typeof parsed.approved !== "boolean") {
 				return { id, approved: false, error: "Invalid reply from ContextClip control pipe" };

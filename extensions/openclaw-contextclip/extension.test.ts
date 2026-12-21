@@ -237,7 +237,7 @@ test("Windows and POSIX library paths honor explicit and platform defaults", () 
 	);
 	assert.equal(
 		resolveLibraryRoot({ HOME: "/home/alice" }, "linux"),
-		path.join("/home/alice", "Videos", "ContextClip"),
+		path.join("/home/alice", ".local", "share", "contextclip", "recordings"),
 	);
 });
 
@@ -251,7 +251,9 @@ test("IPC selects the Windows named pipe or POSIX Unix socket in contract order"
 		resolveControlEndpoint({ XDG_RUNTIME_DIR: "/run/user/1000" }, "linux"),
 		path.join("/run/user/1000", "contextclip-control.sock"),
 	);
-	assert.equal(resolveControlEndpoint({}, "linux"), "/tmp/contextclip-control.sock");
+	assert.equal(resolveControlEndpoint({}, "linux"), undefined);
+	assert.equal(resolveControlEndpoint({ XDG_RUNTIME_DIR: "relative" }, "linux"), undefined);
+	assert.equal(resolveControlEndpoint({ CONTEXTCLIP_CONTROL_SOCKET: "relative", XDG_RUNTIME_DIR: "/safe" }, "linux"), undefined);
 });
 
 test("executable lookup uses contextclip.exe on Windows and contextclip on POSIX", (t) => {

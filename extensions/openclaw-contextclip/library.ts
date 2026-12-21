@@ -70,7 +70,7 @@ export function resolveLibraryRoot(
 	env: NodeJS.ProcessEnv = process.env,
 	platform: NodeJS.Platform = process.platform,
 ): string {
-	const configured = env.CONTEXTCLIP_LIBRARY?.trim();
+	const configured = platform === "win32" ? env.CONTEXTCLIP_LIBRARY?.trim() : env.CONTEXTCLIP_LIBRARY;
 	if (configured) return configured;
 	if (platform === "win32") {
 		const home = env.USERPROFILE || env.HOME || ".";
@@ -80,9 +80,9 @@ export function resolveLibraryRoot(
 		const legacy = path.join(home, "Videos", "VideoPrompting");
 		return fs.existsSync(legacy) ? legacy : current;
 	}
-	const dataHome = env.XDG_DATA_HOME?.trim();
-	if (dataHome) return path.join(dataHome, "contextclip", "recordings");
-	return path.join(env.HOME || ".", "Videos", "ContextClip");
+	const dataHome = env.XDG_DATA_HOME;
+	const root = dataHome && path.posix.isAbsolute(dataHome) ? dataHome : path.join(env.HOME || ".", ".local", "share");
+	return path.join(root, "contextclip", "recordings");
 }
 
 function readJson<T>(filePath: string): T | undefined {
