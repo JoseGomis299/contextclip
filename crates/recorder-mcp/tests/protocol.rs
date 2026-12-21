@@ -884,9 +884,18 @@ fn frame_requests_are_bounded_and_spread_over_the_range() {
 
 #[test]
 fn an_unreachable_app_fails_closed() {
+    let root = TempRoot::new();
+    #[cfg(windows)]
+    let endpoint = format!(r"\\.\pipe\contextclip-test-absent-{}", std::process::id());
+    #[cfg(unix)]
+    let endpoint = {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        root.path().join("absent.sock").to_string_lossy().into_owned()
+    };
     let control = recorder_mcp::PipeControl::new(
-        format!(r"\\.\pipe\contextclip-test-absent-{}", std::process::id()),
-        Some(std::env::temp_dir().join("no-such-contextclip-app.exe")),
+        endpoint,
+        Some(root.path().join("no-such-contextclip-app.exe")),
     )
     .with_launch_wait(Duration::from_millis(300));
     let answer = control.request(&ControlRequest::RequestRecording { client: "pi".into(), description: "x".into() });

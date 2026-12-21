@@ -48,8 +48,9 @@ official Rust SDK (`rmcp`) needs Tokio for stdio. A loop over `serde_json` is ab
 
 | Variable | Default |
 | - | - |
-| `CONTEXTCLIP_LIBRARY` | `%USERPROFILE%\Videos\ContextClip` (same as the app) |
-| `CONTEXTCLIP_APP` | `contextclip.exe` next to `contextclip-mcp.exe` |
+| `CONTEXTCLIP_LIBRARY` | Windows: `%USERPROFILE%\Videos\ContextClip`. Linux: `$XDG_DATA_HOME/contextclip/recordings` (default `$HOME/.local/share/contextclip/recordings`). |
+| `CONTEXTCLIP_APP` | `contextclip.exe` (Windows) or `contextclip` (Linux) next to the MCP executable |
+| `CONTEXTCLIP_CONTROL_SOCKET` | Linux only: `$XDG_RUNTIME_DIR/contextclip-control.sock`; see below |
 
 ## Tools
 
@@ -163,13 +164,21 @@ saves the output on the Windows PC and returns the recording ID, not the file.
 
 ## App control channel (for the desktop app)
 
-The app serves a named pipe `\\.\pipe\contextclip-control` (byte or message
-mode). Media reads do not use the pipe. For each capture operation the server:
+The app serves `\\.\pipe\contextclip-control` on Windows and a Unix domain
+socket on Linux. On Linux set `XDG_RUNTIME_DIR` or configure an absolute
+`CONTEXTCLIP_CONTROL_SOCKET` path. Its existing parent must be owned by the
+effective user, mode `0700`, with trusted, non-symlink ancestors. Clients
+refuse non-sockets, symlinks, and sockets accessible to other users. There is
+no shared `/tmp` fallback. The Linux app answers on this channel but does not
+capture or prune until the desktop backend is available.
 
-1. Opens the pipe. If the pipe does not exist, it launches the app once and retries
-   every 200 ms for up to 10 s. A busy pipe (`ERROR_PIPE_BUSY`) is also retried.
+Media reads do not use this channel. For each capture operation the server:
+
+1. Opens the endpoint. If the endpoint does not exist, it launches the app once
+   and retries every 200 ms for up to 10 s. A busy Windows pipe or a full Linux
+   listen queue is also retried.
 2. Writes one UTF-8 JSON object followed by `\n`.
-3. Reads one line back and closes the pipe.
+3. Reads one line back and closes the connection.
 
 Regular recording request:
 

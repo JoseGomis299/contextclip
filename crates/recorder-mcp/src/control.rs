@@ -10,16 +10,30 @@ use recorder_library::RecordingId;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+#[cfg(windows)]
+use std::fs::OpenOptions;
+use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use std::sync::mpsc;
-use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 pub const PIPE_NAME: &str = r"\\.\pipe\contextclip-control";
+#[cfg(windows)]
 const ERROR_PIPE_BUSY: i32 = 231;
+
+#[cfg(unix)]
+#[path = "../../recorder-app/src/unix_endpoint.rs"]
+mod unix_endpoint;
+
+#[cfg(windows)]
+type ControlStream = std::fs::File;
+#[cfg(unix)]
+type ControlStream = UnixStream;
 
 /// A request to start a regular recording in the app.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -159,9 +173,9 @@ fn parse_annotated_response(
 const REPLY_DEADLINE: Duration = Duration::from_secs(130);
 const MAX_REPLY_BYTES: u64 = 64 * 1024;
 
-/// Named-pipe client; launches the app when its pipe does not exist yet.
+/// Local control client; launches the app when its endpoint does not exist yet.
 pub struct PipeControl {
-    pipe: String,
+    endpoint: io::Result<PathBuf>,
     app: Option<PathBuf>,
     launch_wait: Duration,
     reply_deadline: Duration,
@@ -170,8 +184,12 @@ pub struct PipeControl {
 
 impl PipeControl {
     pub fn new(pipe: impl Into<String>, app: Option<PathBuf>) -> Self {
+        Self::at(Ok(PathBuf::from(pipe.into())), app)
+    }
+
+    fn at(endpoint: io::Result<PathBuf>, app: Option<PathBuf>) -> Self {
         Self {
-            pipe: pipe.into(),
+            endpoint,
             app,
             launch_wait: Duration::from_secs(10),
             reply_deadline: REPLY_DEADLINE,
@@ -179,15 +197,23 @@ impl PipeControl {
         }
     }
 
-    /// [`PIPE_NAME`] and `CONTEXTCLIP_APP`, else `contextclip.exe`
-    /// next to this executable.
+    /// The platform control endpoint and `CONTEXTCLIP_APP`, else the
+    /// platform's `contextclip` executable next to this executable.
     pub fn from_env() -> Self {
+        let executable = if cfg!(windows) { "contextclip.exe" } else { "contextclip" };
         let app = std::env::var_os("CONTEXTCLIP_APP").map(PathBuf::from).or_else(|| {
             std::env::current_exe()
                 .ok()
-                .and_then(|exe| exe.parent().map(|dir| dir.join("contextclip.exe")))
+                .and_then(|exe| exe.parent().map(|dir| dir.join(executable)))
         });
-        Self::new(PIPE_NAME, app)
+        #[cfg(windows)]
+        let endpoint = Ok(PathBuf::from(PIPE_NAME));
+        #[cfg(unix)]
+        let endpoint = unix_endpoint::resolve(
+            std::env::var_os("CONTEXTCLIP_CONTROL_SOCKET"),
+            std::env::var_os("XDG_RUNTIME_DIR"),
+        );
+        Self::at(endpoint, app)
     }
 
     pub fn with_launch_wait(mut self, wait: Duration) -> Self {
@@ -195,13 +221,14 @@ impl PipeControl {
         self
     }
 
-    fn connect(&self) -> Result<File, String> {
+    fn connect(&self, endpoint: &Path) -> Result<ControlStream, String> {
+        let endpoint_display = endpoint.display();
         let mut deadline = Instant::now() + self.launch_wait;
         let mut launched = false;
         loop {
-            match OpenOptions::new().read(true).write(true).open(&self.pipe) {
+            match Self::open(endpoint) {
                 Ok(pipe) => return Ok(pipe),
-                Err(error) if error.kind() == ErrorKind::NotFound || error.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
+                Err(error) if Self::retryable(&error) => {
                     if error.kind() == ErrorKind::NotFound && !launched {
                         self.launch()?;
                         launched = true;
@@ -209,16 +236,40 @@ impl PipeControl {
                     }
                     if Instant::now() >= deadline {
                         return Err(format!(
-                            "the ContextClip app did not open {} within {} s",
-                            self.pipe,
+                            "the ContextClip app did not open {endpoint_display} within {} s",
                             self.launch_wait.as_secs()
                         ));
                     }
                     std::thread::sleep(Duration::from_millis(200));
                 }
-                Err(error) => return Err(format!("cannot open {}: {error}", self.pipe)),
+                Err(error) => return Err(format!("cannot open {endpoint_display}: {error}")),
             }
         }
+    }
+
+    #[cfg(windows)]
+    fn open(endpoint: &Path) -> io::Result<ControlStream> {
+        OpenOptions::new().read(true).write(true).open(endpoint)
+    }
+
+    #[cfg(unix)]
+    fn open(endpoint: &Path) -> io::Result<ControlStream> {
+        unix_endpoint::check_parent(endpoint)?;
+        unix_endpoint::socket_metadata(endpoint, true)?;
+        #[cfg(target_os = "linux")]
+        return linux_connect(endpoint);
+        #[cfg(not(target_os = "linux"))]
+        UnixStream::connect(endpoint)
+    }
+
+    #[cfg(windows)]
+    fn retryable(error: &io::Error) -> bool {
+        error.kind() == ErrorKind::NotFound || error.raw_os_error() == Some(ERROR_PIPE_BUSY)
+    }
+
+    #[cfg(unix)]
+    fn retryable(error: &io::Error) -> bool {
+        matches!(error.kind(), ErrorKind::NotFound | ErrorKind::WouldBlock | ErrorKind::Interrupted)
     }
 
     fn launch(&self) -> Result<(), String> {
@@ -241,30 +292,99 @@ impl PipeControl {
     }
 
     fn exchange(&self, request: &impl Serialize) -> Result<(String, String), String> {
-        let pipe = self.connect()?;
+        let endpoint = self.endpoint.as_ref().map_err(ToString::to_string)?;
+        let pipe = self.connect(endpoint)?;
         let id = format!("{}-{}", std::process::id(), self.next_id.fetch_add(1, Ordering::Relaxed));
         let mut message = serde_json::to_value(request).map_err(|e| e.to_string())?;
         message["id"] = Value::String(id.clone());
-        (&pipe)
-            .write_all(format!("{message}\n").as_bytes())
-            .and_then(|()| (&pipe).flush())
-            .map_err(|e| format!("cannot write to {}: {e}", self.pipe))?;
-        // A blocking pipe read cannot time out; read on a helper thread and
-        // give up (fail closed) at the deadline. The thread ends when the app
-        // closes the pipe.
-        let (sender, receiver) = mpsc::channel();
-        std::thread::spawn(move || {
-            let mut line = String::new();
-            let read = BufReader::new(Read::take(&pipe, MAX_REPLY_BYTES)).read_line(&mut line);
-            let _ = sender.send(read.map(|_| line));
-        });
-        let line = match receiver.recv_timeout(self.reply_deadline) {
-            Ok(Ok(line)) => line,
-            Ok(Err(error)) => return Err(format!("cannot read from {}: {error}", self.pipe)),
-            Err(_) => return Err(format!("no answer from the app within {} s", self.reply_deadline.as_secs())),
-        };
+        let line = self.exchange_line(pipe, &format!("{message}\n"), endpoint)?;
         Ok((line, id))
     }
+
+    #[cfg(windows)]
+    fn exchange_line(&self, mut pipe: ControlStream, message: &str, endpoint: &Path) -> Result<String, String> {
+        write_request(&mut pipe, message, endpoint)?;
+        // A blocking pipe read cannot time out; the helper ends when the app
+        // closes the pipe. Preserve the existing Windows pipe behavior.
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(read_reply(pipe));
+        });
+        match receiver.recv_timeout(self.reply_deadline) {
+            Ok(Ok(line)) => Ok(line),
+            Ok(Err(error)) => Err(format!("cannot read from {}: {error}", endpoint.display())),
+            Err(_) => Err(format!("no answer from the app within {} s", self.reply_deadline.as_secs())),
+        }
+    }
+
+    #[cfg(unix)]
+    fn exchange_line(&self, pipe: ControlStream, message: &str, endpoint: &Path) -> Result<String, String> {
+        let mut io = unix_endpoint::DeadlineIo::new(&pipe, self.reply_deadline, Duration::from_secs(5));
+        write_request(&mut io, message, endpoint)?;
+        let line = read_reply(io).map_err(|error| match error.kind() {
+            ErrorKind::TimedOut | ErrorKind::WouldBlock =>
+                format!("no answer from the app within {} s", self.reply_deadline.as_secs()),
+            _ => format!("cannot read from {}: {error}", endpoint.display()),
+        })?;
+        if !line.ends_with('\n') {
+            return Err("incomplete or oversized reply from the app".into());
+        }
+        Ok(line)
+    }
+}
+
+fn write_request(mut pipe: impl Write, message: &str, endpoint: &Path) -> Result<(), String> {
+    pipe.write_all(message.as_bytes()).and_then(|()| pipe.flush())
+        .map_err(|error| format!("cannot write to {}: {error}", endpoint.display()))
+}
+
+fn read_reply(pipe: impl Read) -> io::Result<String> {
+    let mut line = String::new();
+    BufReader::new(pipe.take(MAX_REPLY_BYTES + u64::from(cfg!(unix)))).read_line(&mut line)?;
+    Ok(line)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_connect(endpoint: &Path) -> io::Result<UnixStream> {
+    use std::ffi::c_int;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    // Linux UAPI (linux/un.h, linux/net.h, and asm-generic/socket.h).
+    const AF_UNIX: c_int = 1;
+    const SOCK_STREAM: c_int = 1;
+    const SOCK_NONBLOCK: c_int = 0o4000;
+    const SOCK_CLOEXEC: c_int = 0o2000000;
+    #[repr(C)]
+    struct UnixAddr {
+        family: u16,
+        path: [u8; 108],
+    }
+    unsafe extern "C" {
+        fn socket(domain: c_int, kind: c_int, protocol: c_int) -> c_int;
+        fn connect(fd: c_int, addr: *const UnixAddr, len: u32) -> c_int;
+    }
+
+    let mut address = UnixAddr { family: AF_UNIX as u16, path: [0; 108] };
+    let bytes = endpoint.as_os_str().as_bytes();
+    if bytes.len() >= address.path.len() {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    address.path[..bytes.len()].copy_from_slice(bytes);
+    // SAFETY: Linux socket takes values only. A successful descriptor is owned here.
+    let fd = unsafe { socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    // SAFETY: address uses the Linux sockaddr_un layout, has a NUL-terminated
+    // path, and lives across the call. A full listen queue yields EAGAIN.
+    if unsafe { connect(fd.as_raw_fd(), &address, std::mem::size_of::<UnixAddr>() as u32) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let stream = UnixStream::from(fd);
+    stream.set_nonblocking(false)?;
+    Ok(stream)
 }
 
 impl AppControl for PipeControl {
@@ -352,5 +472,44 @@ mod tests {
             parse_response(r#"{"id":"7-1","approved":true,"error":"busy"}"#, "7-1"),
             Err("busy".to_string())
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pipe_control_exchanges_json_over_a_unix_domain_socket() {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        use std::os::unix::net::UnixListener;
+
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("contextclip-mcp-test-{}", std::process::id()));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let temp = TempDir(dir);
+        let path = temp.0.join("control.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let server = std::thread::spawn(move || {
+            for terminated in [true, false] {
+                let (stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                let mut request = String::new();
+                BufReader::new(&stream).read_line(&mut request).unwrap();
+                let value: Value = serde_json::from_str(&request).unwrap();
+                assert_eq!(value["type"], "request_recording");
+                let id = value["id"].as_str().unwrap();
+                (&stream).write_all(format!("{{\"id\":\"{id}\",\"approved\":true}}{}", if terminated { "\n" } else { "" }).as_bytes()).unwrap();
+            }
+        });
+        let control = PipeControl::at(Ok(path), None);
+        let request = ControlRequest::RequestRecording {
+            client: "pi".into(), description: "Unix socket test".into(),
+        };
+        assert_eq!(control.request(&request), Ok(true));
+        assert_eq!(control.request(&request), Err("incomplete or oversized reply from the app".into()));
+        server.join().unwrap();
     }
 }
