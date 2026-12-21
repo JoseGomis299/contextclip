@@ -13,8 +13,8 @@ Use for a requested screenshot or screen recording that must run unattended thro
 
 ## Hard Rules
 
-- Current ContextClip releases allow local MCP capture without a desktop prompt. Only start a capture the user requested. If an older installation requires confirmation, report the blocker and stop.
-- Keep the app's selected source. Do not fall back to `start_recording` or read saved media unless the user also requests a review. Report refusals without retrying.
+- Only start a capture the user requested. Before calling a capture tool, confirm from trusted installation information that the running app supports prompt-free capture. This build enables it by default. For older builds, verify that unattended capture is enabled. If support is unknown or disabled, report the blocker without calling capture or requesting confirmation.
+- Keep the app's selected source. Never fall back to `start_recording`. Read saved media only if the user also requests a review. Report refusals without retrying.
 
 ## Decision Gates
 
@@ -36,4 +36,4 @@ Return the `recording_id` and, for a screenshot, its `screenshot_number`. Mentio
 
 ## References
 
-- [Unattended setup and capture tools](../../crates/recorder-mcp/README.md#unattended-annotated-capture)
+- [Local capture](../../crates/recorder-mcp/README.md#local-capture)
