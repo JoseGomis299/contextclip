@@ -26,12 +26,17 @@ cmp -- "$repo/scripts/install.sh" "$output/install.sh"
 (cd -- "$output" && sha256sum --check --status contextclip-linux-x64.zip.sha256)
 (cd -- "$output" && sha256sum --check --status contextclip-installer-linux-x64.sha256)
 
-python3 - "$output/contextclip-linux-x64.zip" <<'PY'
+python3 - "$output/contextclip-linux-x64.zip" "$repo/crates/recorder-app/Cargo.toml" <<'PY'
 import json
+import re
 import sys
 import zipfile
 
-path = sys.argv[1]
+path, cargo_toml = sys.argv[1], sys.argv[2]
+with open(cargo_toml, encoding="utf-8") as handle:
+    match = re.search(r'^version = "([^"]+)"', handle.read(), re.M)
+assert match, "expected version in Cargo.toml"
+expected_version = match.group(1)
 with zipfile.ZipFile(path) as archive:
     names = archive.namelist()
     assert len(names) == len(set(names)), "duplicate ZIP entries"
@@ -52,7 +57,7 @@ with zipfile.ZipFile(path) as archive:
             assert (info.external_attr >> 16) == 0o100644, (name, oct(info.external_attr >> 16))
     metadata = json.loads(archive.read("release.json"))
     assert metadata["name"] == "contextclip"
-    assert metadata["version"] == "0.5.0"
+    assert metadata["version"] == expected_version
     assert metadata["asset"] == "contextclip-linux-x64.zip"
 PY
 
