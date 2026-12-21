@@ -6,6 +6,8 @@ use std::fmt;
 use std::time::Duration;
 
 mod format;
+#[cfg(not(windows))]
+mod linux;
 mod timeline;
 mod wav;
 #[cfg(windows)]
@@ -14,6 +16,8 @@ mod wasapi;
 pub use format::{MixFormat, SampleFormat, samples_to_f32};
 pub use timeline::{SharedClock, Timeline, shared_clock};
 pub use wav::{WavSampleFormat, WavWriter};
+#[cfg(not(windows))]
+pub use linux::AudioCapture;
 #[cfg(windows)]
 pub use wasapi::AudioCapture;
 

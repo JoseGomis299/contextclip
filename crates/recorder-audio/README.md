@@ -56,6 +56,16 @@ capture.stop();
 such as the narration side file. A late first chunk, or a gap of 10 ms or more,
 is filled with silence, so a position in the file matches the media time.
 
+## Linux (Wayland and X11)
+
+On Linux, `AudioCapture` runs one FFmpeg PulseAudio input per source and works under PipeWire's Pulse compatibility server on both Wayland and X11:
+
+- `Microphone` records `@DEFAULT_SOURCE@` at 48 kHz stereo. `SystemMix` records `@DEFAULT_MONITOR@`. Both are decoded from signed 16-bit PCM to interleaved `f32` in 20 ms chunks.
+- `Application { .. }` is not implemented by this backend and returns `AudioError::NoDevice(Application)`; callers drop only that source and never substitute system audio.
+- FFmpeg must be on `PATH` and a reachable PulseAudio or pipewire-pulse server must provide the requested source. `CONTEXTCLIP_FFMPEG` is not used here; the command is `ffmpeg`.
+- `pause`/`resume` and `set_muted` use the same shared timeline as Windows: paused capture delivers no chunks, and muted system capture emits equal-length silence. `stop` kills the capture subprocesses and reaps their reader threads.
+- PipeWire/Pulse native device selection is delegated to the system's default source and monitor. Selecting a non-default endpoint requires configuring the system default.
+
 ## Dependencies
 
 - `windows` / `windows-core` 0.61: official WASAPI/COM bindings and `#[implement]`
