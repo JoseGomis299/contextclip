@@ -1,6 +1,6 @@
 # Installing ContextClip
 
-**Local MCP access:** Connected local MCP clients can take screenshots, record the screen or microphone, and read any recording without confirmation. Neither installer has a permission selector or reads or writes the recorder's `config.toml` for MCP permissions. ContextClip ignores the old `mcp.unattended_annotated_capture` setting and preserves other preferences.
+**Local MCP access:** Connected local MCP clients can take screenshots, record the screen or microphone, and read any recording. The desktop app does not prompt for MCP capture requests; the MCP tool descriptions and skill require the agent to confirm screen or audio capture with you in the conversation first. Neither installer has a permission selector or reads or writes the recorder's `config.toml` for MCP permissions. ContextClip ignores the old `mcp.unattended_annotated_capture` setting and preserves other preferences.
 
 ## Native Windows installer
 

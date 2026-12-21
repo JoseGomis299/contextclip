@@ -159,10 +159,9 @@ test("manifest, package, and entry point satisfy the zero-dependency OpenClaw co
 	assert.equal(packageJson.openclaw.extensions.includes("./extension.test.ts"), false);
 });
 
-test("registers only /rec with arguments and the prompt lifecycle hooks, never /narrate", (t) => {
+test("registers only /rec with arguments and the prompt lifecycle hooks", (t) => {
 	const app = mount(t);
 	assert.deepEqual(Array.from(app.commands.keys()), ["rec"]);
-	assert.equal(app.commands.has("narrate"), false);
 	assert.equal(app.commands.get("rec")!.acceptsArgs, true);
 	assert.match(app.commands.get("rec")!.description, /recording/i);
 	assert.equal(app.commands.get("rec")!.requireAuth, true);

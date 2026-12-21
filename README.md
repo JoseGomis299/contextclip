@@ -178,7 +178,7 @@ The setup wizard registers the server automatically. Manual configuration points
 | `finish_annotated_capture` | Saves the annotated capture and returns its recording ID |
 | `save_review` | Appends a review with summary and key moments |
 
-MCP uses local stdio and does not open a network endpoint. Media reads and capture starts do not prompt; annotation tools still require an active session. Deletion is separate and still requires explicit confirmation in the app. Errors never include local paths. The server embeds the interpretation guide in MCP `instructions` and exposes the `review_recording` prompt.
+MCP uses local stdio and does not open a network endpoint. Media reads require no prompt, and the app does not prompt before capture starts; the tool descriptions and embedded guide require the agent to confirm screen or audio capture with you in the conversation first. Annotation tools still require an active session. Deletion is separate and still requires explicit confirmation in the app. Errors never include local paths. The server embeds the interpretation guide in MCP `instructions` and exposes the `review_recording` prompt.
 
 For direct inspection, see [skills/interpret-recordings/SKILL.md](skills/interpret-recordings/SKILL.md). Full protocol details are in [crates/recorder-mcp/README.md](crates/recorder-mcp/README.md).
 
@@ -209,7 +209,7 @@ Shortcuts are configurable in `%APPDATA%\contextclip\config.toml`:
 
 [extensions/pi-contextclip/index.ts](extensions/pi-contextclip/index.ts) is a zero-dependency Pi / Gentle Shell extension. Use `/rec` or `Alt+R` to open capture setup, choose a target and confirm **Start Recording**. The extension stages recordings, overview grids, transcripts, screenshots and events without sending. Use `/rec show` to preview or `/rec clear` to detach; press `Enter` to send the draft with its attachment. See [extensions/pi-contextclip/README.md](extensions/pi-contextclip/README.md) for subcommands.
 
-[extensions/openclaw-contextclip/](extensions/openclaw-contextclip/) provides the matching OpenClaw integration: `/rec` capture commands and `before_prompt_build` staging, without `/narrate`. The native setup wizard registers it in `openclaw.json` only when `--plugins openclaw` is selected; `--clients openclaw` independently configures MCP and installs the shared interpretation skill.
+[extensions/openclaw-contextclip/](extensions/openclaw-contextclip/) provides the matching OpenClaw integration: `/rec` capture commands and `before_prompt_build` staging. The native setup wizard registers it in `openclaw.json` only when `--plugins openclaw` is selected; `--clients openclaw` independently configures MCP and installs the shared interpretation skill.
 
 The setup wizard installs each plugin only when selected.
 

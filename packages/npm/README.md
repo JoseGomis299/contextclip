@@ -19,4 +19,4 @@ On Windows it uses `contextclip-installer.exe`; on Linux x64 it uses `contextcli
 
 After choosing Install or Update in the wizard, the installer exposes `contextclip` for new terminals, without requiring npm. On Linux it links the command under `~/.local/bin`; ensure that directory is on your `PATH`.
 
-Advance notice: local MCP clients can capture and read recordings without confirmation once connected.
+Advance notice: once connected, local MCP clients can read recordings and request captures. The desktop app does not prompt for those requests; the MCP tool descriptions and skill require the agent to confirm screen or audio capture with you in the conversation first. Connect only clients you trust.

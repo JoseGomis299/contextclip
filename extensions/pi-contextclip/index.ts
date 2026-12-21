@@ -20,15 +20,7 @@ import {
 	type StagedRecording,
 } from "./staging.ts";
 import { clearAttachmentWidget, setAttachmentWidget } from "./widget.ts";
-import { spawnNarrationChild, watchNarration, type NarrationState } from "./narrate.ts";
 
-const NARRATE_STATUS_KEY = "contextclip-narrate";
-const NARRATE_STATUS: Record<NarrationState, string> = {
-	starting: "Starting (Alt+N pause, Alt+J close)",
-	listening: "Listening (Enter or Alt+N pauses; Alt+J closes)",
-	draining: "Finishing speech (Alt+J to close)",
-	paused: "Paused (Enter sends, Alt+N resumes, Alt+J closes)",
-};
 const STATUS_KEY = "contextclip";
 const WHISPER_STATUS = "⏳ Waiting for Whisper transcript (/rec ready to skip)…";
 /** Safety timeout for legacy transcript waiting without a matching app status. */
@@ -40,7 +32,6 @@ export interface PluginDeps {
 	libraryRoot?: () => string;
 	requestRecording?: typeof requestRecording;
 	requestPrune?: typeof requestPrune;
-	spawnNarration?: typeof spawnNarrationChild;
 	waitForNewRecording?: typeof waitForNewRecording;
 	/** Safety timeout for the transcript fallback when no status file reports this recording. */
 	transcriptWaitMs?: number;
@@ -85,8 +76,6 @@ export function createContextClipExtension(deps: PluginDeps = {}) {
 		let processingSkip: AbortController | undefined;
 		let requesting: AbortController | undefined;
 		let pruning: AbortController | undefined;
-		let narration: ReturnType<typeof watchNarration> | undefined;
-		let consent: AbortController | undefined;
 
 		/**
 		 * Shows the app's processing step for a /rec recording that was not
@@ -383,79 +372,9 @@ export function createContextClipExtension(deps: PluginDeps = {}) {
 			},
 		});
 
-		pi.registerCommand("narrate", {
-			description: "Dictate into your draft with local Whisper (Alt+N pauses/resumes; Alt+J closes)",
-			handler: async (args, ctx) => {
-				if (ctx.mode !== "tui") return;
-				if (args.trim()) {
-					ctx.ui.notify("Usage: /narrate (no arguments)", "warning");
-					return;
-				}
-				if (consent || narration) {
-					ctx.ui.notify("A dictation session is already opening, active, or closing.", "info");
-					return;
-				}
-				// Extension commands can also be triggered by injected messages.
-				// Require a local choice before launching a microphone-capable child.
-				const prompt = consent = new AbortController();
-				const allow = "Start microphone dictation";
-				try {
-					const choice = await ctx.ui.select("Use the default microphone and local Whisper to dictate into the draft?", ["Cancel", allow], { signal: prompt.signal });
-					if (choice !== allow || prompt.signal.aborted) return;
-				} finally {
-					consent = undefined;
-				}
-				let child: ReturnType<typeof spawnNarrationChild>;
-				try {
-					child = (deps.spawnNarration ?? spawnNarrationChild)();
-				} catch {
-					ctx.ui.notify("Could not launch ContextClip dictation.", "warning");
-					return;
-				}
-				if (!child) {
-					ctx.ui.notify("ContextClip was not found. Install it or set CONTEXTCLIP_APP.", "warning");
-					return;
-				}
-				const showState = (state: NarrationState | undefined) => ctx.ui.setStatus(NARRATE_STATUS_KEY, state ? `Dictation: ${NARRATE_STATUS[state]}` : undefined);
-				const session = narration = watchNarration(child, showState, (text) => {
-					ctx.ui.pasteToEditor((ctx.ui.getEditorText() ? " " : "") + text);
-				}, (message) => ctx.ui.notify(message, "warning"));
-				showState(session.state);
-				void session.done.then(() => { narration = undefined; });
-			},
-		});
-
-		pi.registerShortcut("alt+n", {
-			description: "Pause or resume /narrate dictation",
-			handler: async (ctx) => {
-				if (ctx.mode !== "tui") return;
-				if (narration?.state === "paused") narration.resume();
-				else narration?.pause();
-			},
-		});
-
-		pi.registerShortcut("alt+j", {
-			description: "Close /narrate dictation without sending",
-			handler: async (ctx) => {
-				if (ctx.mode === "tui") narration?.close();
-			},
-		});
-
 		pi.on("input", (event, ctx) => {
-			// Slash commands neither pause dictation nor consume the staged recording.
+			// Slash commands do not consume the staged recording.
 			if (event.text.trimStart().startsWith("/")) return { action: "continue" as const };
-			const session = narration;
-			if (session?.state && ctx.mode === "tui" && event.source === "interactive" &&
-				event.streamingBehavior !== "followUp" && event.text.trim()) {
-				if (session.state === "paused") session.close();
-				else {
-					// Pi clears the editor before input. Never restore over a newer edit,
-					// or wait for the child before restoring the submitted draft.
-					if (ctx.ui.getEditorText() === "") ctx.ui.setEditorText(event.text);
-					session.pause();
-					return { action: "handled" as const };
-				}
-			}
 			if (!staged) return { action: "continue" as const };
 			const current = staged;
 			staged = undefined;
@@ -478,9 +397,6 @@ export function createContextClipExtension(deps: PluginDeps = {}) {
 			pruning?.abort();
 			cancelWatch();
 			staged = undefined;
-			consent?.abort();
-			narration?.close();
-			await narration?.done;
 		});
 	};
 }

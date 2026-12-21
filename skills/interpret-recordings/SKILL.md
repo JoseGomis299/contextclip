@@ -11,6 +11,8 @@ Use ContextClip to capture screenshots and video or review existing recordings. 
 
 ## Capture requested by the user
 
+Before starting any screen or audio capture, ask the user to confirm in the conversation what will be captured and wait for an explicit yes. The desktop app does not prompt for MCP capture requests, so this conversation confirmation is the only gate. Only then proceed:
+
 1. Use `start_annotated_capture` with `kind: "screenshot"` or `kind: "video"` and the purpose of the capture. The app uses its selected source. Respect its approval policy and stop if it declines.
 2. Choose the important detail yourself and call `add_capture_annotation` before saving, unless the user asks for a clean capture. Use an arrow or stroke when you know where the detail is from available evidence. Use a short explanatory label if you cannot locate the detail. Base the label on the task, not on unseen pixels. Choose the placement yourself; the user does not need to specify a mark or coordinates.
 3. Call `finish_annotated_capture` with the returned `session_id` and report the `recording_id`. The capture tools return no pixels. If the user also asks to see or inspect the file, use the media review flow below.
@@ -18,7 +20,7 @@ Use ContextClip to capture screenshots and video or review existing recordings. 
 ## Hard rules for reviews
 
 - Read metadata first. For MCP, use `get_recording` with the supplied 32-character lowercase hex id, or `get_latest_recording` for the latest finalized recording. Metadata and search (`list_recordings`, `get_recording`, `get_latest_recording`, `search_recordings`) require no approval.
-- Local MCP clients can read media and start recording without a desktop prompt. Only access recordings or start captures the user requested. Older installations may still require approval. Request the smallest range that answers the question. Never retry or work around a decline.
+- Reading media and asking the app to capture require no desktop prompt; the agent must still obtain the user's explicit confirmation in the conversation before starting any screen or audio capture. Only access recordings the user requested. Older installations may still require approval. Request the smallest range that answers the question. Never retry or work around a decline.
 - Use media time throughout: pauses are excluded (12 s recorded + 10 s paused + 3 s recorded = `00:15`). Never convert to wall-clock time.
 - Give deliberate screenshots and canvas annotations more weight than incidental frames. A screenshot is the region selected from the frame at selector invocation. A static base with evolving marks is a frozen-canvas explanation.
 - `events.json` (`get_events`) gives click coordinates in source pixels and pressed key/shortcut labels on the media timeline. Check events with the transcript before asking for frames.

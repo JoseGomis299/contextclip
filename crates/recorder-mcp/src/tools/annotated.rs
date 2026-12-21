@@ -34,7 +34,7 @@ pub(super) fn definitions() -> [Value; 3] {
     });
     [
         tool("start_annotated_capture",
-            "Start an annotated screenshot or live video in the Windows app without a confirmation prompt. Returns a session_id if capture starts.",
+            "Start an annotated screenshot or live video in the Windows app. Call only after the user explicitly confirms the capture in the conversation; the app does not prompt. Returns a session_id if capture starts.",
             json!({"kind": {"type": "string", "enum": ["screenshot", "video"]}, "description": {
                 "type": "string", "minLength": 1, "maxLength": 500,
                 "description": "Nonblank purpose of the capture; no control characters.",

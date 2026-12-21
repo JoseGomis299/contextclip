@@ -11,7 +11,6 @@ pub mod config;
 pub mod control;
 #[cfg(windows)]
 pub mod desktop;
-pub mod dictation;
 pub mod hotkey;
 pub mod input_hud;
 pub mod keyframes;

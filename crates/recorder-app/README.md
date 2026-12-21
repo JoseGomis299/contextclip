@@ -72,38 +72,6 @@ UI with terminal or message-box commands.
   is off or there is no audio, visual processing does not wait. `keyframes/`
   and `overview/` become ready together once both have been written and indexed.
 
-## Private dictation child (Windows)
-
-A local client can spawn `contextclip.exe --narrate-stdio` with piped
-stdin and stdout. It bypasses the tray and recording library: no hotkeys,
-recording packages, or saved transcripts. It uses the same local Whisper
-configuration as the tray. The existing Whisper engine uses private temporary
-files for inference and cleans them up when a request ends.
-
-Send compact UTF-8 JSON objects, one per newline (up to 1024 bytes excluding
-the newline). Drain stdout continuously. The child emits `{"type":"ready"}`
-without opening the microphone. Send `{"action":"start"}` to start or
-resume; `{"type":"listening"}` acknowledges capture. The default microphone
-is the only input. `{"type":"text","text":"…"}` carries a settled, nonempty
-chunk, never a partial rewrite. Send `{"action":"pause"}` to release the
-microphone and decode the remaining accepted audio. `{"type":"paused"}` arrives
-after those text records; wait for it before resuming. `{"action":"close"}` or
-stdin EOF stops capture and cancels pending inference. It ends the session
-with `{"type":"closed"}` then EOF if stdout is writable.
-
-Malformed requests and redundant transitions are ignored. Failures use
-`{"type":"error","message":"…"}` without paths or audio/text content.
-If Whisper is unavailable or the microphone cannot open, the client can
-retry `start`; a capture, inference, or queue failure during a turn ends
-the session. The queue holds at most four seconds of pending audio while
-inference is busy, with separate memory and packet-count limits. If the queue
-cannot accept more audio, the child reports
-`Dictation audio could not keep up.` and closes rather than silently dropping
-speech. A quiet interval (~300 ms at a fixed amplitude threshold) can end a
-phrase; continuous speech is split after at most four seconds of audio. This
-is not a word-boundary guarantee.
-Pause drains frames already accepted from WASAPI, not unread device buffers.
-
 ## Linux desktop app
 
 Run `contextclip` without arguments on Linux in an X11 or Wayland desktop session.

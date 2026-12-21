@@ -6,10 +6,12 @@ read their metadata and media without prompting, request a regular or annotated
 capture, add marks during an active annotated capture, and save a review.
 
 The desktop app owns capture and starts valid MCP capture requests without a
-confirmation prompt. Connect only local MCP clients you trust: they can read
-recordings and request screen or microphone capture. The server opens no
-network endpoint. Deletion is not media access and still requires explicit
-confirmation in the app.
+confirmation prompt, and the server does not prompt either. The tool
+descriptions and embedded interpretation guide require the agent to obtain the
+user's explicit confirmation in the conversation before calling a capture
+tool. Connect only local MCP clients you trust: they can read recordings and
+request screen or microphone capture. The server opens no network endpoint.
+Deletion is not media access and still requires explicit confirmation in the app.
 
 ## Protocol
 
@@ -158,9 +160,11 @@ annotation or coordinates. The MCP instructions tell the agent to highlight the
 important detail or add a short explanatory label before saving, unless you ask
 for a clean capture.
 
-The agent calls `start_annotated_capture`, uses the returned `session_id` with
-`add_capture_annotation`, and ends with `finish_annotated_capture`. The app
-saves the output on the Windows PC and returns the recording ID, not the file.
+The agent first asks the user to confirm the capture in the conversation, then
+calls `start_annotated_capture`, uses the returned `session_id` with
+`add_capture_annotation`, and ends with `finish_annotated_capture`. The app does
+not prompt and the server does not verify that confirmation. The app saves the
+output on the Windows PC and returns the recording ID, not the file.
 
 ## App control channel (for the desktop app)
 

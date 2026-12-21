@@ -163,6 +163,32 @@ fn mcp_instructions_make_useful_capture_annotations_the_default() {
 }
 
 #[test]
+fn capture_tools_and_instructions_require_explicit_user_confirmation() {
+    let root = TempRoot::new();
+    let app = FakeApp::answering(Ok(true));
+    let replies = exchange(root.path(), &app, &[
+        initialize(),
+        initialized(),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
+    ]);
+    let tools = replies[1]["result"]["tools"].as_array().unwrap();
+    for name in ["start_recording", "start_annotated_capture"] {
+        let description = tools.iter().find(|t| t["name"] == name).unwrap()["description"].as_str().unwrap();
+        assert!(
+            description.contains("user explicitly confirms the capture in the conversation"),
+            "{name}: {description}"
+        );
+        assert!(description.contains("the app does not prompt"), "{name}: {description}");
+    }
+    let (_, body) = skill_parts();
+    assert!(
+        body.contains("Before starting any screen or audio capture, ask the user to confirm"),
+        "{body}"
+    );
+    assert!(!body.contains("without a desktop prompt"), "the skill must not advertise prompt-free capture");
+}
+
+#[test]
 fn server_discover_lists_versions_and_rejects_unsupported_request_versions() {
     let root = TempRoot::new();
     let app = FakeApp::answering(Ok(true));

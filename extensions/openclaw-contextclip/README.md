@@ -1,6 +1,6 @@
 # ContextClip for OpenClaw
 
-Native, zero-runtime-dependency OpenClaw plugin for recording with ContextClip and staging the result for your next prompt in the same session. It provides `/rec`; `/narrate` is intentionally not included.
+Native, zero-runtime-dependency OpenClaw plugin for recording with ContextClip and staging the result for your next prompt in the same session. It provides `/rec`.
 
 ## Commands
 

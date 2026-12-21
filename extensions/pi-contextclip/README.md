@@ -1,6 +1,6 @@
 # Pi Extension for ContextClip
 
-Records audio or screen video with `contextclip.exe` and stages the finished results directly into Pi's chat input **without auto-sending** (Codex-style dictation & attachment workflow).
+Records audio or screen video with `contextclip.exe` and stages the finished results directly into Pi's chat input **without auto-sending** (attachment workflow).
 
 ## Features
 
@@ -11,20 +11,8 @@ Records audio or screen video with `contextclip.exe` and stages the finished res
 - **Automatic attachments on Enter:** the staged context points to the `interpret-recordings` skill and includes recording metadata, timestamped transcript, `events.json` click/keystroke timeline, and file paths (`video.mp4` / `narration.wav` / `system.wav`). Pi attaches up to six user screenshots and, for video, up to three JPEG overview grids in page order without re-encoding. The context lists grid time ranges and explains that tiles are labelled `mm:ss`. Use `get_overview(id, page)` for further pages and `get_frames` or `get_clip` for details; individual keyframes aren't attached. System and application speech stays in the source-labeled context, separate from the editable message. The video loopback WAV is used locally for transcription and isn't attached.
 - **`/rec attach [id]`** stages the latest (or specific) finalized recording manually.
 - **View the attachment:** run **`/rec show`** or press **Alt+W** to preview the recording context, transcript, screenshot count and paths, overview grid count and time ranges, events, and media paths. This opens a local preview; edits there are discarded and nothing is sent.
-- **Detach the attachment:** **`/rec clear`** (alias **`/rec cancel`**) stops staging or detaches a staged recording. **Alt+X** detaches a staged recording too. Detaching does not close desktop setup, stop an active recording, or undo microphone dictation already pasted into the draft.
+- **Detach the attachment:** **`/rec clear`** (alias **`/rec cancel`**) stops staging or detaches a staged recording. **Alt+X** detaches a staged recording too. Detaching does not close desktop setup or stop an active recording.
 - **Fullscreen Pi:** click **View** or **✕** on the attachment widget. In regular mode, use the commands or shortcuts; the terminal handles mouse input itself.
-
-### Draft dictation: `/narrate`
-
-In the Pi / Gentle Shell terminal UI, enter **`/narrate`** and choose **Start microphone dictation**. A current ContextClip executable and local Whisper setup are required. The dictation status shows whether it's starting, listening, finishing the last phrase, or paused.
-
-- **Alt+N** pauses or resumes without clearing your draft. Pause stops capture and lets the last accepted speech finish transcribing. Once paused, resume adds to the same draft.
-- **Enter** on a nonempty ordinary draft pauses dictation without sending. While speech is finishing, Enter still won't send. Once the status reads **Paused**, press Enter again to send and close dictation. Any staged `/rec` attachment remains available for that send.
-- **Alt+J** closes dictation without sending or discarding text already inserted. It cancels pending speech rather than waiting for its text. Ending the Pi session also closes dictation.
-
-Only settled text is pasted at the editor insertion point. Dictation never auto-sends or creates a recording attachment, recording package, or saved transcript. It uses a private child process, not the tray's recording connection; native Whisper may use temporary inference files. If the executable doesn't answer the dictation handshake, no start request is sent. Update ContextClip before retrying; older executables may briefly try to start their normal tray path instead.
-
-Enter handling only applies when Pi delivers an ordinary interactive `input` event. Use **Alt+N** to pause even with an empty editor or when Pi bypasses that hook. Slash commands, API input, and explicit follow-up events aren't dictation submissions. After Enter clears the editor, Pi exposes the normalized submitted text, not its original whitespace, paste markers, caret, or undo history.
 
 ### Optional retention: `/rec prune`
 
@@ -47,7 +35,7 @@ The app writes `<library_root>/.status/current.json` atomically: `{"version":1,"
 
 ## MCP access
 
-The local ContextClip MCP server lets connected clients read recordings and start captures without a confirmation prompt. Connect only clients you trust. This does not change how Pi stages attachments or the separate desktop confirmation for `/rec prune`.
+The local ContextClip MCP server lets connected clients read recordings and request captures. The app does not prompt before capture starts; the MCP tool descriptions and skill require the agent to confirm screen or audio capture with you in the conversation first. Connect only clients you trust. This does not change how Pi stages attachments or the separate desktop confirmation for `/rec prune`.
 
 ## Enable in Gentle Shell / Pi
 
