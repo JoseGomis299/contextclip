@@ -155,11 +155,15 @@ impl WhisperConfig {
         found.into_iter().next()
     }
 
-    /// Looks for `whisper-cli.exe` (or `whisper-cli`/`main.exe`) and a `.bin`
-    /// ggml model file inside `dir`. Silero VAD models (`ggml-silero-*.bin`)
-    /// are never chosen as the Whisper model.
+    /// Looks for `whisper-cli` (or the platform's `.exe`/`main` variants)
+    /// and a `.bin` ggml model file inside `dir`. Silero VAD models
+    /// (`ggml-silero-*.bin`) are never chosen as the Whisper model.
     pub fn discover_in(dir: &Path) -> (Option<PathBuf>, Option<PathBuf>) {
-        let cli = ["whisper-cli.exe", "whisper-cli", "main.exe"]
+        #[cfg(windows)]
+        let names = ["whisper-cli.exe", "whisper-cli", "main.exe"];
+        #[cfg(not(windows))]
+        let names = ["whisper-cli", "main", "whisper-cli.exe", "main.exe"];
+        let cli = names
             .into_iter()
             .map(|name| dir.join(name))
             .find(|path| path.is_file());
@@ -176,8 +180,9 @@ impl WhisperConfig {
 
     /// Reads [`CLI_ENV`] and [`MODEL_ENV`]. For unset paths, first looks in
     /// the `whisper` directory beside the installed recorder's `bin` directory,
-    /// then in `%LOCALAPPDATA%\contextclip\whisper\`. [`VAD_MODEL_ENV`], when
-    /// set, replaces the VAD model found next to the Whisper model.
+    /// then in `%LOCALAPPDATA%\contextclip\whisper\` on Windows or the XDG
+    /// data directory and `~/.local/share/contextclip/whisper` on Unix.
+    /// [`VAD_MODEL_ENV`], when set, replaces the VAD model found next to the model.
     pub fn from_env() -> Result<Self, Unavailable> {
         let mut config = Self::from_env_paths()?;
         if let Some(vad) = std::env::var_os(VAD_MODEL_ENV).map(PathBuf::from).filter(|p| !p.as_os_str().is_empty()) {
@@ -195,11 +200,7 @@ impl WhisperConfig {
                 .filter(|(cli, model)| {
                     (env_cli.is_some() || cli.is_some()) && (env_model.is_some() || model.is_some())
                 })
-                .or_else(|| {
-                    std::env::var_os("LOCALAPPDATA")
-                        .map(|root| PathBuf::from(root).join("contextclip").join("whisper"))
-                        .map(|dir| Self::discover_in(&dir))
-                })
+                .or_else(|| discover_user_whisper(env_cli.is_some(), env_model.is_some()))
                 .unwrap_or((None, None))
         } else {
             (None, None)
@@ -219,11 +220,55 @@ impl WhisperConfig {
     }
 }
 
+fn discover_user_whisper(has_cli: bool, has_model: bool) -> Option<(Option<PathBuf>, Option<PathBuf>)> {
+    #[cfg(windows)]
+    let _ = (has_cli, has_model);
+    for dir in user_whisper_dirs() {
+        let found = WhisperConfig::discover_in(&dir);
+        #[cfg(windows)]
+        return Some(found);
+        #[cfg(not(windows))]
+        if (has_cli || found.0.is_some()) && (has_model || found.1.is_some()) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn user_whisper_dirs() -> Vec<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .map(|root| PathBuf::from(root).join("contextclip").join("whisper"))
+        .into_iter()
+        .collect()
+}
+
+#[cfg(not(windows))]
+fn user_whisper_dirs() -> Vec<PathBuf> {
+    unix_whisper_dirs(std::env::var_os("XDG_DATA_HOME"), std::env::var_os("HOME"))
+}
+
+#[cfg(any(not(windows), test))]
+fn unix_whisper_dirs(
+    xdg_data_home: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(data) = xdg_data_home.map(PathBuf::from).filter(|root| root.is_absolute()) {
+        dirs.push(data.join("contextclip").join("whisper"));
+    }
+    if let Some(home) = home.filter(|root| !root.is_empty()) {
+        dirs.push(PathBuf::from(home).join(".local/share/contextclip/whisper"));
+    }
+    dirs
+}
+
 fn installed_whisper_dir() -> Option<PathBuf> {
-    // The native installer's --root places bin/contextclip.exe and whisper/ under one root.
+    // The native installer's --root places bin/contextclip[.exe] and whisper/ under one root.
     let exe = std::env::current_exe().ok()?;
     let bin = exe.parent()?;
-    if !exe.file_name()?.eq_ignore_ascii_case("contextclip.exe")
+    let executable = if cfg!(windows) { "contextclip.exe" } else { "contextclip" };
+    if !exe.file_name()?.eq_ignore_ascii_case(executable)
         || !bin.file_name()?.eq_ignore_ascii_case("bin")
     {
         return None;
@@ -246,4 +291,38 @@ fn is_vad_model(path: &Path) -> bool {
     path.file_name()
         .and_then(|n| n.to_str())
         .is_some_and(|n| n.to_ascii_lowercase().starts_with("ggml-silero-"))
+}
+
+#[cfg(test)]
+mod portability_tests {
+    use super::*;
+
+    #[test]
+    fn unix_whisper_dirs_check_xdg_then_the_default_local_data_dir() {
+        let root = std::env::current_dir().unwrap();
+        let data = root.join("run/user/1000/data");
+        let home = root.join("home/ana");
+        let fallback = home.join(".local/share/contextclip/whisper");
+        assert_eq!(
+            unix_whisper_dirs(Some(data.clone().into_os_string()), Some(home.clone().into_os_string())),
+            vec![data.join("contextclip/whisper"), fallback.clone()]
+        );
+        assert_eq!(
+            unix_whisper_dirs(None, Some(home.into_os_string())),
+            vec![fallback]
+        );
+        assert!(unix_whisper_dirs(None, None).is_empty());
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn unix_discovery_uses_extensionless_cli_and_server_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let cli = dir.path().join("whisper-cli");
+        let model = dir.path().join("ggml-tiny.bin");
+        std::fs::write(&cli, b"fixture").unwrap();
+        std::fs::write(&model, b"fixture").unwrap();
+        assert_eq!(WhisperConfig::discover_in(dir.path()), (Some(cli.clone()), Some(model.clone())));
+        assert_eq!(WhisperConfig::new(cli, model).server_path(), dir.path().join("whisper-server"));
+    }
 }
