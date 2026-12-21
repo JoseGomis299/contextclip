@@ -184,13 +184,68 @@ fn write_inventory(root: &Path, files: &Files) -> Result<(), String> {
 }
 
 fn replace_file(path: &Path, exists: bool, write: impl FnOnce(&mut File) -> io::Result<()>) -> Result<(), String> {
-    let mut temp = at(path, tempfile::NamedTempFile::new_in(parent(path)?))?;
+    let dir = parent(path)?;
+    let mut temp = at(path, tempfile::NamedTempFile::new_in(dir))?;
     at(path, write(temp.as_file_mut()))?;
     at(path, temp.as_file_mut().sync_all())?;
     // Replace the directory entry, not its contents: a hardlink may have other owners.
     let result = if exists { temp.persist(path) } else { temp.persist_noclobber(path) };
-    result.map(|_| ()).map_err(|error| format!("Could not replace '{}': {}", path.display(), error.error))
+    match result {
+        Ok(_) => Ok(()),
+        #[cfg(windows)]
+        Err(error) if exists && error.error.kind() == io::ErrorKind::PermissionDenied => {
+            replace_locked_windows_file(path, dir, error.file)
+        }
+        Err(error) => Err(format!("Could not replace '{}': {}", path.display(), error.error)),
+    }
 }
+
+#[cfg(windows)]
+fn replace_locked_windows_file(path: &Path, dir: &Path, temp: tempfile::NamedTempFile) -> Result<(), String> {
+    // Windows rejects overwriting a running executable (os error 5), but allows
+    // renaming it aside within the same directory before placing the new file.
+    let slot = at(path, tempfile::Builder::new().prefix(".contextclip-old-").suffix(".old").tempfile_in(dir))?;
+    let (_, displaced) = slot.keep().map_err(|error| format!("Could not replace '{}': {}", path.display(), error.error))?;
+    if let Err(error) = fs::rename(path, &displaced) {
+        let _ = fs::remove_file(&displaced);
+        return Err(format!("Could not replace '{}': {error}", path.display()));
+    }
+    match temp.persist_noclobber(path) {
+        Ok(_) => {
+            let _ = fs::remove_file(&displaced);
+            Ok(())
+        }
+        Err(error) => {
+            let _ = fs::rename(&displaced, path);
+            Err(format!("Could not replace '{}': {}", path.display(), error.error))
+        }
+    }
+}
+
+#[cfg(windows)]
+fn cleanup_displaced_binaries(root: &Path) -> Result<(), String> {
+    let bin = root.join("bin");
+    if !directory_chain(&bin)? || checked(&bin, true)?.is_none() {
+        return Ok(());
+    }
+    let _guard = pin_directories(&bin)?;
+    let entries = at(&bin, fs::read_dir(&bin))?;
+    for entry in entries {
+        let entry = at(&bin, entry)?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if name.starts_with(".contextclip-old-") && name.ends_with(".old") {
+            let candidate = entry.path();
+            if checked(&candidate, false)?.is_some() {
+                let _ = fs::remove_file(&candidate);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn cleanup_displaced_binaries(_: &Path) -> Result<(), String> { Ok(()) }
 
 fn same_content(source: &mut File, destination: File) -> io::Result<bool> {
     if source.metadata()?.len() != destination.metadata()?.len() {
@@ -311,6 +366,7 @@ pub fn install(source: &Path, root: &Path, plugins: &[String]) -> Result<(), Str
     for file in &stale {
         remove_file(&root.join(file))?;
     }
+    cleanup_displaced_binaries(root)?;
     prune(root, &stale)?;
     copy_file(&source.join(META), &root.join(META))?;
     if !stale.is_empty() {
@@ -331,6 +387,7 @@ pub fn uninstall(root: &Path) -> Result<(), String> {
     for file in &files {
         remove_file(&root.join(file))?;
     }
+    cleanup_displaced_binaries(root)?;
     prune(root, &files)?;
     remove_file(&root.join(INVENTORY))
 }

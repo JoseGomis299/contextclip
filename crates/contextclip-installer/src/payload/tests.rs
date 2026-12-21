@@ -231,3 +231,44 @@ fn refuses_linked_ancestors_and_managed_subdirectories() {
     let error = validate(&source).unwrap_err();
     assert!(error.contains("link or reparse point"), "{error}");
 }
+
+#[cfg(windows)]
+#[test]
+fn update_replaces_running_windows_binary_and_cleans_displaced_copy_later() {
+    use std::process::{Command, Stdio};
+
+    let temp = tempfile::tempdir().unwrap();
+    let v1 = temp.path().join("v1");
+    let v2 = temp.path().join("v2");
+    let root = temp.path().join("installed");
+    stage(&v1);
+    stage(&v2);
+    let system_exe = Path::new(r"C:\Windows\System32\sort.exe");
+    let running_bytes = fs::read(system_exe).unwrap();
+    put(&v1, MCP, &running_bytes);
+    put(&v2, MCP, b"contextclip-mcp v2");
+
+    install(&v1, &root, &[]).unwrap();
+    let mut child = Command::new(root.join(MCP))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let update_result = install(&v2, &root, &[]);
+    let _ = child.kill();
+    let _ = child.wait();
+
+    update_result.expect("updating a running Windows binary should succeed by displacing the old file");
+    assert_eq!(fs::read(root.join(MCP)).unwrap(), b"contextclip-mcp v2");
+
+    // Once the old process has exited, a subsequent install/uninstall cleans up any displaced `.old` file.
+    install(&v2, &root, &[]).unwrap();
+    let leftovers: Vec<_> = fs::read_dir(root.join("bin"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(".contextclip-old-"))
+        .collect();
+    assert!(leftovers.is_empty(), "leftover displaced binaries: {leftovers:?}");
+}

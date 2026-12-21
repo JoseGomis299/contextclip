@@ -10,9 +10,6 @@
     redirection, PowerShell stream redirection, and a -NonInteractive PowerShell host
     use the unattended path.
 
-    Connected local MCP clients can take screenshots, record the screen or microphone,
-    and read any recording without confirmation.
-
       1. Gets the binaries:
          - From a clone (this script lives in <repo>\scripts): runs the documented
            `cargo build --workspace --release` and uses target\release.
@@ -120,7 +117,6 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $script:ServerName = 'contextclip'
-$script:McpAccessNotice = 'Connected local MCP clients can take screenshots, record the screen or microphone, and read any recording without confirmation.'
 $script:SkillName = 'interpret-recordings'
 $script:ExtensionName = 'pi-contextclip'
 $script:AssetName = 'contextclip-windows-x64.zip'
@@ -1310,7 +1306,6 @@ function Get-GuidedInstallPlan {
     Write-Host "  MCP / skills: $(if ($selected.Count) { $selected -join ', ' } else { '(none)' })"
     Write-Host "  Extension   : $extensionSummary"
     Write-Host "  Whisper     : $(if ($model -eq 'skip') { 'skip (leave existing Whisper in place)' } else { "$model (backend: $WhisperBackend)" })"
-    Write-Host $script:McpAccessNotice
     if ((Read-GuidedChoice 'Apply changes? [y/N]:') -notin @('y', 'yes')) { Write-Host 'Cancelled. Nothing was changed.'; return }
 
     return @{
@@ -1350,7 +1345,6 @@ function Invoke-ContextClipInstall {
     }
     else {
         Write-Host "  Source      : $mode$(if ($mode -eq 'build') { " ($repoRoot)" })"
-        if (-not $Plan) { Write-Host $script:McpAccessNotice }
         $staging = $null
         try {
             $payload = $null

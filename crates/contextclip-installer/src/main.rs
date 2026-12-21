@@ -1,5 +1,5 @@
 use std::{env, fs, io::{self, IsTerminal}, path::{Path, PathBuf}, process::ExitCode};
-use contextclip_installer::{MCP_ACCESS_NOTICE, Plan, archive, clients, command, hardware, payload, ui, whisper};
+use contextclip_installer::{Plan, archive, clients, command, hardware, payload, ui, whisper};
 
 const HELP: &str = "ContextClip | Desktop setup
 
@@ -93,10 +93,8 @@ fn execute(plan: Plan, offline: Option<&Path>, dry: bool, force: bool) -> Result
     payload::validate_destination(root)?;
     if dry {
         println!("{}: {}\nMCP: {}\nPlugins: {}\nWhisper: {} ({})", plan.action, root.display(), plan.clients.join(","), plan.plugins.join(","), plan.model.as_deref().unwrap_or("skip"), plan.backend);
-        if setup { println!("{MCP_ACCESS_NOTICE}"); }
         return Ok(());
     }
-    if setup { println!("{MCP_ACCESS_NOTICE}"); }
     let remove = plan.action == "uninstall";
     if !remove {
         let current = version(root).ok();
@@ -167,7 +165,7 @@ fn default_root() -> Result<PathBuf, String> {
 fn run() -> Result<(),String> {
     let mut args = env::args().skip(1);
     let action = args.next();
-    if matches!(action.as_deref(), Some("--help" | "-h")) { println!("{HELP}\n\n{MCP_ACCESS_NOTICE}"); return Ok(()); }
+    if matches!(action.as_deref(), Some("--help" | "-h")) { println!("{HELP}"); return Ok(()); }
     let mut plan = Plan {
         root: default_root()?,
         backend: "auto".into(), action: "install".into(), ..Plan::default()

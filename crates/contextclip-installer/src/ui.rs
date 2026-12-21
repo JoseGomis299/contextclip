@@ -2,7 +2,7 @@ use std::io::{self, IsTerminal};
 
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 
-use crate::{MCP_ACCESS_NOTICE, Plan, hardware::Hardware};
+use crate::{Plan, hardware::Hardware};
 
 mod terminal;
 
@@ -221,12 +221,12 @@ impl<'a> Session<'a> {
     }
 
     fn notes(&self) -> Vec<(Tone, &str)> {
-        use Tone::{Normal, Warning};
+        use Tone::Normal;
         let index = self.cursor();
         match self.step {
             Step::Action => vec![(Normal, "Record your screen, annotate it and share evidence with AI assistants."), (Normal, ACTIONS[index].2)],
             Step::Clients if self.plan.action == "uninstall" => vec![(Normal, "Choose which MCP registrations to remove.")],
-            Step::Clients => vec![(Normal, "Space toggles a connection. Discovered clients start selected."), (Warning, MCP_ACCESS_NOTICE)],
+            Step::Clients => vec![(Normal, "Space toggles a connection. Discovered clients start selected.")],
             Step::Plugins if self.plan.action == "uninstall" => vec![(Normal, "Remove plugins separately from MCP registrations.")],
             Step::Plugins => vec![(Normal, "Plugins are optional and independent of MCP registrations.")],
             Step::Model => vec![(Normal, &self.hardware_summary), (Normal, MODELS[index].2)],
@@ -280,7 +280,6 @@ impl<'a> Session<'a> {
             row("Plugins", &selected(&self.plugins), Tone::Normal);
         }
         if self.setup() {
-            row("MCP access", MCP_ACCESS_NOTICE, Tone::Warning);
             match self.plan.model.as_deref() {
                 None => row("Whisper", "Do not install", Tone::Normal),
                 Some(model) => {

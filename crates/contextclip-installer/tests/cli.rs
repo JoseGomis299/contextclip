@@ -75,7 +75,7 @@ fn preview_does_not_modify_profiles() {
     let result = installer(home.path()).args(["--install", "--clients", "codex", "--plugins", "pi", "--model", "turbo", "--dry-run"]).output().unwrap();
     assert_eq!(result.status.code(), Some(0));
     assert!(result.stderr.is_empty());
-    assert_eq!(String::from_utf8(result.stdout).unwrap(), format!("install: {}\nMCP: codex\nPlugins: pi\nWhisper: turbo (auto)\nConnected local MCP clients can take screenshots, record the screen or microphone, and read any recording without confirmation.\n", home.path().join("contextclip").display()));
+    assert_eq!(String::from_utf8(result.stdout).unwrap(), format!("install: {}\nMCP: codex\nPlugins: pi\nWhisper: turbo (auto)\n", home.path().join("contextclip").display()));
     assert_eq!(fs::read_dir(home.path()).unwrap().count(), 0);
 }
 
@@ -85,7 +85,7 @@ fn openclaw_preview_accepts_client_and_plugin_without_modifying_profiles() {
     let result = installer(home.path()).args(["--install", "--clients", "openclaw", "--plugins", "openclaw", "--dry-run"]).output().unwrap();
     assert_eq!(result.status.code(), Some(0), "{result:?}");
     assert!(result.stderr.is_empty());
-    assert_eq!(String::from_utf8(result.stdout).unwrap(), format!("install: {}\nMCP: openclaw\nPlugins: openclaw\nWhisper: skip (auto)\nConnected local MCP clients can take screenshots, record the screen or microphone, and read any recording without confirmation.\n", home.path().join("contextclip").display()));
+    assert_eq!(String::from_utf8(result.stdout).unwrap(), format!("install: {}\nMCP: openclaw\nPlugins: openclaw\nWhisper: skip (auto)\n", home.path().join("contextclip").display()));
     assert_eq!(fs::read_dir(home.path()).unwrap().count(), 0);
 }
 
@@ -104,7 +104,7 @@ fn update_preview_leaves_old_permission_and_other_preferences_untouched() {
         let result = installer(home.path()).args(["--update", "--clients", "none", "--dry-run"]).output().unwrap();
         assert_eq!(result.status.code(), Some(0));
         assert!(result.stderr.is_empty());
-        assert_eq!(String::from_utf8(result.stdout).unwrap(), format!("update: {}\nMCP: \nPlugins: \nWhisper: skip (auto)\nConnected local MCP clients can take screenshots, record the screen or microphone, and read any recording without confirmation.\n", root.display()));
+        assert_eq!(String::from_utf8(result.stdout).unwrap(), format!("update: {}\nMCP: \nPlugins: \nWhisper: skip (auto)\n", root.display()));
         assert_eq!(fs::read(&config).unwrap(), original.as_bytes());
         assert_eq!(result_file_count(), 1);
         assert_eq!(fs::read_dir(home.path()).unwrap().count(), 1);
@@ -145,13 +145,13 @@ fn linux_rejects_cuda_whisper_before_touching_profiles_or_downloading() {
 }
 
 #[test]
-fn help_describes_mcp_access_without_a_permission_setting() {
+fn help_omits_permission_setting_and_unattended_access_notice() {
     let home = tempfile::tempdir().unwrap();
     let result = installer(home.path()).arg("--help").output().unwrap();
     assert_eq!(result.status.code(), Some(0));
     assert!(result.stderr.is_empty());
     let help = String::from_utf8(result.stdout).unwrap();
-    assert!(help.lines().any(|line| line == "Connected local MCP clients can take screenshots, record the screen or microphone, and read any recording without confirmation."), "{help}");
+    assert!(!help.contains("without confirmation"), "{help}");
     assert!(help.contains("--clients auto|all|none|pi,opencode,codex,antigravity,claude,openclaw"), "{help}");
     assert!(help.contains("--plugins none|pi,openclaw"), "{help}");
     assert!(!help.contains("Unattended capture consent"), "{help}");

@@ -121,14 +121,15 @@ fn install_and_update_go_from_plugins_directly_to_whisper() {
 }
 
 #[test]
-fn setup_review_discloses_automatic_capture_and_media_access() {
+fn setup_screens_omit_unattended_access_notice() {
     let (plan, screens) = play(
         session(install(vec![]), &["pi"], &[]),
         &[Enter, SPACE, Enter, Enter, Enter, Enter, CONFIRM],
     );
     assert_eq!(plan.unwrap().clients, ["pi"]);
-    let review = screens.last().unwrap().join(" ");
-    assert!(review.contains("Connected local MCP clients can take screenshots, record the screen or microphone, and read any recording without confirmation."), "{review}");
+    let all = screens.iter().map(|lines| lines.join(" ")).collect::<Vec<_>>().join("\n");
+    assert!(!all.contains("without confirmation"), "{all}");
+    assert!(!all.contains("MCP access"), "{all}");
 }
 
 #[test]
