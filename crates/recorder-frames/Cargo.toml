@@ -1,6 +1,6 @@
 [package]
 name = "recorder-frames"
-version = "0.6.1"
+version = "0.7.0"
 edition = "2024"
 publish = false
 description = "Recording frames: Media Foundation decode and WIC encode, plus platform-free image comparison and overview grids"
