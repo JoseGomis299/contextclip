@@ -75,6 +75,9 @@ impl Drop for AudioCapture {
             if worker.handle.thread().id() != thread::current().id() {
                 let _ = worker.handle.join();
             }
+            if let Ok(mut child) = worker.child.lock() {
+                let _ = child.wait();
+            }
         }
     }
 }
@@ -268,6 +271,37 @@ mod tests {
         assert!(chunks[0].samples.iter().all(|sample| *sample == 0.0));
         assert!(chunks[0].media_time <= chunks[1].media_time);
         drop(chunks);
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn dropping_capture_reaps_the_ffmpeg_child() {
+        let tmp = scratch();
+        let pid_file = tmp.join("pid");
+        let script = format!(
+            "#!/bin/sh\necho $$ > '{}'\nhead -c 3840 /dev/zero\nexec sleep 60\n",
+            pid_file.display()
+        );
+        let program = fake_ffmpeg(&tmp, &script);
+        let capture = start_with(
+            &[CaptureSource::Microphone],
+            crate::shared_clock(Instant::now()),
+            |_| {},
+            program.to_str().unwrap(),
+        )
+        .unwrap();
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        while !pid_file.exists() && Instant::now() < deadline {
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let pid: u32 = fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+        capture.stop();
+        let proc_path = std::path::PathBuf::from(format!("/proc/{pid}"));
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        while proc_path.exists() && Instant::now() < deadline {
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!proc_path.exists(), "ffmpeg pid {pid} was left alive or as a zombie");
         fs::remove_dir_all(tmp).unwrap();
     }
 

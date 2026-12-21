@@ -494,6 +494,7 @@ dependencies = [
 name = "recorder-capture"
 version = "0.5.0"
 dependencies = [
+ "libc",
  "recorder-session",
  "windows",
  "windows-future",

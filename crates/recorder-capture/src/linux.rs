@@ -95,12 +95,15 @@ created = call_request("CreateSession", GLib.Variant("(a{sv})", ({
 session = created["session_handle"]
 name = token("sources")
 call_request("SelectSources", GLib.Variant("(oa{sv})", (session, {
+    "handle_token": GLib.Variant("s", name),
     "types": GLib.Variant("u", types),
     "multiple": GLib.Variant("b", False),
     "cursor_mode": GLib.Variant("u", 2),
 })), name)
 name = token("start")
-started = call_request("Start", GLib.Variant("(os)", (session, "")), name)
+started = call_request("Start", GLib.Variant("(osa{sv})", (session, "", {
+    "handle_token": GLib.Variant("s", name),
+})), name)
 streams = started.get("streams")
 if not streams:
     raise RuntimeError("portal returned no screen-cast stream")
@@ -125,8 +128,13 @@ child = subprocess.Popen([
 def stop(signum=None, frame=None):
     try:
         child.terminate()
+        child.wait(timeout=1)
     except Exception:
-        pass
+        try:
+            child.kill()
+            child.wait(timeout=1)
+        except Exception:
+            pass
     os._exit(0)
 signal.signal(signal.SIGTERM, stop)
 signal.signal(signal.SIGINT, stop)
@@ -146,8 +154,13 @@ try:
 finally:
     try:
         child.terminate()
+        child.wait(timeout=1)
     except Exception:
-        pass
+        try:
+            child.kill()
+            child.wait(timeout=1)
+        except Exception:
+            pass
 "##;
 
 #[derive(Debug)]
@@ -779,14 +792,13 @@ impl PreparedCapture {
 impl Drop for PreparedCapture {
     fn drop(&mut self) {
         if let Some(child) = self.child.as_mut() {
-            let _ = child.kill();
-            let _ = child.wait();
+            terminate_child(child);
         }
     }
 }
 
 struct CaptureFeed {
-    child: Arc<Mutex<Child>>,
+    child: Option<Arc<Mutex<Child>>>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -828,13 +840,14 @@ impl CaptureFeed {
                 }
             })
             .map_err(|error| backend_error(format!("cannot start capture thread: {error}")))?;
-        Ok(Self { child, worker: Some(worker) })
+        Ok(Self { child: Some(child), worker: Some(worker) })
     }
 
     fn stop(mut self) {
-        if let Ok(mut child) = self.child.lock() {
-            let _ = child.kill();
-            let _ = child.wait();
+        if let Some(shared) = self.child.take() {
+            if let Ok(mut child) = shared.lock() {
+                terminate_child(&mut child);
+            }
         }
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
@@ -844,8 +857,10 @@ impl CaptureFeed {
 
 impl Drop for CaptureFeed {
     fn drop(&mut self) {
-        if let Ok(mut child) = self.child.lock() {
-            let _ = child.kill();
+        if let Some(shared) = self.child.take() {
+            if let Ok(mut child) = shared.lock() {
+                terminate_child(&mut child);
+            }
         }
         if let Some(worker) = self.worker.take() {
             if worker.thread().id() != thread::current().id() {
@@ -866,8 +881,7 @@ fn spawn_portal(types: u32, one_frame: bool) -> Result<(Child, std::process::Chi
     match read_portal_header(&mut stdout) {
         Ok(size) => Ok((child, stdout, stderr, size)),
         Err(error) => {
-            let _ = child.kill();
-            let _ = child.wait();
+            terminate_child(&mut child);
             let detail = read_stderr(&mut stderr);
             Err(backend_error(format!(
                 "Wayland portal capture did not start: {error}{}",
@@ -907,11 +921,31 @@ fn capture_wayland_once(types: u32) -> Result<ComposedFrame, RecorderError> {
     let (mut child, mut stdout, mut stderr, size) = spawn_portal(types, true)?;
     let mut bgra = vec![0u8; size.byte_len()];
     let read = stdout.read_exact(&mut bgra);
-    let _ = child.kill();
-    let _ = child.wait();
+    terminate_child(&mut child);
     read.map_err(|error| backend_error(format!("Wayland portal capture ended: {error}: {}", read_stderr(&mut stderr))))?;
     Ok(ComposedFrame { size, bgra, media_time: Duration::ZERO })
 }
+fn terminate_child(child: &mut Child) {
+    if let Ok(Some(_)) = child.try_wait() {
+        return;
+    }
+    let pid = child.id();
+    if pid != 0 {
+        // SAFETY: kill is called with a live PID we own and a standard signal.
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM); }
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) => thread::sleep(Duration::from_millis(10)),
+            Err(_) => break,
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 fn read_stderr(stderr: &mut Option<std::process::ChildStderr>) -> String {
     let mut bytes = Vec::new();
     if let Some(pipe) = stderr.take() {
@@ -1131,7 +1165,7 @@ fn wayland_selected() -> bool {
 
 fn x11_display() -> Result<String, RecorderError> {
     env::var("DISPLAY").ok().filter(|value| !value.is_empty())
-        .ok_or_else(|| backend_error("X11 capture requires DISPLAY; Wayland portal capture is not available yet"))
+        .ok_or_else(|| backend_error("X11 capture requires DISPLAY and no Wayland session was selected"))
 }
 
 fn command_text(program: &str, args: &[&str]) -> Option<String> {
@@ -1332,6 +1366,30 @@ mod tests {
         for bad in [b"0 240\n".as_slice(), b"320 -240\n".as_slice(), b"320\n".as_slice(), b"".as_slice()] {
             assert!(read_portal_header(&mut io::Cursor::new(bad)).is_err());
         }
+    }
+
+    #[test]
+    fn terminate_child_uses_sigterm_so_portal_helpers_clean_their_children() {
+        let root = env::temp_dir().join(format!("contextclip-capture-term-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir(&root).unwrap();
+        let marker = root.join("cleaned");
+        let mut child = ProcessCommand::new("python3")
+            .args([
+                "-c",
+                "import pathlib, signal, sys, time; signal.signal(signal.SIGTERM, lambda *_: (pathlib.Path(sys.argv[1] + '.term').write_text('ok'), sys.exit(0))); pathlib.Path(sys.argv[1]).write_text('ready'); time.sleep(60)",
+            ])
+            .arg(&marker)
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+            .spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !marker.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(marker.exists(), "helper did not install its signal handler");
+        terminate_child(&mut child);
+        assert_eq!(fs::read_to_string(root.join("cleaned.term")).unwrap(), "ok");
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

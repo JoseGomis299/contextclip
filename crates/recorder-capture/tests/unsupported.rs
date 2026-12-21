@@ -24,7 +24,7 @@ fn missing_x11_display_fails_without_creating_a_recording() {
     let files = fs::read_dir(&scratch).unwrap().count();
     fs::remove_dir_all(&scratch).expect("remove test scratch");
 
-    let expected = b"Error: Backend(\"X11 capture requires DISPLAY; Wayland portal capture is not available yet\")\n";
+    let expected = b"Error: Backend(\"X11 capture requires DISPLAY and no Wayland session was selected\")\n";
     assert_eq!(files, 0);
     assert_eq!(probe.status.code(), Some(1));
     assert!(probe.stdout.is_empty());
