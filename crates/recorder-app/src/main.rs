@@ -60,7 +60,14 @@ fn main() {
 
 #[cfg(target_os = "linux")]
 fn main() {
+    use std::sync::Arc;
+
     use recorder_app::control::{ControlSocket, Decider, Decision, Question, control_socket_from_env};
+    use recorder_app::keyframes::MediaFoundationFrames;
+    use recorder_app::linux::{self, LinuxMedia};
+    use recorder_app::session::{RecordingSession, library_root_from_env};
+    use recorder_app::transcription::WhisperTranscriber;
+    use recorder_library::Library;
 
     struct NoDesktopBackend;
     impl Decider for NoDesktopBackend {
@@ -70,14 +77,46 @@ fn main() {
     }
 
     if std::env::args_os().nth(1).is_some() {
-        eprintln!("contextclip: the Linux control host takes no arguments; desktop capture and dictation are not available yet");
+        eprintln!("contextclip: the Linux desktop app takes no arguments; dictation is not available yet");
         std::process::exit(1);
     }
 
+    let path = match control_socket_from_env() {
+        Ok(path) => path,
+        Err(error) => {
+            eprintln!("contextclip: {error}");
+            std::process::exit(1);
+        }
+    };
+    let socket = match ControlSocket::bind(path) {
+        Ok(socket) => socket,
+        Err(error) => {
+            eprintln!("contextclip: {error}");
+            std::process::exit(1);
+        }
+    };
+    let has_display = ["DISPLAY", "WAYLAND_DISPLAY"].into_iter()
+        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()));
+    if !has_display {
+        // Preserve the original control-only behavior for headless service
+        // environments. In particular, no library or desktop state is opened.
+        if let Err(error) = socket.run(NoDesktopBackend) {
+            eprintln!("contextclip: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     let result = (|| -> Result<(), Box<dyn std::error::Error>> {
-        let path = control_socket_from_env()?;
-        let socket = ControlSocket::bind(path)?;
-        socket.run(NoDesktopBackend)?;
+        let root = library_root_from_env();
+        let library = Library::open(&root)?;
+        let session = RecordingSession::new(library, LinuxMedia, Arc::new(WhisperTranscriber::from_env()))
+            .with_frame_backend(Arc::new(MediaFoundationFrames));
+        let mut session = session;
+        let processing = session.subscribe_to_processing();
+        session.publish_idle_status();
+        session.recover_interrupted_keyframes();
+        linux::run(session, socket, processing)?;
         Ok(())
     })();
     if let Err(error) = result {

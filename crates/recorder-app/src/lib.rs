@@ -32,5 +32,7 @@ pub mod toolbar;
 pub mod tooltip;
 pub mod transcription;
 pub mod whisper_install;
+#[cfg(target_os = "linux")]
+pub mod linux;
 #[cfg(windows)]
 pub mod win;

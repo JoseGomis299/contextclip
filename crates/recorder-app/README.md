@@ -1,8 +1,10 @@
-# recorder-app: ContextClip tray recorder
+# recorder-app: ContextClip desktop recorder
 
-Windows tray shell (`contextclip.exe`) wired to the real pipeline:
-`recorder-capture` (video), `recorder-audio` (WASAPI), `recorder-library`
-(packages) and `recorder-transcribe` (local Whisper).
+Native Windows and Linux desktop shells (`contextclip.exe` / `contextclip`) wired to the real pipeline:
+`recorder-capture` (video), `recorder-audio` (WASAPI or PulseAudio/PipeWire), `recorder-library`
+(packages) and `recorder-transcribe` (local Whisper). Linux uses GTK3, Cairo/Pango,
+StatusNotifierItem, X11 key grabs, and XDG desktop portals; it does not emulate
+UI with terminal or message-box commands.
 
 ## Use
 
@@ -102,12 +104,51 @@ phrase; continuous speech is split after at most four seconds of audio. This
 is not a word-boundary guarantee.
 Pause drains frames already accepted from WASAPI, not unread device buffers.
 
-## Linux control host
+## Linux desktop app
 
-Run `contextclip` without arguments on Linux to serve the same JSON control
-protocol as Windows. The desktop backend is not available yet: recording,
-annotated capture and retention requests are refused without opening or
-changing the library. Windows capture and `--narrate-stdio` are unchanged.
+Run `contextclip` without arguments on Linux in an X11 or Wayland desktop session.
+The GTK3 app opens the recording library, registers a StatusNotifierItem tray,
+starts global shortcuts, and serves the same JSON control protocol as Windows.
+The tray provides source selection, capture setup, audio-only recording,
+pause/resume, screenshots, annotation, and Quit. A native recording toolbar and
+processing/status window remain available even when the desktop has no
+StatusNotifierWatcher (the app reports that degraded tray state).
+
+- **Sources and audio.** X11 lists monitors and top-level windows through the
+  existing capture backend. Wayland cannot enumerate another application's
+  windows or monitors: setup offers **Desktop or window (desktop portal)** and
+  the compositor's own portal picker chooses the actual source when capture
+  starts. Audio-only modes use the existing PulseAudio/PipeWire-compatible
+  backend. Application-specific audio is not currently supported by the Linux
+  audio backend and is never replaced silently with the system mix.
+- **Shortcuts.** X11 uses real root-window key grabs (including CapsLock and
+  NumLock variants). Wayland uses `org.freedesktop.portal.GlobalShortcuts` when
+  the compositor implements it. Portal absence, rejection, or an X11 grab
+  conflict produces a visible warning; tray and toolbar controls still work.
+- **Annotation and screenshots.** The frozen canvas is a real GTK/Cairo drawing
+  area with pen, highlighter, line, arrow, rectangle, ellipse, eraser, colors,
+  brush sizes, undo/redo, and clear. Marks are passed to the same
+  `RecordingSession` overlay timeline as Windows. Region screenshots use the
+  existing picker state machine. Annotated-capture IPC supports stroke, arrow,
+  and native Pango text annotations.
+- **Processing.** Recording saved/transcript/key-frame milestones appear in a
+  native non-activating status window and in the tray's Last recording item.
+
+Current Linux limits, reported rather than silently emulated:
+
+- Camera capture/overlay, cursor trail, and global click/keystroke HUD are not
+  implemented by this backend. Their controls are not offered in setup, and a
+  configured shortcut reports the unsupported feature.
+- Wayland does not expose portable absolute window placement, global input, or
+  source bounds. Annotation/picker windows therefore use fullscreen presentation
+  there. Portal GlobalShortcuts support varies by compositor.
+- GTK/X11/Wayland has no portable equivalent of Windows
+  `WDA_EXCLUDEFROMCAPTURE`. Recording chrome exclusion is not guaranteed;
+  frozen annotation and region picker images themselves come from the captured
+  base frame, so their editing windows are not baked into those images.
+- Live Wayland compositor/PipeWire behavior is **not** verified by the automated
+  tests. X11 is exercised on Xvfb with synthetic XTEST input; the Wayland
+  GlobalShortcuts protocol is exercised against a strict mock D-Bus portal.
 
 The socket is `$XDG_RUNTIME_DIR/contextclip-control.sock`, or the absolute
 path in `CONTEXTCLIP_CONTROL_SOCKET`. Its existing parent must be owned by
@@ -116,13 +157,21 @@ ancestors. The socket itself is mode `0600`. No shared `/tmp` socket is
 used. If no secure directory is available, startup fails. An occupied path
 is never removed at startup. After a crash, verify the old app has stopped
 before manually removing a leftover socket. Each request and reply has a
-five-second I/O deadline separate from the backend's decision.
+five-second I/O deadline separate from the backend's decision. Control workers
+preserve the existing one-app-request-at-a-time refusal and normal socket
+cleanup on Quit.
+
+With no `DISPLAY` or `WAYLAND_DISPLAY`, the original headless control host is
+retained for service environments: recording, annotated capture, and retention
+requests are refused without opening or changing the library. This fallback
+does not replace or emulate the GTK desktop app.
 
 The Linux library path is `CONTEXTCLIP_LIBRARY` when set, otherwise
 `$XDG_DATA_HOME/contextclip/recordings` (default
-`$HOME/.local/share/contextclip/recordings`). The setup store uses
-`$XDG_CONFIG_HOME/contextclip/setup.json` (default
-`$HOME/.config/contextclip/setup.json`) when used by a desktop backend.
+`$HOME/.local/share/contextclip/recordings`). Configuration is read from
+`$XDG_CONFIG_HOME/contextclip/config.toml` (default
+`$HOME/.config/contextclip/config.toml`), and the setup store is the adjacent
+`setup.json`.
 
 ## AI control channel (MCP)
 
@@ -266,3 +315,19 @@ cargo test -p recorder-app --lib win::setup::tests::capture_setup_dialog_times_o
 # Drives the picker with synthetic targets and checks the capture-option defaults:
 cargo test -p recorder-app --lib win::setup::tests::native_setup_preview_is_checked_for_video_and_each_audio_only_choice -- --ignored --exact
 ```
+
+Linux deterministic/native checks (fresh Xvfb and an isolated D-Bus session;
+temporary XDG paths only):
+
+```sh
+cargo test -p recorder-app --test linux_desktop
+xvfb-run -a -s "-screen 0 800x600x24" dbus-run-session -- \
+  cargo test -p recorder-app --test linux_desktop -- --ignored --test-threads=1
+xvfb-run -a -s "-screen 0 800x600x24" dbus-run-session -- \
+  cargo test -p recorder-app --lib linux::shortcuts::tests:: -- --ignored --test-threads=1
+```
+
+The first native command creates GTK toolbars, status, canvas and picker
+widgets. The second also drives real X11 grabs with synthetic XTEST chords and
+checks the Wayland shortcut protocol against a strict mock portal. Neither uses
+a real compositor, profile, recording, credential, or device.

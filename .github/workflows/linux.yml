@@ -18,10 +18,10 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
-      - name: Install media tools
+      - name: Install media and native desktop tools
         run: |
           sudo apt-get update
-          sudo apt-get install --yes ffmpeg
+          sudo apt-get install --yes ffmpeg libgtk-3-dev xvfb dbus-x11 x11-xserver-utils x11-utils python3-gi
       - name: Check shell syntax
         run: |
           bash -n scripts/install.sh
@@ -30,6 +30,10 @@ jobs:
           bash -n scripts/package-release.test.sh
       - name: Rust workspace tests
         run: cargo test --locked --workspace -- --skip offline_install_update_and_remove_in_a_disposable_profile
+      - name: Native Linux desktop smoke tests
+        run: |
+          xvfb-run -a -s "-screen 0 800x600x24" dbus-run-session -- cargo test --locked -p recorder-app --test linux_desktop -- --ignored --test-threads=1
+          xvfb-run -a -s "-screen 0 800x600x24" dbus-run-session -- cargo test --locked -p recorder-app --lib linux::shortcuts::tests:: -- --ignored --test-threads=1
       - name: Extension tests
         run: node --test extensions/*/extension.test.ts
       - name: npm launcher tests
