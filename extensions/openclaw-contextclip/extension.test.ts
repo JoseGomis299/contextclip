@@ -66,11 +66,36 @@ function writeRecording(
 	}
 }
 
-interface CommandDefinition {
-	name: string;
-	description: string;
-	acceptsArgs: boolean;
-	handler: (ctx: { args?: string }) => Promise<{ text: string } | undefined>;
+// Relevant fields from OpenClaw's PluginCommandContext and PluginHookAgentContext.
+const owner = {
+	channel: "discord",
+	accountId: "work",
+	senderId: "alice",
+	sessionKey: "agent:main:discord:channel:team",
+	sessionId: "team-session",
+};
+const otherChat = { ...owner, sessionKey: "agent:main:discord:channel:other", sessionId: "other-session" };
+const unrelated = [
+	otherChat,
+	{ ...owner, senderId: "bob" },
+	{ ...owner, sessionKey: otherChat.sessionKey },
+	{ ...owner, sessionId: "after-reset" },
+	{ ...owner, channel: "telegram" },
+	{ ...owner, accountId: "another-account" },
+];
+
+type Identity = Partial<typeof owner>;
+type HookContext = Identity & { trigger?: string; inputProvenance?: { kind: string } };
+type TestCommand = Parameters<Parameters<ReturnType<typeof createContextClipExtension>>[0]["registerCommand"]>[0];
+
+function writeStatus(root: string, id: string, state: "recording" | "processing" | "done") {
+	const dir = path.join(root, ".status");
+	fs.mkdirSync(dir, { recursive: true });
+	fs.writeFileSync(path.join(dir, "current.json"), JSON.stringify({ version: 1, recording_id: id, state }));
+}
+
+function turn() {
+	return new Promise<void>((resolve) => setImmediate(resolve));
 }
 
 function mount(
@@ -78,24 +103,35 @@ function mount(
 	deps: NonNullable<Parameters<typeof createContextClipExtension>[0]> = {},
 ) {
 	const root = tempRoot(t);
-	const commands = new Map<string, CommandDefinition>();
-	const hooks = new Map<string, (event: { prompt: string }, ctx: unknown) => unknown>();
+	const commands = new Map<string, TestCommand>();
+	const hooks = new Map<string, (event: never, ctx: never) => unknown>();
 	createContextClipExtension({ libraryRoot: () => root, ...deps })({
-		registerCommand(definition: CommandDefinition) {
+		registerCommand(definition) {
 			assert.equal(commands.has(definition.name), false);
 			commands.set(definition.name, definition);
 		},
-		on(event: string, handler: (event: { prompt: string }, ctx: unknown) => unknown) {
+		on(event, handler) {
 			hooks.set(event, handler);
-			return () => {};
 		},
 	});
+	function emit(name: string, event: unknown, ctx: unknown) {
+		assert.ok(hooks.has(name), `Hook ${name} must be registered`);
+		return hooks.get(name)!(event as never, ctx as never);
+	}
+	const run = (args = "", identity: Identity = owner, isAuthorizedSender: boolean | null = true) =>
+		commands.get("rec")!.handler({ ...identity, args, isAuthorizedSender } as Parameters<TestCommand["handler"]>[0]);
+	t.after(async () => { await run("clear"); });
 	return {
 		root,
 		commands,
-		run: async (args = "") => commands.get("rec")!.handler({ args }),
-		prompt: async (prompt = "Explain this recording") => hooks.get("before_prompt_build")!({ prompt }, {}),
-		shutdown: async () => hooks.get("session_shutdown")?.({ prompt: "" }, {}),
+		hookNames: [...hooks.keys()],
+		run,
+		prompt: (prompt = "Explain this recording", identity: HookContext = owner, origin: string | null = "external_user") =>
+			emit("before_prompt_build", { prompt, messages: [] }, {
+				trigger: "user", inputProvenance: origin ? { kind: origin } : undefined, ...identity,
+			}),
+		end: (identity: Identity) =>
+			emit("session_end", { sessionId: identity.sessionId, sessionKey: identity.sessionKey, messageCount: 0 }, identity),
 	};
 }
 
@@ -129,7 +165,8 @@ test("registers only /rec with arguments and the prompt lifecycle hooks, never /
 	assert.equal(app.commands.has("narrate"), false);
 	assert.equal(app.commands.get("rec")!.acceptsArgs, true);
 	assert.match(app.commands.get("rec")!.description, /recording/i);
-	assert.equal(typeof app.prompt, "function");
+	assert.equal(app.commands.get("rec")!.requireAuth, true);
+	assert.deepEqual(app.hookNames.sort(), ["before_prompt_build", "gateway_stop", "session_end"]);
 });
 
 test("default, video, audio, mic, audio+sys, and system requests preserve Pi modes with OpenClaw identity", async (t) => {
@@ -183,43 +220,141 @@ test("attach, show, clear/cancel, ready, and prune retain their recording behavi
 	assert.equal(fs.existsSync(path.join(app.root, recordingId, "metadata.json")), true);
 });
 
-test("before_prompt_build prepends recording context and image data exactly once", async (t) => {
+test("before_prompt_build prepends text and ContextClip MCP retrieval guidance exactly once", async (t) => {
 	const app = mount(t);
 	writeRecording(app.root, recordingId, { transcript: true, screenshot: true, events: true });
 	await app.run(`attach ${recordingId}`);
-	const first = await app.prompt("Investigate the failure") as {
-		prependContext: string;
-		images?: Array<{ type: string; data: string; mimeType: string }>;
-	};
+	const first = await app.prompt("Investigate the failure") as { prependContext: string };
 	assert.match(first.prependContext, /^<contextclip-recording id="0123456789abcdef0123456789abcdef"/);
 	assert.match(first.prependContext, /Interpret this recording with the interpret-recordings skill\./);
 	assert.match(first.prependContext, /\[00:01 microphone\] Review the checkout failure/);
 	assert.match(first.prependContext, /click\(left @ 300,200\)/);
 	assert.match(first.prependContext, /key\(Ctrl\+S\)/);
-	assert.match(first.prependContext, /screenshot_paths:/);
-	assert.match(first.prependContext, /screenshots[\\/]1\.png/);
-	assert.doesNotMatch(first.prependContext, /Investigate the failure/);
-	assert.deepEqual(first.images, [{ type: "image", data: PNG_1X1.toString("base64"), mimeType: "image/png" }]);
+	assert.match(first.prependContext, /ContextClip MCP/);
+	assert.ok(first.prependContext.includes(`get_screenshot(id="${recordingId}", number=1)`));
+	assert.ok(first.prependContext.includes(`get_overview(id="${recordingId}", page=1)`));
+	assert.doesNotMatch(first.prependContext, /Investigate the failure|screenshot_paths:|screenshots_attached_as_images:/);
+	assert.deepEqual(Object.keys(first), ["prependContext"]);
 	assert.equal(await app.prompt("second turn"), undefined);
 });
 
-test("an approved recording stages finalized results for the next prompt without auto-sending", async (t) => {
+test("authorization and all scope fields are required before commands cause side effects", async (t) => {
+	let requests = 0;
+	let prunes = 0;
 	const app = mount(t, {
-		requestRecording: async () => ({ id: "recording", approved: true }),
-		waitForNewRecording: async (root) => {
-			const { loadRecording } = await import("./library.ts");
-			return loadRecording(root, recordingId);
+		requestRecording: async () => { requests++; return { id: null, approved: false }; },
+		requestPrune: async () => { prunes++; return { id: null, approved: false }; },
+	});
+	writeRecording(app.root);
+	assert.match((await app.run("attach"))!.text, /Attached/);
+	for (const args of ["video", "prune", "show", "clear", "ready", "attach"]) {
+		for (const authorized of [false, null]) {
+			assert.deepEqual(await app.run(args, owner, authorized), { text: "/rec requires an authorized OpenClaw sender." });
+		}
+	}
+	for (const field of Object.keys(owner) as Array<keyof typeof owner>) {
+		for (const value of [undefined, "  "]) {
+			const incomplete = { ...owner, [field]: value };
+			assert.deepEqual(await app.run("clear", incomplete), { text: "/rec requires an identifiable OpenClaw sender and session." });
+			assert.equal(await app.prompt("unidentified", incomplete), undefined);
+		}
+	}
+	assert.equal(requests, 0);
+	assert.equal(prunes, 0);
+	assert.match((await app.run("show"))!.text, /Checkout demo/);
+	assert.equal(fs.existsSync(path.join(app.root, recordingId, "metadata.json")), true);
+});
+
+test("only the owner's external user turn in the same live session consumes a stage", async (t) => {
+	const app = mount(t);
+	const otherId = "1".repeat(32);
+	writeRecording(app.root, recordingId, { title: "Alice capture" });
+	writeRecording(app.root, otherId, { title: "Other capture" });
+	await app.run(`attach ${recordingId}`);
+	for (const identity of unrelated) {
+		assert.deepEqual(await app.run("show", identity), { text: "No staged ContextClip recording." });
+		assert.deepEqual(await app.run("ready", identity), { text: "No pending recording processing wait." });
+		assert.deepEqual(await app.run("clear", identity), { text: "Detached staged ContextClip recording." });
+		assert.equal(await app.prompt("unrelated", identity), undefined);
+	}
+	await app.run(`attach ${otherId}`, otherChat);
+	for (const origin of ["inter_session", "internal_system", null]) {
+		assert.equal(await app.prompt("not a verified external turn", owner, origin), undefined);
+	}
+	assert.equal(await app.prompt("heartbeat", { ...owner, trigger: "heartbeat" }), undefined);
+	assert.equal(await app.prompt("/rec show"), undefined);
+	assert.match((await app.run("show"))!.text, /Alice capture/);
+	assert.match((await app.prompt("review", otherChat) as { prependContext: string }).prependContext, /Other capture/);
+	assert.match((await app.prompt("review") as { prependContext: string }).prependContext, /Alice capture/);
+	assert.equal(await app.prompt(), undefined);
+	assert.equal(await app.prompt("review", otherChat), undefined);
+});
+
+test("session_end clears only the ended session, including another sender in that session", async (t) => {
+	const app = mount(t);
+	writeRecording(app.root);
+	for (const identity of [owner, unrelated[1], otherChat]) await app.run("attach", identity);
+	await app.end({ sessionId: owner.sessionId });
+	assert.match((await app.run("show"))!.text, /Checkout demo/);
+	await app.end(owner);
+	for (const identity of [owner, unrelated[1]]) {
+		assert.deepEqual(await app.run("show", identity), { text: "No staged ContextClip recording." });
+		assert.equal(await app.prompt("review", identity), undefined);
+	}
+	assert.match((await app.run("show", otherChat))!.text, /Checkout demo/);
+});
+
+test("an approved capture watches its pinned ID, and only its owner can ready or consume it", async (t) => {
+	const otherId = "1".repeat(32);
+	const app = mount(t, {
+		requestRecording: async () => {
+			writeStatus(app.root, recordingId, "recording");
+			return { id: "request-id-not-recording-id", approved: true };
 		},
 	});
-	writeRecording(app.root, recordingId, { transcript: true, narration: false });
-	const started = await app.run("video");
-	assert.match(started!.text, /Recording started/);
+	assert.match((await app.run("video"))!.text, /Recording started/);
 	assert.equal(await app.prompt("too early"), undefined);
-	for (let attempt = 0; attempt < 20; attempt++) await new Promise((resolve) => setImmediate(resolve));
-	const injected = await app.prompt("review") as { prependContext: string };
-	assert.match(injected.prependContext, /<contextclip-recording/);
+	writeRecording(app.root, otherId, { title: "Unrelated finalized first" });
+	await new Promise((resolve) => setTimeout(resolve, 325));
+	assert.deepEqual(await app.run("show"), { text: "No staged ContextClip recording." });
+	writeStatus(app.root, recordingId, "processing");
+	writeRecording(app.root, recordingId, { title: "Owner capture" });
+	await new Promise((resolve) => setTimeout(resolve, 325));
+	assert.deepEqual(await app.run("ready", otherChat), { text: "No pending recording processing wait." });
+	await app.run("clear", otherChat);
+	assert.equal(await app.prompt("unrelated", otherChat), undefined);
+	assert.equal(await app.prompt("still processing"), undefined);
+	assert.deepEqual(await app.run("ready"), { text: "Attaching the recording with available results." });
+	await turn();
+	assert.equal(await app.prompt("unrelated", otherChat), undefined);
+	assert.match((await app.prompt("review") as { prependContext: string }).prependContext, /Owner capture/);
+	assert.equal(await app.prompt("again"), undefined);
+});
+
+test("canceling a pending app request prevents any later completion from staging", async (t) => {
+	let resolveRequest!: (reply: { id: string; approved: boolean }) => void;
+	const app = mount(t, {
+		requestRecording: () => new Promise((resolve) => { resolveRequest = resolve; }),
+	});
+	const pending = app.run("video");
+	await app.run("clear", otherChat);
+	await app.run("clear");
+	writeStatus(app.root, recordingId, "recording");
+	writeRecording(app.root);
+	resolveRequest({ id: "request", approved: true });
+	assert.deepEqual(await pending, { text: "Recording request canceled." });
+	await turn();
 	assert.equal(await app.prompt(), undefined);
-	await app.shutdown();
+});
+
+test("approval without an attributable recording ID never watches the shared library", async (t) => {
+	const app = mount(t, { requestRecording: async () => ({ id: "request", approved: true }) });
+	assert.deepEqual(await app.run("video"), {
+		text: "Recording started, but its ID could not be verified. When it finishes, use /rec attach <id>.",
+	});
+	writeRecording(app.root);
+	await turn();
+	assert.equal(await app.prompt(), undefined);
 });
 
 test("Windows and POSIX library paths honor explicit and platform defaults", () => {

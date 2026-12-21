@@ -1,25 +1,10 @@
-import fs from "node:fs";
-import path from "node:path";
-import { readOverview, type LoadedRecording, type OverviewPage, type TranscriptSegment } from "./library.ts";
-
-export interface ImageAttachment {
-	type: "image";
-	data: string;
-	mimeType: string;
-}
+import type { LoadedRecording, TranscriptSegment } from "./library.ts";
 
 export interface StagedRecording {
 	recording: LoadedRecording;
-	dictationText: string;
-	images: ImageAttachment[];
-	screenshotPaths: string[];
-	overviewPages: OverviewPage[];
-	overviewPageCount: number;
-	invalidOverviewIndex?: boolean;
 }
 
-const MAX_ATTACHED_SCREENSHOTS = 6;
-const MAX_ATTACHED_OVERVIEW_PAGES = 3;
+const MAX_SCREENSHOTS_SHOWN = 6;
 const MAX_TRANSCRIPT_CHARS = 8_000;
 const MAX_EVENTS_SHOWN = 60;
 
@@ -36,98 +21,46 @@ function hasTranscriptText(segment: TranscriptSegment): boolean {
 	return text.length > 0 && text !== "[BLANK_AUDIO]";
 }
 
-export function extractSpokenText(recording: LoadedRecording): string {
-	return (recording.transcript?.segments ?? [])
-		.filter((segment) => segment.source === "microphone" && hasTranscriptText(segment))
-		.map((segment) => segment.text.trim())
-		.join(" ")
-		.replace(/\s+/g, " ")
-		.trim();
-}
-
 export function buildStagedRecording(recording: LoadedRecording): StagedRecording {
-	const images: ImageAttachment[] = [];
-	const screenshotPaths: string[] = [];
-	for (const shot of recording.screenshots.slice(0, MAX_ATTACHED_SCREENSHOTS)) {
-		try {
-			const bytes = fs.readFileSync(shot.imagePath);
-			images.push({ type: "image", data: bytes.toString("base64"), mimeType: "image/png" });
-			screenshotPaths.push(shot.imagePath);
-		} catch {
-			// Skip unreadable screenshot file.
-		}
-	}
-	const overview = readOverview(recording, MAX_ATTACHED_OVERVIEW_PAGES);
-	for (const { bytes } of overview.grids) {
-		images.push({ type: "image", data: bytes.toString("base64"), mimeType: "image/jpeg" });
-	}
-	return {
-		recording,
-		dictationText: extractSpokenText(recording),
-		images,
-		screenshotPaths,
-		overviewPages: overview.grids.map(({ page }) => page),
-		overviewPageCount: overview.pageCount,
-		invalidOverviewIndex: overview.invalidIndex,
-	};
-}
-
-export function editorPrefillFor(staged: StagedRecording): string {
-	return staged.recording.media === "audio" ? staged.dictationText : "";
+	return { recording };
 }
 
 export function widgetLinesFor(staged: StagedRecording): string[] {
 	const rec = staged.recording;
 	const parts: string[] = [formatClock(rec.metadata.duration_ms), rec.media];
 	if (rec.transcript?.segments.some(hasTranscriptText)) parts.push("transcript");
-	const shotCount = staged.screenshotPaths.length;
+	const shotCount = rec.screenshots.length;
 	if (shotCount > 0) parts.push(`${shotCount} screenshot${shotCount === 1 ? "" : "s"}`);
 	const eventCount = rec.events?.events.length ?? 0;
 	if (eventCount > 0) parts.push(`${eventCount} events`);
 	return [
 		`📎 ContextClip staged: "${rec.metadata.title}" (${parts.join(" · ")}) [id: ${rec.id.slice(0, 8)}…]`,
-		"   Next prompt: attach · /rec show: view · /rec clear: detach",
+		"   Your next prompt in this session: attach · /rec show: view · /rec clear: detach",
 	];
-}
-
-function overviewRanges(pages: OverviewPage[]): string {
-	return pages.map((page) => `page ${page.page}: ${formatClock(page.from_ms)}–${formatClock(page.to_ms)}`).join("; ");
 }
 
 export function attachmentText(staged: StagedRecording): string {
 	const rec = staged.recording;
+	const id = JSON.stringify(rec.id);
 	const lines: string[] = [];
 	lines.push(`<contextclip-recording id="${rec.id}" media="${rec.media}" title="${rec.metadata.title.replace(/"/g, "'")}" duration="${formatClock(rec.metadata.duration_ms)}">`);
 	lines.push("Interpret this recording with the interpret-recordings skill.");
-	lines.push(`target: ${rec.metadata.source}`);
-	if (rec.videoPath) lines.push(`video: ${rec.videoPath}`);
-	if (rec.narrationPath) lines.push(`narration_wav: ${rec.narrationPath}`);
-	if (rec.systemAudioPath) lines.push(`system_wav: ${rec.systemAudioPath}`);
-	if (rec.screenshots.length > 0) {
-		const shotSummary = rec.screenshots.slice(0, MAX_ATTACHED_SCREENSHOTS).map((shot) =>
-			`#${shot.number} @ ${formatClock(shot.media_time_ms)} (${shot.region.x},${shot.region.y} ${shot.region.width}x${shot.region.height})`
-		).join("; ");
-		lines.push(`screenshots_attached_as_images: ${shotSummary}`);
+	lines.push("Visual evidence is not attached. Retrieve it when needed using authorized tools from the ContextClip MCP server.");
+	if (rec.media === "video") {
+		const status = rec.metadata.keyframes?.status;
+		if (status) lines.push(`Overview extraction: ${status}.`);
+		lines.push(`For available overview grids, use get_overview(id=${id}, page=1); use the returned page count to request further pages by number.`);
+		lines.push("For details, use get_frames or get_clip with the same recording ID.");
 	}
-	if (staged.screenshotPaths.length > 0) lines.push(`screenshot_paths:\n${staged.screenshotPaths.join("\n")}`);
-
-	const gridCount = staged.overviewPages.length;
-	const gridStatus = rec.metadata.keyframes?.status;
-	if (gridCount > 0) {
-		lines.push(`Overview grids (tiles labelled mm:ss): ${overviewRanges(staged.overviewPages)}`);
-		lines.push(`overview_grid_paths:\n${staged.overviewPages.map((page) => path.join(rec.dir, page.file)).join("\n")}`);
-		if (staged.overviewPageCount > gridCount) {
-			lines.push(`Attached ${gridCount} of ${staged.overviewPageCount} indexed overview pages; request other pages with get_overview(id, page).`);
+	lines.push(`target: ${rec.metadata.source}`);
+	if (rec.screenshots.length > 0) {
+		lines.push("Saved screenshots (request by recording ID and screenshot number):");
+		for (const shot of rec.screenshots.slice(0, MAX_SCREENSHOTS_SHOWN)) {
+			lines.push(`#${shot.number} @ ${formatClock(shot.media_time_ms)} (${shot.region.x},${shot.region.y} ${shot.region.width}x${shot.region.height}): get_screenshot(id=${id}, number=${shot.number})`);
 		}
-		lines.push("For details, use get_frames or get_clip.");
-	} else if (gridStatus === "failed" || gridStatus === "skipped") {
-		lines.push(`Overview grids unavailable: extraction ${gridStatus}.`);
-	} else if (staged.invalidOverviewIndex) {
-		lines.push("Overview grids unavailable: invalid overview index.");
-	} else if (gridStatus === "pending") {
-		lines.push("Overview grids are still being generated.");
-	} else if (gridStatus === "ready" || staged.overviewPageCount > 0) {
-		lines.push("No overview grids could be attached.");
+		if (rec.screenshots.length > MAX_SCREENSHOTS_SHOWN) {
+			lines.push(`…(+${rec.screenshots.length - MAX_SCREENSHOTS_SHOWN} more screenshots)`);
+		}
 	}
 
 	if (rec.transcript && rec.transcript.segments.length > 0) {
@@ -157,24 +90,15 @@ export function attachmentText(staged: StagedRecording): string {
 }
 
 export function stagedPreviewFor(staged: StagedRecording): string {
-	const ranges = overviewRanges(staged.overviewPages);
 	return [
 		attachmentText(staged),
 		"",
 		`Audio sources: ${staged.recording.metadata.audio?.join(", ") || "none"}`,
-		`Attached screenshots: ${staged.screenshotPaths.length}`,
-		...staged.screenshotPaths,
-		`Attached overview grids: ${staged.overviewPages.length}${ranges ? ` (${ranges})` : ""}`,
+		`Saved screenshots: ${staged.recording.screenshots.length}`,
 	].join("\n").replace(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/g, " ");
 }
 
 /** Result consumed by OpenClaw's before_prompt_build hook. */
-export function transformPromptWithStaged(staged: StagedRecording): {
-	prependContext: string;
-	images?: ImageAttachment[];
-} {
-	return {
-		prependContext: attachmentText(staged),
-		images: staged.images.length > 0 ? staged.images : undefined,
-	};
+export function transformPromptWithStaged(staged: StagedRecording): { prependContext: string } {
+	return { prependContext: attachmentText(staged) };
 }
