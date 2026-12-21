@@ -6,6 +6,8 @@ publish = false
 
 [dependencies]
 recorder-session = { path = "../recorder-session" }
+
+[target.'cfg(windows)'.dependencies]
 # windows 0.61 moved WinRT async types (AsyncStatus, IAsyncOperation) here.
 windows-future = "0.2"
 # 0.61 matches crates/recorder-audio so the root workspace builds one copy.

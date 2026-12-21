@@ -1,6 +1,7 @@
 //! Needs an interactive Windows desktop with a display. Run explicitly:
 //! `cargo test --manifest-path crates/recorder-capture/Cargo.toml -- --ignored`
 //! Set `RECORDER_CAPTURE_KEEP=1` to keep the MP4 and print its path.
+#![cfg(windows)]
 
 use recorder_capture::{AudioFormat, CaptureTarget, Recorder, RecordingOptions, RgbaLayer};
 use std::{

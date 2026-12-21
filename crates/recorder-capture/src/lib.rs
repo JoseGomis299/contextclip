@@ -1,23 +1,41 @@
 //! Windows screen recorder: Windows.Graphics.Capture source frames, overlay
 //! composition and Media Foundation H.264/AAC MP4 encoding. Also keeps the
-//! original single-frame PNG probe.
+//! original single-frame PNG probe. On other platforms, capture requests
+//! return an unsupported error; composition and media types remain usable.
 
+#[cfg_attr(not(windows), allow(dead_code))]
 mod compose;
+#[cfg_attr(not(windows), allow(dead_code))]
 mod media;
+#[cfg(windows)]
 mod recorder;
+#[cfg(windows)]
 mod targets;
+#[cfg(not(windows))]
+mod unsupported;
+#[cfg(windows)]
 mod writer;
 
 pub use compose::{blend_over_bgra, fit_even_size, ComposedFrame, FrameError, FrameSize, RgbaLayer};
 pub use media::{AudioError, AudioFormat};
+#[cfg(windows)]
 pub use recorder::{
     pick_target, CaptureTarget, Recorder, RecorderError, RecordingOptions, RecordingReport, TrackId,
     MAX_VIDEO_BITRATE_BPS, MAX_VIDEO_DIMENSION, MIN_VIDEO_BITRATE_BPS,
 };
 pub use recorder_session::RecordingState;
+#[cfg(windows)]
 pub use targets::{monitors, top_level_windows, window_bounds, MonitorInfo, ScreenBounds, WindowInfo};
+#[cfg(not(windows))]
+pub use unsupported::{
+    monitors, pick_first_frame, pick_target, top_level_windows, window_bounds, CaptureTarget, EncoderInfo,
+    EncoderKind, MonitorInfo, Recorder, RecorderError, RecordingOptions, RecordingReport, ScreenBounds, TrackId,
+    WindowInfo, MAX_VIDEO_BITRATE_BPS, MAX_VIDEO_DIMENSION, MIN_VIDEO_BITRATE_BPS,
+};
+#[cfg(windows)]
 pub use writer::{EncoderInfo, EncoderKind};
 
+#[cfg(windows)]
 use windows::{
     Graphics::Imaging::{BitmapEncoder, SoftwareBitmap},
     Storage::Streams::{Buffer, DataReader, InMemoryRandomAccessStream},
@@ -26,8 +44,10 @@ use windows::{
 
 type ProbeResult<T> = Result<T, Box<dyn std::error::Error>>;
 
+#[cfg(windows)]
 struct Apartment(std::marker::PhantomData<*mut ()>);
 
+#[cfg(windows)]
 impl Apartment {
     fn new(kind: RO_INIT_TYPE) -> windows::core::Result<Self> {
         // SAFETY: balanced by Drop on this thread; the guard is not Send.
@@ -36,6 +56,7 @@ impl Apartment {
     }
 }
 
+#[cfg(windows)]
 impl Drop for Apartment {
     fn drop(&mut self) {
         // SAFETY: paired with the successful RoInitialize in `new` on this thread.
@@ -51,6 +72,7 @@ pub struct SourceFrame {
 }
 
 impl SourceFrame {
+    #[cfg(windows)]
     fn encode(bitmap: &SoftwareBitmap) -> ProbeResult<Self> {
         let stream = InMemoryRandomAccessStream::new()?;
         let encoder = BitmapEncoder::CreateAsync(BitmapEncoder::PngEncoderId()?, &stream)?.get()?;
@@ -71,8 +93,11 @@ impl SourceFrame {
     }
 }
 
+#[cfg(windows)]
 use std::{sync::mpsc, thread, time::Duration};
+#[cfg(windows)]
 use windows_future::AsyncStatus;
+#[cfg(windows)]
 use windows::{
     core::{w, Error, Interface},
     Foundation::TypedEventHandler,
@@ -97,6 +122,7 @@ use windows::{
 
 /// Invoke from a fresh thread or MTA. Only the system picker can supply a source.
 /// Cancelling returns None and never creates a capture session.
+#[cfg(windows)]
 pub fn pick_first_frame() -> ProbeResult<Option<SourceFrame>> {
     let _apartment = Apartment::new(RO_INIT_MULTITHREADED)?;
     if !GraphicsCaptureSession::IsSupported()? {
@@ -112,6 +138,7 @@ pub fn pick_first_frame() -> ProbeResult<Option<SourceFrame>> {
     SourceFrame::encode(&bitmap).map(Some)
 }
 
+#[cfg(windows)]
 fn pick() -> windows::core::Result<Option<GraphicsCaptureItem>> {
     let _apartment = Apartment::new(RO_INIT_SINGLETHREADED)?;
     // SAFETY: this dedicated STA owns the window and pumps only its own queue.
@@ -128,6 +155,7 @@ fn pick() -> windows::core::Result<Option<GraphicsCaptureItem>> {
     result
 }
 
+#[cfg(windows)]
 fn pick_with_owner(hwnd: HWND) -> windows::core::Result<Option<GraphicsCaptureItem>> {
     let picker = GraphicsCapturePicker::new()?;
     // SAFETY: hwnd belongs to this STA and lives until the picker returns.
@@ -160,6 +188,7 @@ fn pick_with_owner(hwnd: HWND) -> windows::core::Result<Option<GraphicsCaptureIt
 }
 
 /// Hardware D3D11 device with BGRA support, plus its WinRT wrapper.
+#[cfg(windows)]
 fn d3d_device() -> windows::core::Result<(ID3D11Device, ID3D11DeviceContext, IDirect3DDevice)> {
     let mut device = None;
     let mut context = None;
@@ -178,6 +207,7 @@ fn d3d_device() -> windows::core::Result<(ID3D11Device, ID3D11DeviceContext, IDi
     Ok((device, context, winrt))
 }
 
+#[cfg(windows)]
 fn capture(item: &GraphicsCaptureItem) -> ProbeResult<SoftwareBitmap> {
     let size = item.Size()?;
     if size.Width <= 0 || size.Height <= 0 {
@@ -222,6 +252,7 @@ fn capture(item: &GraphicsCaptureItem) -> ProbeResult<SoftwareBitmap> {
     result
 }
 
+#[cfg(windows)]
 fn bitmap_frame(bitmap: &SoftwareBitmap) -> Result<ComposedFrame, RecorderError> {
     let (width, height) = (bitmap.PixelWidth()?, bitmap.PixelHeight()?);
     if !(1..=MAX_VIDEO_DIMENSION as i32).contains(&width) || !(1..=MAX_VIDEO_DIMENSION as i32).contains(&height) {
@@ -240,7 +271,7 @@ fn bitmap_frame(bitmap: &SoftwareBitmap) -> Result<ComposedFrame, RecorderError>
     Ok(ComposedFrame { size, bgra, media_time: Duration::ZERO })
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
     use windows::Graphics::Imaging::BitmapPixelFormat;
