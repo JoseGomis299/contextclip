@@ -1,7 +1,7 @@
 {
   "name": "@jose299/contextclip",
   "version": "0.5.0",
-  "description": "Windows setup wizard for ContextClip, exposed as the contextclip command.",
+  "description": "Setup wizard for ContextClip on Windows and Linux, exposed as the contextclip command.",
   "bin": {
     "contextclip": "bin/contextclip.js"
   },
@@ -14,7 +14,8 @@
     "node": ">=18"
   },
   "os": [
-    "win32"
+    "win32",
+    "linux"
   ],
   "scripts": {
     "test": "node --test test/*.test.js"
@@ -31,6 +32,7 @@
     "screen-recorder",
     "mcp",
     "installer",
-    "windows"
+    "windows",
+    "linux"
   ]
 }
