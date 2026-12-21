@@ -4,7 +4,7 @@ description: "Use for ContextClip screenshot or video capture, recording review,
 license: Apache-2.0
 metadata:
   author: "joseg"
-  version: "0.5.0"
+  version: "0.6.0"
 ---
 
 Use ContextClip to capture screenshots and video or review existing recordings. Apply the review rules to `/rec` attachments and MCP reviews.
