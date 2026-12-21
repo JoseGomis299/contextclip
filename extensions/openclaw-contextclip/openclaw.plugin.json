@@ -1,0 +1,10 @@
+{
+  "id": "contextclip",
+  "name": "ContextClip",
+  "description": "Record screens or audio with ContextClip and attach transcripts, events, and images to OpenClaw prompts.",
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {}
+  }
+}

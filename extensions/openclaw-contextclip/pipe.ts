@@ -1,0 +1,197 @@
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import net from "node:net";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+export const PIPE_NAME = String.raw`\\.\pipe\contextclip-control`;
+
+export type RecordingMode = "setup" | "selected" | "audio_mic" | "audio_mic_and_system" | "audio_system";
+
+export interface ControlReply {
+	id: string | number | null;
+	approved: boolean;
+	error?: string;
+}
+
+export interface RequestRecordingOptions {
+	/** Named pipe on Windows or Unix domain socket path on POSIX. */
+	pipeName?: string;
+	appExe?: string;
+	client?: string;
+	description: string;
+	mode?: RecordingMode;
+	launchWaitMs?: number;
+	replyTimeoutMs?: number;
+}
+
+export function resolveControlEndpoint(
+	env: NodeJS.ProcessEnv = process.env,
+	platform: NodeJS.Platform = process.platform,
+): string {
+	if (platform === "win32") return PIPE_NAME;
+	const configured = env.CONTEXTCLIP_CONTROL_SOCKET?.trim();
+	if (configured) return configured;
+	const runtimeDir = env.XDG_RUNTIME_DIR?.trim();
+	return runtimeDir ? path.join(runtimeDir, "contextclip-control.sock") : "/tmp/contextclip-control.sock";
+}
+
+export function resolveAppExecutable(
+	env: NodeJS.ProcessEnv = process.env,
+	extDir: string = path.dirname(fileURLToPath(import.meta.url)),
+	platform: NodeJS.Platform = process.platform,
+): string | undefined {
+	const configured = env.CONTEXTCLIP_APP?.trim();
+	if (configured && fs.existsSync(configured)) return configured;
+	const executable = platform === "win32" ? "contextclip.exe" : "contextclip";
+	const candidates = [
+		path.resolve(extDir, "..", "..", "target", "release", executable),
+		path.resolve(extDir, "..", "..", "target", "debug", executable),
+		path.resolve(extDir, "..", "..", "bin", executable),
+	];
+	if (platform === "win32") {
+		const localAppData = env.LOCALAPPDATA?.trim();
+		if (localAppData) candidates.push(path.join(localAppData, "contextclip", "bin", executable));
+	} else {
+		const dataHome = env.XDG_DATA_HOME?.trim();
+		if (dataHome) candidates.push(path.join(dataHome, "contextclip", "bin", executable));
+		const home = env.HOME?.trim();
+		if (home) {
+			candidates.push(path.join(home, ".local", "share", "contextclip", "bin", executable));
+			candidates.push(path.join(home, ".local", "bin", executable));
+		}
+	}
+	return candidates.find((candidate) => fs.existsSync(candidate));
+}
+
+function sendLine(endpoint: string, payload: string, timeoutMs: number): Promise<string> {
+	return new Promise((resolve, reject) => {
+		const socket = net.createConnection(endpoint);
+		let buffer = "";
+		let settled = false;
+		const finish = (fn: () => void) => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timer);
+			socket.destroy();
+			fn();
+		};
+		const timer = setTimeout(() => {
+			finish(() => reject(new Error(`No response from ContextClip within ${Math.round(timeoutMs / 1000)}s`)));
+		}, timeoutMs);
+		socket.on("connect", () => socket.write(`${payload}\n`, "utf8"));
+		socket.on("data", (chunk) => {
+			buffer += chunk.toString("utf8");
+			const nl = buffer.indexOf("\n");
+			if (nl !== -1) finish(() => resolve(buffer.slice(0, nl)));
+		});
+		socket.on("error", (error) => finish(() => reject(error)));
+		socket.on("end", () => {
+			if (!settled) {
+				const line = buffer.trim();
+				finish(() => line ? resolve(line) : reject(new Error("ContextClip control connection closed without a reply")));
+			}
+		});
+	});
+}
+
+interface PruneResult {
+	removed: number;
+	skipped: number;
+	failed: number;
+}
+
+export interface PruneReply extends ControlReply {
+	prune?: PruneResult;
+}
+
+/** One request to the running app. Never launch, retry, or supply deletion scope or approval. */
+export async function requestPrune(
+	{ pipeName, replyTimeoutMs = 155_000 }: { pipeName?: string; replyTimeoutMs?: number } = {},
+): Promise<PruneReply> {
+	const endpoint = pipeName ?? resolveControlEndpoint();
+	const id = `openclaw-prune-${process.pid}-${Date.now()}`;
+	const invalid = { id, approved: false, error: "Invalid prune reply. Check ContextClip before retrying." };
+	let raw: string;
+	try {
+		raw = await sendLine(endpoint, JSON.stringify({ id, type: "request_prune" }), replyTimeoutMs);
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException)?.code;
+		return {
+			id,
+			approved: false,
+			error: code === "ENOENT"
+				? "Start ContextClip and run /rec prune again."
+				: "No prune reply. Check ContextClip before retrying.",
+		};
+	}
+	let reply: PruneReply | null;
+	try {
+		reply = JSON.parse(raw);
+	} catch {
+		return invalid;
+	}
+	if (reply?.id !== id || typeof reply.approved !== "boolean") return invalid;
+	if (!reply.approved) {
+		if (reply.prune !== undefined || (reply.error !== undefined && typeof reply.error !== "string")) return invalid;
+		if (reply.error === "the app did not answer") {
+			return { id, approved: false, error: "No prune result. Check ContextClip before retrying." };
+		}
+		if (reply.error === "malformed request: unknown type") {
+			return { id, approved: false, error: "Update ContextClip to a version that supports retention." };
+		}
+		return reply;
+	}
+	const result = reply.prune;
+	if (reply.error !== undefined || !result ||
+		![result.removed, result.skipped, result.failed].every((n) => Number.isSafeInteger(n) && n >= 0)) return invalid;
+	return reply;
+}
+
+function delay(ms: number): Promise<void> {
+	return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** Requests recording over the platform control transport, launching ContextClip if needed. */
+export async function requestRecording(options: RequestRecordingOptions): Promise<ControlReply> {
+	const endpoint = options.pipeName ?? resolveControlEndpoint();
+	const id = `openclaw-${process.pid}-${Date.now()}`;
+	const payload = JSON.stringify({
+		id,
+		type: "request_recording",
+		client: options.client ?? "openclaw",
+		description: options.description,
+		mode: options.mode ?? "selected",
+	});
+	const replyTimeoutMs = options.replyTimeoutMs ?? 130_000;
+	const launchWaitMs = options.launchWaitMs ?? 8_000;
+	let launched = false;
+	const deadline = Date.now() + launchWaitMs;
+	for (;;) {
+		try {
+			const raw = await sendLine(endpoint, payload, replyTimeoutMs);
+			const parsed = JSON.parse(raw) as ControlReply;
+			if (parsed.id !== id || typeof parsed.approved !== "boolean") {
+				return { id, approved: false, error: "Invalid reply from ContextClip control connection" };
+			}
+			return parsed;
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException)?.code;
+			if ((code === "ENOENT" || code === "EBUSY") && Date.now() < deadline) {
+				if (code === "ENOENT" && !launched) {
+					const exe = options.appExe ?? resolveAppExecutable();
+					if (!exe) {
+						return { id, approved: false, error: "ContextClip is not running and CONTEXTCLIP_APP could not be located" };
+					}
+					const child = spawn(exe, [], { detached: true, stdio: "ignore", windowsHide: process.platform === "win32" });
+					child.on("error", () => {});
+					child.unref();
+					launched = true;
+				}
+				await delay(250);
+				continue;
+			}
+			return { id, approved: false, error: error instanceof Error ? error.message : String(error) };
+		}
+	}
+}

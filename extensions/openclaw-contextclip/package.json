@@ -1,0 +1,10 @@
+{
+  "name": "@contextclip/openclaw-contextclip",
+  "private": true,
+  "type": "module",
+  "openclaw": {
+    "extensions": [
+      "./index.ts"
+    ]
+  }
+}
